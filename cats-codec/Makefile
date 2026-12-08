@@ -1,0 +1,139 @@
+# Copyright © 2026 Yuichiro Nakada / Project cats-codec
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# SPDX-License-Identifier: MPL-2.0
+
+CC     ?= cc
+CFLAGS ?= -std=c99 -Os -Wall -Wno-misleading-indentation -Wno-maybe-uninitialized -Iinclude
+
+SPECFILE     ?= cats-codec.spec
+# Spec Version is %{build_date} (Tokyo date); mirror it when rpmspec is missing.
+RPM_NAME     := $(shell rpmspec -q --srpm --qf '%{name}\n' $(SPECFILE) 2>/dev/null | head -n1)
+RPM_VERSION  := $(shell rpmspec -q --srpm --qf '%{version}\n' $(SPECFILE) 2>/dev/null | head -n1)
+RPM_RELEASE  := $(shell rpmspec -q --srpm --qf '%{release}\n' $(SPECFILE) 2>/dev/null | head -n1)
+ifeq ($(strip $(RPM_NAME)),)
+RPM_NAME := $(shell awk '/^Name:/{print $$2; exit}' $(SPECFILE))
+endif
+ifeq ($(strip $(RPM_VERSION)),)
+RPM_VERSION := $(shell TZ=Asia/Tokyo date +%Y%m%d)
+endif
+ifeq ($(strip $(RPM_RELEASE)),)
+RPM_RELEASE := $(shell awk '/^Release:/{print $$2; exit}' $(SPECFILE))
+endif
+DIST_NAME    := $(RPM_NAME)-$(RPM_VERSION)
+TARBALL      := $(DIST_NAME).tar
+RPMBUILD_DIR := $(CURDIR)/rpmbuild
+RPM_DIST     := $(CURDIR)/.rpm-dist
+PREFIX       ?= /usr/local
+DESTDIR      ?=
+
+.PHONY: all test clean install libs dist-src rpm srpm
+all: build/cats-ffmpeg build/cats-ffprobe
+
+WITH_FFPLAY ?= $(shell pkg-config --exists sdl2 && echo 1 || echo 0)
+ifeq ($(WITH_FFPLAY),1)
+all: build/cats-ffplay
+.PHONY: build/cats-ffplay
+build/cats-ffplay: | cli-libs
+	$(MAKE) -C libs build/cats-ffplay
+	@mkdir -p build
+	ln -sfn ../libs/build/cats-ffplay $@
+endif
+
+CLI_ARCHIVES := libavformat.a libavcodec.a libavfilter.a libswscale.a libswresample.a libavutil.a
+CLI_LIBS := $(addprefix libs/build/,$(CLI_ARCHIVES))
+CLI_DEPS := $(wildcard include/*.h libs/*.c libs/*.h libs/include/*/*.h libs/include/libcats/*.def)
+
+.PHONY: cli-libs
+cli-libs:
+	$(MAKE) -C libs $(addprefix build/,$(CLI_ARCHIVES))
+
+build/cats-ffmpeg: cats-ffmpeg.c Makefile libs/Makefile $(CLI_DEPS) | cli-libs
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Ilibs/include $(LDFLAGS) $< $(CLI_LIBS) -lm -o $@
+
+build/cats-ffprobe: build/cats-ffmpeg
+	ln -sfn $(<F) $@
+
+build/%: examples/%.c $(wildcard include/*.h)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $< -lm -o $@
+
+test: build/api_test build/video_test build/all_headers build/cats-ffmpeg build/cats-ffprobe
+	./build/api_test
+	./build/video_test
+	./build/all_headers && echo "all 44 headers in one translation unit: ok"
+	./build/cats-ffmpeg -formats > /dev/null && echo "cats-ffmpeg: ok"
+	printf 'P6\n1 1\n255\n\000\000\000' > build/probe.ppm
+	test "$$(./build/cats-ffprobe -v error -show_entries stream=width,height -of csv=p=0 build/probe.ppm)" = '1,1'
+	for input in tests/fixtures/h264-aac-remux.mp4 tests/fixtures/h264-aac-fragmented.mp4; do \
+	  printf '0,h264,video,32,32\n1,aac,audio,44100,1\n' | \
+	    { ./build/cats-ffprobe -v error -show_entries stream=index,codec_name,codec_type,width,height,sample_rate,channels -of csv=p=0 "$$input" > build/probe-mp4.csv && cmp - build/probe-mp4.csv; } || exit 1; \
+	done
+	test "$$(./build/cats-ffprobe -select_streams a:0 -show_entries stream=index -of csv=p=0 - < tests/fixtures/h264-aac-remux.mp4)" = 1
+	test "$$(./build/cats-ffprobe -select_streams v:1 -show_entries stream=index:format=nb_streams -of json tests/fixtures/h264-aac-remux.mp4)" = '{"programs":[],"streams":[],"format":{"nb_streams":2}}'
+	printf 'P6\n2 1\n255\n\377\000\000\000\377\000' > build/filter.ppm
+	printf 'P6\n2 1\n255\n\000\377\000\377\000\000' > build/filter-expected.ppm
+	./build/cats-ffmpeg -y -i build/filter.ppm -vf hflip,vflip build/filter-out.ppm
+	cmp build/filter-expected.ppm build/filter-out.ppm
+	printf 'RIFF\050\000\000\000WAVEfmt \020\000\000\000\001\000\001\000\100\037\000\000\200\076\000\000\002\000\020\000data\004\000\000\000\350\003\030\374' > build/filter.wav
+	printf '\364\001\014\376' > build/filter-expected.s16le
+	./build/cats-ffmpeg -y -i build/filter.wav -af volume=0.5 build/filter-out.wav
+	tail -c 4 build/filter-out.wav | cmp build/filter-expected.s16le -
+	$(MAKE) -C libs test
+
+libs:
+	$(MAKE) -C libs
+
+install: build/cats-ffmpeg build/cats-ffprobe
+	install -Dpm0755 build/cats-ffmpeg $(DESTDIR)$(PREFIX)/bin/cats-ffmpeg
+	ln -sfn cats-ffmpeg $(DESTDIR)$(PREFIX)/bin/cats-ffprobe
+	install -d $(DESTDIR)$(PREFIX)/include/cats-codec
+	install -pm0644 include/*.h $(DESTDIR)$(PREFIX)/include/cats-codec/
+	$(MAKE) -C libs install DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)"
+
+dist-src:
+	rm -rf $(RPM_DIST) $(TARBALL)
+	mkdir -p $(RPM_DIST)/$(DIST_NAME)
+	tar -C . \
+	  --exclude-vcs \
+	  --exclude='.rpm-dist' \
+	  --exclude='rpmbuild' \
+	  --exclude='build' \
+	  --exclude='$(DIST_NAME)' \
+	  --exclude='$(TARBALL)' \
+	  --exclude='*.tar' \
+	  --exclude='*.tar.gz' \
+	  --exclude='*.rpm' \
+	  -cf - . | tar -C $(RPM_DIST)/$(DIST_NAME) -xf -
+	tar -C $(RPM_DIST) -cf $(TARBALL) $(DIST_NAME)
+	rm -rf $(RPM_DIST)
+	@echo "Created $(TARBALL)"
+
+rpm: dist-src
+	@command -v rpmbuild >/dev/null || { echo 'rpmbuild is required (dnf install rpm-build)'; exit 1; }
+	rm -rf $(RPMBUILD_DIR)
+	mkdir -p $(RPMBUILD_DIR)/BUILD $(RPMBUILD_DIR)/BUILDROOT $(RPMBUILD_DIR)/RPMS \
+	         $(RPMBUILD_DIR)/SOURCES $(RPMBUILD_DIR)/SPECS $(RPMBUILD_DIR)/SRPMS
+	cp -f $(TARBALL) $(RPMBUILD_DIR)/SOURCES/
+	cp -f $(SPECFILE) $(RPMBUILD_DIR)/SPECS/
+	rpmbuild -bb --define "_topdir $(RPMBUILD_DIR)" $(RPMBUILD_DIR)/SPECS/$(notdir $(SPECFILE))
+	@find $(RPMBUILD_DIR)/RPMS -name '*.rpm' -exec cp -f {} . \;
+	@ls -1 $(RPM_NAME)-*.rpm
+
+srpm: dist-src
+	@command -v rpmbuild >/dev/null || { echo 'rpmbuild is required (dnf install rpm-build)'; exit 1; }
+	mkdir -p $(RPMBUILD_DIR)/BUILD $(RPMBUILD_DIR)/BUILDROOT $(RPMBUILD_DIR)/RPMS \
+	         $(RPMBUILD_DIR)/SOURCES $(RPMBUILD_DIR)/SPECS $(RPMBUILD_DIR)/SRPMS
+	cp -f $(TARBALL) $(RPMBUILD_DIR)/SOURCES/
+	cp -f $(SPECFILE) $(RPMBUILD_DIR)/SPECS/
+	rpmbuild -bs --define "_topdir $(RPMBUILD_DIR)" $(RPMBUILD_DIR)/SPECS/$(notdir $(SPECFILE))
+	@find $(RPMBUILD_DIR)/SRPMS -name '*.src.rpm' -exec cp -f {} . \;
+
+clean:
+	rm -rf build $(RPMBUILD_DIR) $(RPM_DIST)
+	$(MAKE) -C libs clean
+	rm -f $(TARBALL) $(RPM_NAME)-*.rpm

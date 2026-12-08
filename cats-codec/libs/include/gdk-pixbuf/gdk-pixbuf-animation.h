@@ -1,0 +1,83 @@
+/*
+ * Copyright © 2026 Yuichiro Nakada / Project cats-codec
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ *
+ * SPDX-License-Identifier: MPL-2.0
+ */
+#ifndef CATS_GDK_PIXBUF_ANIMATION_H
+#define CATS_GDK_PIXBUF_ANIMATION_H
+#include "gdk-pixbuf.h"
+
+G_BEGIN_DECLS
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+typedef struct _GdkPixbufAnimation GdkPixbufAnimation;
+typedef struct _GdkPixbufAnimationIter GdkPixbufAnimationIter;
+
+#define GDK_TYPE_PIXBUF_ANIMATION (gdk_pixbuf_animation_get_type())
+#define GDK_PIXBUF_ANIMATION(obj) (G_TYPE_CHECK_INSTANCE_CAST((obj), GDK_TYPE_PIXBUF_ANIMATION, GdkPixbufAnimation))
+#define GDK_IS_PIXBUF_ANIMATION(obj) (G_TYPE_CHECK_INSTANCE_TYPE((obj), GDK_TYPE_PIXBUF_ANIMATION))
+#define GDK_TYPE_PIXBUF_ANIMATION_ITER (gdk_pixbuf_animation_iter_get_type())
+#define GDK_PIXBUF_ANIMATION_ITER(obj) (G_TYPE_CHECK_INSTANCE_CAST((obj), GDK_TYPE_PIXBUF_ANIMATION_ITER, GdkPixbufAnimationIter))
+#define GDK_IS_PIXBUF_ANIMATION_ITER(obj) (G_TYPE_CHECK_INSTANCE_TYPE((obj), GDK_TYPE_PIXBUF_ANIMATION_ITER))
+
+GType gdk_pixbuf_animation_get_type(void);
+GType gdk_pixbuf_animation_iter_get_type(void);
+GdkPixbufAnimation *gdk_pixbuf_animation_new_from_file(const char *, GError **);
+GdkPixbufAnimation *gdk_pixbuf_animation_new_from_stream(GInputStream *, GCancellable *, GError **);
+void gdk_pixbuf_animation_new_from_stream_async(GInputStream *, GCancellable *, GAsyncReadyCallback, gpointer);
+GdkPixbufAnimation *gdk_pixbuf_animation_new_from_stream_finish(GAsyncResult *, GError **);
+GdkPixbufAnimation *gdk_pixbuf_animation_new_from_resource(const char *, GError **);
+GdkPixbufAnimation *gdk_pixbuf_animation_ref(GdkPixbufAnimation *);
+void gdk_pixbuf_animation_unref(GdkPixbufAnimation *);
+int gdk_pixbuf_animation_get_width(GdkPixbufAnimation *);
+int gdk_pixbuf_animation_get_height(GdkPixbufAnimation *);
+gboolean gdk_pixbuf_animation_is_static_image(GdkPixbufAnimation *);
+GdkPixbuf *gdk_pixbuf_animation_get_static_image(GdkPixbufAnimation *);
+GdkPixbufAnimationIter *gdk_pixbuf_animation_get_iter(GdkPixbufAnimation *, const GTimeVal *);
+int gdk_pixbuf_animation_iter_get_delay_time(GdkPixbufAnimationIter *);
+GdkPixbuf *gdk_pixbuf_animation_iter_get_pixbuf(GdkPixbufAnimationIter *);
+gboolean gdk_pixbuf_animation_iter_on_currently_loading_frame(GdkPixbufAnimationIter *);
+gboolean gdk_pixbuf_animation_iter_advance(GdkPixbufAnimationIter *, const GTimeVal *);
+
+#ifdef GDK_PIXBUF_ENABLE_BACKEND
+typedef struct _GdkPixbufAnimationClass GdkPixbufAnimationClass;
+typedef struct _GdkPixbufAnimationIterClass GdkPixbufAnimationIterClass;
+struct _GdkPixbufAnimation {
+  GObject parent_instance;
+};
+struct _GdkPixbufAnimationIter {
+  GObject parent_instance;
+};
+struct _GdkPixbufAnimationClass {
+  GObjectClass parent_class;
+  gboolean (*is_static_image)(GdkPixbufAnimation *);
+  GdkPixbuf *(*get_static_image)(GdkPixbufAnimation *);
+  void (*get_size)(GdkPixbufAnimation *, int *, int *);
+  GdkPixbufAnimationIter *(*get_iter)(GdkPixbufAnimation *, const GTimeVal *);
+};
+struct _GdkPixbufAnimationIterClass {
+  GObjectClass parent_class;
+  int (*get_delay_time)(GdkPixbufAnimationIter *);
+  GdkPixbuf *(*get_pixbuf)(GdkPixbufAnimationIter *);
+  gboolean (*on_currently_loading_frame)(GdkPixbufAnimationIter *);
+  gboolean (*advance)(GdkPixbufAnimationIter *, const GTimeVal *);
+};
+#define GDK_PIXBUF_ANIMATION_CLASS(klass) (G_TYPE_CHECK_CLASS_CAST((klass), GDK_TYPE_PIXBUF_ANIMATION, GdkPixbufAnimationClass))
+#define GDK_IS_PIXBUF_ANIMATION_CLASS(klass) (G_TYPE_CHECK_CLASS_TYPE((klass), GDK_TYPE_PIXBUF_ANIMATION))
+#define GDK_PIXBUF_ANIMATION_GET_CLASS(obj) (G_TYPE_INSTANCE_GET_CLASS((obj), GDK_TYPE_PIXBUF_ANIMATION, GdkPixbufAnimationClass))
+#define GDK_PIXBUF_ANIMATION_ITER_CLASS(klass) (G_TYPE_CHECK_CLASS_CAST((klass), GDK_TYPE_PIXBUF_ANIMATION_ITER, GdkPixbufAnimationIterClass))
+#define GDK_IS_PIXBUF_ANIMATION_ITER_CLASS(klass) (G_TYPE_CHECK_CLASS_TYPE((klass), GDK_TYPE_PIXBUF_ANIMATION_ITER))
+#define GDK_PIXBUF_ANIMATION_ITER_GET_CLASS(obj) (G_TYPE_INSTANCE_GET_CLASS((obj), GDK_TYPE_PIXBUF_ANIMATION_ITER, GdkPixbufAnimationIterClass))
+#define GDK_TYPE_PIXBUF_NON_ANIM (gdk_pixbuf_non_anim_get_type())
+GType gdk_pixbuf_non_anim_get_type(void);
+GdkPixbufAnimation *gdk_pixbuf_non_anim_new(GdkPixbuf *);
+#endif
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(GdkPixbufAnimation, g_object_unref)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(GdkPixbufAnimationIter, g_object_unref)
+G_GNUC_END_IGNORE_DEPRECATIONS
+G_END_DECLS
+#endif

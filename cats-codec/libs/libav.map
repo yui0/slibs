@@ -1,0 +1,14 @@
+/*
+ * Copyright © 2026 Yuichiro Nakada / Project cats-codec
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ *
+ * SPDX-License-Identifier: MPL-2.0
+ */
+CATS_LIBAV_2 {
+  global: av_*; avcodec_*; avdevice_*; avfilter_*; avformat_*; avresample_*; avio_*; avutil_*; swr_*; sws_*; swresample_*; swscale_*;
+          cats_shared_*; cats_avformat_read_track; cats_avformat_seek_track; mpg123_*; pp_*; postproc_*;
+  local: *;
+};

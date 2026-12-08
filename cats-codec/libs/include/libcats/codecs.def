@@ -1,0 +1,42 @@
+/*
+ * Copyright © 2026 Yuichiro Nakada / Project cats-codec
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ *
+ * SPDX-License-Identifier: MPL-2.0
+ */
+/* Library name, source header, media type, decoder, encoder. */
+CATS_CODEC(png, png, image, cats_png_image_decode, cats_png_image_encode)
+CATS_CODEC(jpeg, jpeg, image, cats_jpeg_image_decode, cats_jpeg_image_encode)
+CATS_CODEC(gif, gif, image, cats_gif_image_decode, cats_gif_image_encode)
+CATS_CODEC(bmp, bmp, image, cats_bmp_image_decode, cats_bmp_image_encode)
+CATS_CODEC(tga, tga, image, cats_tga_image_decode, cats_tga_image_encode)
+CATS_CODEC(tiff, tiff, image, cats_tiff_image_decode, cats_tiff_image_encode)
+CATS_CODEC(pnm, pnm, image, cats_pnm_image_decode, cats_pnm_image_encode)
+CATS_CODEC(qoi, qoi, image, cats_qoi_image_decode, cats_qoi_image_encode)
+CATS_CODEC(webp, webp, image, cats_webp_image_decode, cats_webp_image_encode)
+CATS_CODEC(jxl, jxl, image, cats_jxl_image_decode, cats_jxl_image_encode)
+CATS_CODEC(dds, dds, image, cats_dds_image_decode, cats_dds_image_encode)
+CATS_CODEC(wav, wav, audio, cats_wav_audio_decode, cats_wav_audio_encode)
+CATS_CODEC(flac, flac, audio, cats_flac_audio_decode, cats_flac_audio_encode)
+CATS_CODEC(caf, caf, audio, cats_caf_audio_decode, cats_caf_audio_encode)
+CATS_CODEC(qoa, qoa, audio, cats_qoa_audio_decode, cats_qoa_audio_encode)
+CATS_CODEC(tta, tta, audio, cats_tta_audio_decode, cats_tta_audio_encode)
+CATS_CODEC(wavpack, wavpack, audio, cats_wavpack_audio_decode, cats_wavpack_audio_encode)
+CATS_CODEC(vorbis, vorbis, audio, cats_vorbis_audio_decode, cats_vorbis_audio_encode)
+CATS_CODEC(aac, aac, audio, cats_aac_audio_decode, cats_aac_audio_encode)
+CATS_CODEC(alac, alac, audio, cats_alac_audio_decode, cats_alac_audio_encode)
+CATS_CODEC(ac3, ac3, audio, cats_ac3_audio_decode, cats_ac3_audio_encode)
+CATS_CODEC(wma, wma, audio, cats_wma_audio_decode, cats_wma_audio_encode)
+CATS_CODEC(y4m, y4m, video, cats_y4m_video_decode, cats_y4m_video_encode)
+CATS_CODEC(huffyuv, huffyuv, video, cats_huffyuv_video_decode, cats_huffyuv_video_encode)
+CATS_CODEC(utvideo, utvideo, video, cats_utvideo_video_decode, cats_utvideo_video_encode)
+CATS_CODEC(vpx, vpx, video, cats_vpx_video_decode, cats_vpx_video_encode)
+CATS_CODEC(h264, h264, video, cats_h264_video_decode, cats_h264_video_encode)
+CATS_CODEC(qtrle, qtrle, video, cats_qtrle_video_decode, cats_qtrle_video_encode)
+CATS_CODEC(mp3, mpeg_audio, audio, cats_mpeg_audio_audio_decode, cats_mpeg_audio_audio_encode)
+CATS_CODEC(eac3, ac3, audio, cats_eac3_audio_decode, cats_eac3_audio_encode)
+CATS_CODEC(aac_m4a, aac, audio, cats_aac_audio_decode, cats_aac_m4a_audio_encode)
+CATS_CODEC(h264_mp4, h264, video, cats_h264_video_decode, cats_h264_mp4_video_encode)

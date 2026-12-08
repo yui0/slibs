@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MPL-2.0
+LIBPOSTPROC_52 {
+  global:
+    postproc_configuration;
+    postproc_license;
+    postproc_version;
+    pp_free_context;
+    pp_free_mode;
+    pp_get_context;
+    pp_get_mode_by_name_and_quality;
+    pp_help;
+    pp_postprocess;
+  local: *;
+};

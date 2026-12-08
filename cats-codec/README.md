@@ -1,0 +1,283 @@
+# cats-codec 🐱
+
+🎞 Dependency-free **single-header codecs** for C99 (images, audio, video) and **cats-ffmpeg**, an ffmpeg-style converter built only on those headers.
+
+Just `#include` a header: no implementation macro, no external library, only `-lm`. Every function is `static inline`, so the same header can be included from several `.c` files.
+
+```
+cc -std=c99 -O2 -Iinclude main.c -lm
+```
+
+## 🧩 Common API
+
+Every image and audio header exposes the same functions; only the `<codec>` part changes.
+
+```c
+#include "cats_png.h"                       // same for cats_flac.h, cats_jpeg.h, ...
+
+cats_image img;
+if (cats_png_image_decode(data, size, &img) == CATS_OK) {   // img.rgba: RGBA8
+  uint8_t *out; size_t out_size;
+  if (cats_png_image_encode(&img, NULL, &out, &out_size) == CATS_OK) {
+    /* out[0..out_size) */
+    cats_free(out);
+  }
+  cats_image_free(&img);
+}
+```
+
+```c
+int cats_<codec>_image_decode(const uint8_t *src, size_t n, cats_image *out);
+int cats_<codec>_image_encode(const cats_image *in, const cats_options *opt, uint8_t **out, size_t *out_n);
+int cats_<codec>_audio_decode(const uint8_t *src, size_t n, cats_audio *out);
+int cats_<codec>_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n);
+```
+
+- Returns `CATS_OK` (0) or a negative `CATS_ERR_*` (`FORMAT`: not this format, `UNSUPPORTED`: the codec has no such function).
+- `cats_image` is RGBA8; `cats_audio` is interleaved `int32` (`bits` = significant bits). Output buffers are `malloc`ed: free with `cats_free()`.
+- `opt` may be `NULL` (`quality`: JPEG/WebP 1-100, `bitrate`: bit/s for lossy audio).
+- The top comment of each header has its own `Basic usage:`. The original low-level APIs remain available.
+
+## 🖼 image
+| library | license | LoC | description | common API |
+| --- |:---:|:---:| --- |:---:|
+| **[cats_png.h](include/cats_png.h)** | MPL-2.0 | 2670 | PNG decode/encode | ✅ decode + encode |
+| **[cats_jpeg.h](include/cats_jpeg.h)** | MPL-2.0 | 5094 | JPEG decode/encode | ✅ decode + encode |
+| **[cats_gif.h](include/cats_gif.h)** | MPL-2.0 | 1355 | GIF decode/encode (fixed 3-3-2 palette) | ✅ decode + encode |
+| **[cats_bmp.h](include/cats_bmp.h)** | MPL-2.0 | 6212 | BMP decode/encode | ✅ decode + encode |
+| **[cats_tga.h](include/cats_tga.h)** | MPL-2.0 | 910 | TGA decode/encode | ✅ decode + encode |
+| **[cats_tiff.h](include/cats_tiff.h)** | MPL-2.0 | 2400 | TIFF decode/encode (raw, PackBits, LZW) | ✅ decode + encode |
+| **[cats_pnm.h](include/cats_pnm.h)** | MPL-2.0 | 437 | PNM (PGM/PPM) decode/encode | ✅ decode + encode |
+| **[cats_qoi.h](include/cats_qoi.h)** | MPL-2.0 | 495 | [QOI](https://qoiformat.org/) decode/encode | ✅ decode + encode |
+| **[cats_webp.h](include/cats_webp.h)** | MPL-2.0 | 244 | WebP via cats_vpx.h | ✅ still VP8L decode, lossy VP8 encode |
+| **[cats_jxl.h](include/cats_jxl.h)** | MPL-2.0 + BSD-2/3 | 101615 | JPEG XL lossless encode | ✅ encode only |
+| **[cats_dds.h](include/cats_dds.h)** | MPL-2.0 | 2750 | DDS 2D textures: BGRA8, BC1-5, BC7 | ✅ decode base mip level, encode BGRA8 |
+| **[cats_hdr.h](include/cats_hdr.h)** | MPL-2.0 | 3804 | Radiance RGBE (.hdr) | `UNSUPPORTED` stub |
+
+## 🎶 audio
+| library | license | LoC | description | common API |
+| --- |:---:|:---:| --- |:---:|
+| **[cats_wav.h](include/cats_wav.h)** | MPL-2.0 | 52942 | WAV: PCM 8-32 bit, float, A-law/µ-law/ADPCM | ✅ decode + encode |
+| **[cats_flac.h](include/cats_flac.h)** | MPL-2.0 | 37241 | FLAC decode/encode | ✅ decode + encode |
+| **[cats_alac.h](include/cats_alac.h)** | MPL-2.0 | 2783 | Apple Lossless in M4A | ✅ decode + encode |
+| **[cats_wavpack.h](include/cats_wavpack.h)** | MPL-2.0 | 3513 | WavPack lossless/hybrid/DSD | ✅ decode + encode |
+| **[cats_tta.h](include/cats_tta.h)** | MPL-2.0 | 645 | TTA lossless | ✅ decode + encode |
+| **[cats_caf.h](include/cats_caf.h)** | MPL-2.0 | 1156 | Core Audio Format PCM | ✅ decode + encode |
+| **[cats_qoa.h](include/cats_qoa.h)** | MPL-2.0 | 515 | [QOA](https://qoaformat.org/) decode/encode | ✅ decode + encode |
+| **[cats_aac.h](include/cats_aac.h)** | MPL-2.0 | 6728 | AAC-LC in ADTS and unfragmented M4A | ✅ decode + encode |
+| **[cats_mpeg_audio.h](include/cats_mpeg_audio.h)** | MPL-2.0 | 4009 | MPEG Audio Layer I/II/III decode, MP3 encode with Xing/Info metadata | ✅ decode + encode |
+| **[cats_vorbis.h](include/cats_vorbis.h)** | MPL-2.0 | 2906 | Vorbis I in a single Ogg logical stream | ✅ decode + encode |
+| **[cats_ac3.h](include/cats_ac3.h)** | MPL-2.0 | 5039 | Dolby Digital (AC-3 and E-AC-3) | ✅ decode + encode |
+| **[cats_wma.h](include/cats_wma.h)** | MPL-2.0 | 3650 | WMA Standard v1/v2 encode (ASF) | ✅ encode only |
+| **[cats_g711.h](include/cats_g711.h)** | MPL-2.0 | 371 | G.711 µ-law/A-law | `UNSUPPORTED` stub |
+| **[cats_gsm.h](include/cats_gsm.h)** | MPL-2.0 | 670 | GSM 06.10 full-rate | `UNSUPPORTED` stub |
+| **[cats_ima_adpcm.h](include/cats_ima_adpcm.h)** | MPL-2.0 | 2436 | IMA ADPCM, G.722, G.726 | `UNSUPPORTED` stub |
+| **[cats_dts.h](include/cats_dts.h)** | MPL-2.0 | 19508 | DTS Coherent Acoustics core encode | `UNSUPPORTED` stub |
+| **[cats_opus.h](include/cats_opus.h)** | MPL-2.0 + MIT | 101342 | Opus (CELT/SILK) | `UNSUPPORTED` stub |
+| **[cats_speex.h](include/cats_speex.h)** | MPL-2.0 + BSD-3 | 57286 | Speex | `UNSUPPORTED` stub |
+
+## 🎥 video
+The top comment of each header describes the native API. Y4M, HuffYUV, Ut Video, H.264 and QuickTime Animation expose the common video API.
+
+| library | license | LoC | description |
+| --- |:---:|:---:| --- |
+| **[cats_h264.h](include/cats_h264.h)** | MPL-2.0 | 15675 | H.264/AVC Annex B encode/decode |
+| **[cats_hevc.h](include/cats_hevc.h)** | MPL-2.0 | 12044 | H.265/HEVC Main/Main10 encoder |
+| **[cats_av1.h](include/cats_av1.h)** | MPL-2.0 + BSD-2/MIT | 108700 | AV1 encode |
+| **[cats_vpx.h](include/cats_vpx.h)** | MPL-2.0 | 8652 | VP8/VP9 and WebP encoders |
+| **[cats_theora.h](include/cats_theora.h)** | MPL-2.0 + BSD-3 | 62931 | Theora |
+| **[cats_mpeg_video.h](include/cats_mpeg_video.h)** | MPL-2.0 | 6960 | MPEG video and VC-1 (see the header for the supported profiles) |
+| **[cats_prores.h](include/cats_prores.h)** | MPL-2.0 | 2717 | ProRes 4:2:2 / 4:4:4 encoder |
+| **[cats_dnx.h](include/cats_dnx.h)** | MPL-2.0 | 3344 | DNxHD / DNxHR |
+| **[cats_apv.h](include/cats_apv.h)** | MPL-2.0 | 2841 | APV (RFC 9924) encoder |
+| **[cats_ffv1.h](include/cats_ffv1.h)** | MPL-2.0 | 1843 | FFV1 v3 (RFC 9043) |
+| **[cats_huffyuv.h](include/cats_huffyuv.h)** | MPL-2.0 | 1107 | HuffYUV / FFVHUFF |
+| **[cats_utvideo.h](include/cats_utvideo.h)** | MPL-2.0 | 1079 | Ut Video |
+| **[cats_qtrle.h](include/cats_qtrle.h)** | MPL-2.0 | 784 | QuickTime Animation (RLE) |
+| **[cats_y4m.h](include/cats_y4m.h)** | MPL-2.0 | 437 | YUV4MPEG2 reader/writer |
+
+## 🔌 libs: ffmpeg-style libraries
+
+The `libs/` build provides static archives for libavutil, libavcodec, libavformat, libavdevice, libavfilter, libavresample, libpostproc, libswscale and libswresample. Their `.so` link names, the standalone codec names and `libmpg123.so` resolve to one shared object with SONAME `libcats_media.so.2`. Applications linking more than one alias load one copy of the CATS implementation. Rebuild applications linked against `libcats_media.so.1` when moving to this release, which adds fields to the public libav structures.
+
+```sh
+make libs
+cc app.c -Ilibs/include -Llibs/build -Wl,-rpath,"$PWD/libs/build" -lavformat -lavcodec -lavutil
+```
+
+For static linking, pass the `.a` files directly in dependency order and add `-lm`. When installing, set the application's runtime library search path to the installed `cats-libav` directory.
+
+```c
+#include <libavformat/avformat.h>           // the usual names: avformat_open_input(), avcodec_send_packet(), ...
+```
+
+- The libraries in `cats-libav` provide source compatibility. Recompile applications against these headers and their CATS structure layouts and enum values. The private libpostproc 52 and libavresample 1 builds described below also serve existing Berry Linux binaries.
+- Covers the send/receive model for images and audio: `avcodec_find_{en,de}coder`, `avcodec_open2`, `avcodec_send_packet/receive_frame`, `avcodec_send_frame/receive_packet`, `AVFrame`/`AVPacket`, `avformat_open_input`, `av_find_best_stream`, `av_read_frame`, `avformat_alloc_output_context2`, `av_write_frame`, `av_rescale_q`, ...
+- **Standalone image and audio formats** retain whole-stream semantics: a file is one packet. Decoders return one RGBA frame (images) or one frame holding all samples (audio, `S16` for ≤16-bit sources, otherwise `S32`). Image encoders take one frame; audio encoders collect frames and emit the file on `avcodec_send_frame(ctx, NULL)`.
+- Pixel formats: RGBA, BGRA, RGB24, BGR24, GRAY8. Sample formats: U8, S16, S32, FLT and DBL. The resamplers also accept their planar variants.
+- `libswscale` provides scaling and conversion for packed pixels. `libswresample` and `libavresample` share a linear resampler for packed and planar samples.
+- For `libavresample`, include `<libavresample/avresample.h>` and set the input and output channel layouts, sample rates and sample formats with `av_opt_set_int` before calling `avresample_open`. `avresample_convert` queues excess output, `avresample_read` drains it, and NULL input flushes the interpolation tail. For static linking use `-lavresample -lswresample -lavutil -lm`. Custom channel matrices, input channel maps and sample-count compensation are supported. Set `force_resampling` before opening to enable compensation for equal sample rates.
+- On Berry Linux the runtime RPM supplies `/usr/lib64/cats-avresample/libavresample.so.1` with the `LIBAVRESAMPLE_1` symbols and an option class recognized by the system `libavutil.so.52`. Select it per application with `LD_LIBRARY_PATH=/usr/lib64/cats-avresample`. Rate conversion defaults to a polyphase Kaiser-windowed sinc filter. The ABI supports `filter_size`, `phase_shift` (0–12), `linear_interp`, `cutoff`/`resample_cutoff`, `filter_type` and `kaiser_beta`. Set `filter_size=0` for linear rate conversion. With the CATS source API, set `filter_size` to enable filtering. Dithering and the legacy internal numeric format and mixing precision options are pending.
+- `libpostproc` processes 8-bit planar YUV 4:2:0, 4:2:2, 4:1:1 and 4:4:4. It supports horizontal and vertical deblocking, deringing, automatic level adjustment and linear blend, linear interpolation, cubic interpolation, median, FFmpeg-style and five-tap low-pass deinterlacing. These filters use CATS algorithms. See `pp_help` for supported modes and options.
+- On Berry Linux the runtime RPM also provides `/usr/lib64/cats-postproc/libpostproc.so.52` with versioned `LIBPOSTPROC_52` exports. Select it per application with `LD_LIBRARY_PATH=/usr/lib64/cats-postproc /usr/bin/ffmpeg -i input.mp4 -vf pp=md output.mp4`. See `pp_help` for available modes. Temporal noise reduction and the alternate deblocking modes remain outside this subset.
+- MP4 input exposes AVC and AAC streams with per-sample packets, positions, PTS/DTS and codec configuration. Seekable inputs read metadata and packets on demand, including files with 64-bit chunk offsets. Local fragmented MP4 also reads its track-fragment sample tables from a complete file. Non-seekable inputs still use a buffered file image. Use `av_seek_frame` to seek to a sync sample. AAC-LC decodes immediately. AVC uses the native decoder and emits pictures in display order when the next closed GOP starts or when the caller drains the decoder. Packet decoding supports the AVC subset implemented by CATS and callers must handle `EAGAIN` and send a NULL packet at end of stream. Edit lists support a unit-rate media segment with an optional leading empty segment.
+- Use `avio_alloc_context` with a caller-owned buffer and callbacks to demux and mux through memory or a custom stream. Network protocols remain outside this subset.
+- `libavfilter` connects a `buffer` or `abuffer` to a frame sink through a comma-separated filter chain. Video filters support packed pixels with `scale`, `crop`, `hflip`, `vflip` and `format`. Audio filters support `volume`, `aformat` and `aresample` for packed and planar samples. Filter links in this build have a single input and output per processing stage. For static linking use `-lavfilter -lswscale -lswresample -lavutil -lm`.
+- `libavdevice` lists and opens ALSA devices for S16 PCM capture and playback. Call `avdevice_register_all()` before selecting `alsa` through `av_find_input_format()` or `av_guess_format()`. Capture accepts `sample_rate` and `channels` dictionary options and emits timestamped raw PCM packets. Playback accepts an interleaved S16 PCM stream. Static applications also link `-lasound`. Use `WITH_ALSA=0` to build without ALSA, or the `null` PCM to test without hardware.
+- `make -C libs test` exercises demuxing, encoding and decoding, including exact MP3 sample counts and bit-exact lossless round trips. MP4 tests cover B-frame GOPs, a sparse file with 64-bit chunk offsets beyond 4 GiB, and interleaved fragments generated from `h264-aac-remux.mp4` using Berry Linux FFmpeg with `-map 0 -c copy -movflags empty_moov+frag_keyframe -frag_duration 200000`.
+- The RPMs install the libav compatibility libraries under `/usr/lib64/cats-libav` and compatibility headers under `/usr/include/cats-libav`.
+
+## Standalone shared codecs
+
+The shared build exposes the supported CATS codecs through `libcats_<codec>.so` aliases of the same shared object. Applications include `libcats/codec.h` and call `cats_shared_<codec>_decode` or `cats_shared_<codec>_encode`. These functions use the header-only API's data types, error codes and free helpers. A codec with only one direction implemented returns `CATS_ERR_UNSUPPORTED` for the other direction. See `libs/include/libcats/codecs.def` for the built codec list.
+
+```sh
+cc app.c -Iinclude -Ilibs/include -Llibs/build -Wl,-rpath,"$PWD/libs/build" \
+  -lcats_png -lcats_mp3 -lcats_h264_mp4
+```
+
+For example, `cats_shared_png_decode(data, size, &image)` returns a `cats_image` that the caller releases with `cats_image_free(&image)`. The standalone `libcats_*.so` libraries expose the CATS API. The system ABI libraries listed in the RPM section serve applications linked against Ogg, PNG, TIFF and Vorbis.
+
+## mpg123 file playback
+
+Include `<mpg123.h>` from the CATS headers and link with `-lmpg123` through the CATS library directory. The file playback subset covers opening a local seekable MPEG audio file, reading signed 16-bit PCM, querying its format and length, and sample-accurate seeking. Opening a file decodes it into memory. Feed mode, input callbacks, advanced format selection and the system mpg123 binary ABI are outside this subset.
+
+## GdkPixbuf compatibility on Berry Linux
+
+The optional GIO/GModule build provides `libgdk_pixbuf-2.0.so.0` and the `-lgdk_pixbuf-2.0` link name. The libraries and development headers install under `cats-libav/` alongside the FFmpeg compatibility libraries. Link applications with `-lgdk_pixbuf-2.0` and the flags from `pkg-config --cflags --libs gio-2.0`. To build without this library, use `make -C libs WITH_GDK_PIXBUF=0`.
+
+The compatibility library provides GIF, APNG and lossless WebP animation playback and frame iteration, still images, GdkPixbufLoader signals and format discovery, and synchronous and asynchronous GIO stream operations. The built-in decoders buffer image data and publish pixels when the loader closes. External incremental loaders can publish updates as they receive chunks.
+
+To add formats, use a standard `loaders.cache` generated by `gdk-pixbuf-query-loaders`. The library reads `$LIBDIR/gdk-pixbuf-2.0/2.10.0/loaders.cache` by default. Use `GDK_PIXBUF_MODULE_FILE` for a different cache or call `gdk_pixbuf_init_modules()` with the directory containing one. External modules use the GdkPixbuf 2.x loader vtable and must be marked thread-safe. Available external formats depend on the modules shipped on the target system.
+
+To try the installed compatibility library with an existing application on 64-bit Berry Linux:
+
+```sh
+env LD_LIBRARY_PATH="/usr/lib64/cats-libav${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" application
+```
+
+Built-in APNG playback supports subframes, blend and disposal. Built-in animated WebP supports VP8L replacement frames with no disposal. Formats and WebP modes beyond that support need an external loader that exposes animation frames. Compare the formats and image corpus used by your applications before substituting the library for the system GdkPixbuf package.
+
+## GStreamer file pipeline API
+
+The private `libgstreamer-1.0.so.0` supports a subset of the GStreamer 1.x API for
+applications that construct linear local-file pipelines. Use `gst_parse_launch()`
+or construct and link the elements directly. The library supports `filesrc`,
+`filesink`, `fakesink`, `identity`, `pngdec`/`pngenc`, `jpegdec`/`jpegenc`,
+`wavparse`/`wavenc`, and `flacdec`/`flacenc`. Entering PLAYING processes the
+file synchronously and posts EOS or ERROR on the bus. Bus polling and GLib
+main-loop watches are available.
+
+For development, use the `<gst/gst.h>` header from the `cats-libav` include
+directory and link against `-L/usr/lib64/cats-gstreamer -lgstreamer-1.0` with
+the flags from `pkg-config --cflags --libs gobject-2.0`. To select the
+compatibility library for an application, use `/usr/lib64/cats-gstreamer` in
+`LD_LIBRARY_PATH`. Existing binaries
+can use this library when all of their GStreamer calls and elements are in the
+supported subset. Plugin binaries, dynamic pads, playback, capture, streaming
+and caps negotiation require the system GStreamer libraries.
+
+## FLAC and FLAC++ compatibility
+
+Use `flac-devel` to build applications against the system ABI.
+The RPM and `make -C libs install` place the libraries under `cats-flac/` and the compatibility headers under
+`cats-libav/`. You can select that private build for an existing application
+with `LD_LIBRARY_PATH`.
+
+The CATS frame codec reads and writes native FLAC and Ogg FLAC using file or
+stream callbacks. Chained decoding supports link-by-link playback, reporting
+link lengths and seeking across links. Ogg seeks scan forward within the
+selected link. Decoder callbacks expose the encoded constant, verbatim,
+fixed and LPC subframes, including warmup samples, coefficients, residuals
+and Rice parameters.
+
+The compatibility libraries also support CRC and optional MD5 checks,
+encoder verification and the FLAC metadata API. Compression presets use
+the CATS encoder's coding modes and a single encoding thread. The Xiph
+FLAC 1.5.0 metadata implementation, public headers and C++ wrappers are
+included under the Xiph BSD license.
+
+## 🛠 cats-ffmpeg
+
+An ffmpeg-like tool using only the common API (`cats-ffmpeg.c`).
+
+```
+make
+./build/cats-ffmpeg -y -i input.png output.jpg -q 90
+./build/cats-ffmpeg -y -i input.wav -ar 22050 -ac 1 output.flac
+./build/cats-ffmpeg -y -i input.png -vf scale=320:-1,hflip small.png
+./build/cats-ffmpeg -y -i input.wav -af volume=0.5,aresample=22050 output.wav
+./build/cats-ffmpeg -y -i input.wav -c:a libmp3lame -b:a 128k output.mp3
+./build/cats-ffmpeg -y -i input.wav -c:a aac -b:a 128k output.m4a
+./build/cats-ffmpeg -y -i input.ac3 output.wav
+./build/cats-ffmpeg -y -i input.y4m -c:v h264 output.mp4
+./build/cats-ffmpeg -y -i input.mov output.y4m
+./build/cats-ffmpeg -i input.flac        # print info
+./build/cats-ffmpeg -formats
+```
+
+The input format is detected from the content (TGA by extension only). M4A output defaults to ALAC. Select `-c:a aac` to write AAC-LC in M4A and use an `.aac` output for ADTS. The libavcodec AAC encoder produces ADTS. The `libmp3lame` and `libvorbis` encoder names select the bundled CATS implementations.
+
+Video conversion covers Y4M, HuffYUV and Ut Video in AVI, QuickTime Animation in MOV, the bundled H.264 subset in Annex B and MP4, and VP8 output in IVF. H.264 encoding writes a single video track in 8-bit 4:2:0. MP4 decoding accepts the native CATS MP4 layout. Annex B input uses a 25 fps default. QuickTime Animation conversion supports a single video track at a constant frame rate. See `-formats` for available codecs.
+
+## 📦 RPM
+
+```
+make rpm      # also: make srpm
+```
+
+| package | contents |
+| --- | --- |
+| `cats-codec` | `cats-ffmpeg`, `cats-ffprobe`, `cats-ffplay`, shared CATS codecs, and private compatibility libraries |
+| `cats-codec-ffmpeg` | Optional `ffmpeg`, `ffprobe` and `ffplay` links to the CATS commands |
+| `cats-codec-devel` | Single-header codecs, compatibility headers, static libraries and shared-library linker names |
+
+Install `cats-codec` alongside the Berry Linux multimedia packages. The
+`cats-codec-ffmpeg` subpackage owns `/usr/bin/ffmpeg`, `/usr/bin/ffprobe` and
+`/usr/bin/ffplay` and conflicts with `ffmpeg` and `ffmpeg-free`. On Berry Linux,
+the legacy `ffmpeg` RPM also supplies its shared libraries. Keep that RPM when
+running applications linked to those libraries and invoke the `cats-*` commands
+directly.
+The CATS `ffprobe` can report stream and format
+metadata for local inputs supported by the CATS decoders. It supports
+`-show_entries`, `-show_streams`, `-show_format`, `-select_streams` and the
+default, JSON and CSV output formats. It reads H.264 and AAC track metadata
+directly from MP4, including fragmented files. Seekable MP4 inputs are
+probed without reading the media payload. Other standalone formats use
+the decoder to collect fields for one stream.
+
+`ffplay` plays local files or standard input with the CATS decoders and system
+SDL2. For supported H.264 and AAC in seekable local MP4, including fragmented
+MP4, it reads packets as needed and presents frames by timestamp. Audio is
+fed through a short SDL queue. H.264 decoding buffers the current GOP.
+Other local formats and standard input retain the buffered playback path.
+Supported options include
+`-autoexit`, `-nodisp`, `-an`, `-vn`, `-ss`, `-t`, `-loop`, `-volume`, `-x`,
+`-y`, `-fs` and `-window_title`. Space pauses playback, the left and right
+arrows seek by ten seconds, F toggles fullscreen and Q exits. The build uses
+`pkg-config sdl2` and the original SDL2 development headers. Network input,
+subtitle playback, filtering, and unsupported CATS codecs and containers need
+further work. The legacy server tool and FFmpeg shared-library ABIs also remain
+outside the current replacement.
+
+The RPM installs the CATS FLAC and Ogg libraries under
+`/usr/lib64/cats-flac` and `/usr/lib64/cats-ogg`. Use the corresponding
+directory in an application's library search path to select either one.
+`libogg-devel` supplies the public Ogg headers used for the build, and
+`make -C libs` builds the Ogg library when `pkg-config ogg` is available.
+CATS provides its own PNG, TIFF and Vorbis APIs through the single-header codecs.
+
+`make test` runs during the build (plain `-O2`, no `-ffast-math`). The version is the date in Tokyo time.
+
+## ✅ Tests
+
+- `make test`: round trip through the common API for every codec (lossless = bit exact), all 44 headers in one translation unit, a CLI smoke test.
+- `FFMPEG=/path/to/ffmpeg python3 tests/ffmpeg_crosscheck.py`: both directions against a real ffmpeg (cats-ffmpeg writes → ffmpeg reads, and the reverse). Lossless formats must match bit for bit; lossy ones are scored by PSNR/SNR.
+
+## 📜 License
+
+- Own code: **MPL-2.0** (`LICENSE`); the `SPDX-License-Identifier` at the top of each header is authoritative.
+- Bundled MIT/BSD notices are in `licenses/` (AV1, JXL, Theora, Speex, and FilmCraft for Opus/CELT/SILK). Those parts keep their own license.
+- Numeric tables fixed by a standard (Huffman/VLC, quantizers, windows) are treated as standard data; the standard is cited in each header.
+- G.726 / G.722 are rewritten from the ITU-T block descriptions.
+- This is not legal advice or a guarantee: check the licenses yourself before redistributing.
