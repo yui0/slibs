@@ -250,9 +250,72 @@ static void test_pixdata_csource(void)
   g_string_free(source, TRUE);
 }
 
+static void test_jpeg_metadata(void)
+{
+  const guint8 metadata[] = {
+    0xff, 0xe1, 0, 34, 'E','x','i','f',0,0,
+    'I','I',42,0,8,0,0,0,1,0,0x12,1,3,0,1,0,0,0,6,0,0,0,0,0,0,0,
+    0xff, 0xe0, 0, 16, 'J','F','I','F',0,1,2,1,0,72,0,96,0,0
+  };
+  g_autoptr(GdkPixbuf) pic = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 4, 2);
+  gdk_pixbuf_fill(pic, 0x2080e0ff);
+  g_autofree gchar *jpeg = NULL;
+  gsize length = 0;
+  g_autoptr(GError) error = NULL;
+  g_assert_true(gdk_pixbuf_save_to_buffer(pic, &jpeg, &length, "jpeg", &error, NULL));
+  g_assert_no_error(error);
+  g_autoptr(GByteArray) input = g_byte_array_new();
+  g_byte_array_append(input, (guint8 *)jpeg, 2);
+  g_byte_array_append(input, metadata, sizeof metadata);
+  g_byte_array_append(input, (guint8 *)jpeg + 2, length - 2);
+  g_autoptr(GInputStream) stream = g_memory_input_stream_new_from_data(input->data, input->len, NULL);
+  g_autoptr(GdkPixbuf) scaled = gdk_pixbuf_new_from_stream_at_scale(stream, 8, 4, TRUE, NULL, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(scaled);
+  g_assert_cmpstr(gdk_pixbuf_get_option(scaled, "orientation"), ==, "6");
+  g_assert_cmpstr(gdk_pixbuf_get_option(scaled, "x-dpi"), ==, "72");
+  g_assert_cmpstr(gdk_pixbuf_get_option(scaled, "y-dpi"), ==, "96");
+  g_autoptr(GdkPixbuf) rotated = gdk_pixbuf_apply_embedded_orientation(scaled);
+  g_assert_cmpint(gdk_pixbuf_get_width(rotated), ==, 4);
+  g_assert_cmpint(gdk_pixbuf_get_height(rotated), ==, 8);
+  g_assert_null(gdk_pixbuf_get_option(rotated, "orientation"));
+  g_assert_cmpstr(gdk_pixbuf_get_option(rotated, "x-dpi"), ==, "72");
+}
+
+static void test_interpolation(void)
+{
+  g_autoptr(GdkPixbuf) source = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 8, 1);
+  guchar *pixels = gdk_pixbuf_get_pixels(source);
+  for (int i = 0; i < 8; i++) {
+    const guchar value[] = {i & 1 ? 255 : 0, 0, i & 1 ? 0 : 255, i & 1 ? 0 : 255};
+    memcpy(pixels + i * 4, value, sizeof value);
+  }
+  const guchar average[] = {0, 0, 255, 127};
+  for (int interpolation = GDK_INTERP_TILES; interpolation <= GDK_INTERP_HYPER; interpolation++) {
+    g_autoptr(GdkPixbuf) small = gdk_pixbuf_scale_simple(source, 1, 1, interpolation);
+    g_assert_nonnull(small);
+    g_assert_cmpmem(gdk_pixbuf_read_pixels(small), 4, average, 4);
+  }
+  g_autoptr(GdkPixbuf) fractional = gdk_pixbuf_scale_simple(source, 10, 1, GDK_INTERP_BILINEAR);
+  g_assert_nonnull(fractional);
+  const guchar *fractional_row = gdk_pixbuf_read_pixels(fractional);
+  g_assert_cmpint(ABS((int)fractional_row[11] - 111), <=, 1);
+  g_autoptr(GdkPixbuf) direct = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 8, 1);
+  gdk_pixbuf_scale(source, direct, 0, 0, 8, 1, 0, 0, 1, 1, GDK_INTERP_NEAREST);
+  g_assert_cmpmem(gdk_pixbuf_read_pixels(direct), 32, pixels, 32);
+  gdk_pixbuf_scale(source, direct, 0, 0, 8, 1, 0, 0, 1, 1, GDK_INTERP_HYPER);
+  const guchar *row = gdk_pixbuf_read_pixels(direct);
+  g_assert_cmpint(row[3], <, 255);
+  g_assert_cmpint(row[7], >, 0);
+  g_assert_cmpint(row[0], ==, 0);
+  g_assert_cmpint(row[4], ==, 0);
+}
+
 int main(int argc, char **argv)
 {
   test_pixdata_csource();
+  test_jpeg_metadata();
+  test_interpolation();
   GError *error = NULL;
   GdkPixbuf *p = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 3, 2);
   g_assert_true(GDK_IS_PIXBUF(p));

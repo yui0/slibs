@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: Fraunhofer FDK AAC Codec Library
+Description: Fraunhofer FDK AAC Codec Library (CATS)
+Version: 2.0.3
+Libs: -L${libdir} -lfdk-aac
+Cflags: -I${includedir}/fdk-aac

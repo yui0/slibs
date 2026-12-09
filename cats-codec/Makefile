@@ -26,6 +26,7 @@ endif
 DIST_NAME    := $(RPM_NAME)-$(RPM_VERSION)
 TARBALL      := $(DIST_NAME).tar
 RPMBUILD_DIR := $(CURDIR)/rpmbuild
+ALSA_HEADER  ?= $(firstword $(wildcard libs/include/alsa.h ../alsa.h))
 RPM_DIST     := $(CURDIR)/.rpm-dist
 PREFIX       ?= /usr/local
 DESTDIR      ?=
@@ -73,6 +74,14 @@ test: build/api_test build/video_test build/all_headers build/cats-ffmpeg build/
 	  printf '0,h264,video,32,32\n1,aac,audio,44100,1\n' | \
 	    { ./build/cats-ffprobe -v error -show_entries stream=index,codec_name,codec_type,width,height,sample_rate,channels -of csv=p=0 "$$input" > build/probe-mp4.csv && cmp - build/probe-mp4.csv; } || exit 1; \
 	done
+	./build/cats-ffmpeg -y -i tests/fixtures/h264-aac-remux.mp4 -map 0:a:0 -map 0:v:0 -c copy build/remux.mp4
+	printf '0,aac\n1,h264\n' > build/remux-expected.csv
+	./build/cats-ffprobe -show_entries stream=index,codec_name -of csv=p=0 build/remux.mp4 > build/remux.csv
+	cmp build/remux-expected.csv build/remux.csv
+	./build/cats-ffmpeg -y -i tests/fixtures/h264-aac-fragmented.mp4 -map 0 -c copy build/remux-fragmented.mp4
+	printf '0,h264\n1,aac\n' > build/remux-fragmented-expected.csv
+	./build/cats-ffprobe -show_entries stream=index,codec_name -of csv=p=0 build/remux-fragmented.mp4 > build/remux-fragmented.csv
+	cmp build/remux-fragmented-expected.csv build/remux-fragmented.csv
 	test "$$(./build/cats-ffprobe -select_streams a:0 -show_entries stream=index -of csv=p=0 - < tests/fixtures/h264-aac-remux.mp4)" = 1
 	test "$$(./build/cats-ffprobe -select_streams v:1 -show_entries stream=index:format=nb_streams -of json tests/fixtures/h264-aac-remux.mp4)" = '{"programs":[],"streams":[],"format":{"nb_streams":2}}'
 	printf 'P6\n2 1\n255\n\377\000\000\000\377\000' > build/filter.ppm
@@ -83,6 +92,10 @@ test: build/api_test build/video_test build/all_headers build/cats-ffmpeg build/
 	printf '\364\001\014\376' > build/filter-expected.s16le
 	./build/cats-ffmpeg -y -i build/filter.wav -af volume=0.5 build/filter-out.wav
 	tail -c 4 build/filter-out.wav | cmp build/filter-expected.s16le -
+	./build/cats-ffmpeg -y -i build/filter.ppm build/test.jp2
+	./build/cats-ffmpeg -y -i build/test.jp2 -c:v libopenjpeg build/test.j2k
+	./build/cats-ffmpeg -y -i build/test.j2k build/test-jpeg2000.ppm
+	cmp build/filter.ppm build/test-jpeg2000.ppm
 	$(MAKE) -C libs test
 
 libs:
@@ -109,6 +122,7 @@ dist-src:
 	  --exclude='*.tar.gz' \
 	  --exclude='*.rpm' \
 	  -cf - . | tar -C $(RPM_DIST)/$(DIST_NAME) -xf -
+	install -m 0644 "$(ALSA_HEADER)" "$(RPM_DIST)/$(DIST_NAME)/libs/include/alsa.h"
 	tar -C $(RPM_DIST) -cf $(TARBALL) $(DIST_NAME)
 	rm -rf $(RPM_DIST)
 	@echo "Created $(TARBALL)"

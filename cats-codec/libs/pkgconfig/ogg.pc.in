@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: ogg
+Description: ogg compatibility library (CATS)
+Version: 1.3.6
+Libs: -L${libdir} -logg
+Cflags: -I${includedir}

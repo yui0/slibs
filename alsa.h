@@ -11,9 +11,19 @@
  *
  * */
 
-// Use the newer ALSA API
-#define ALSA_PCM_NEW_HW_PARAMS_API
+#ifndef SLIBS_ALSA_AUDIO_H
+#define SLIBS_ALSA_AUDIO_H
+
 #include <alsa/asoundlib.h>
+#include <string.h>
+#include <limits.h>
+
+#ifdef SLIBS_ALSA_AVDEVICE
+#define SLIBS_AUDIO_API static inline
+enum { AUDIO_CAPTURE = 0, AUDIO_PLAYBACK = 1, AUDIO_NONBLOCK = 2 };
+#else
+#define SLIBS_AUDIO_API
+#endif
 
 typedef struct {
 	snd_pcm_t *handle;
@@ -31,8 +41,9 @@ typedef struct {
 	int format;
 } AUDIO;
 
-int AUDIO_init(AUDIO *thiz, char *dev, unsigned int freq, int ch, int frames, int flag, int format)
+SLIBS_AUDIO_API int AUDIO_init(AUDIO *thiz, const char *dev, unsigned int freq, int ch, int frames, int flag, int format)
 {
+#ifndef SLIBS_ALSA_AVDEVICE
 	// Remember the request so AUDIO_reopen() can recreate it later, after
 	// a AUDIO_release() has closed the handle to free up the sound card.
 	snprintf(thiz->dev, sizeof(thiz->dev), "%s", dev ? dev : "default");
@@ -41,7 +52,40 @@ int AUDIO_init(AUDIO *thiz, char *dev, unsigned int freq, int ch, int frames, in
 	thiz->req_frames = frames;
 	thiz->flag = flag;
 	thiz->format = format;
+#else
+  thiz->ch = ch;
+#endif
 
+#ifdef SLIBS_ALSA_AVDEVICE
+  /* libavdevice advertises the requested sample rate. Keep that contract by
+   * using ALSA's exact-rate interleaved setup and preserving native errors. */
+  thiz->handle = NULL;
+  thiz->buffer = NULL;
+  int playback = flag & AUDIO_PLAYBACK, nonblock = flag & AUDIO_NONBLOCK;
+  if (!freq || ch < 1 || ch > 64 || frames < 1 || frames > INT_MAX / (ch * 2))
+    return -EINVAL;
+  if (playback && nonblock)
+    return -ENOSYS;
+  int ret = snd_pcm_open(&thiz->handle, dev && *dev ? dev : "default",
+                        playback ? SND_PCM_STREAM_PLAYBACK : SND_PCM_STREAM_CAPTURE,
+                        nonblock ? SND_PCM_NONBLOCK : 0);
+  if (ret < 0)
+    return ret;
+  ret = snd_pcm_set_params(thiz->handle, (snd_pcm_format_t)format,
+                          SND_PCM_ACCESS_RW_INTERLEAVED, (unsigned)ch, freq, 1, 50000);
+  thiz->frames = (snd_pcm_uframes_t)frames;
+  thiz->size = frames * ch * 2;
+  if (ret >= 0 && !playback) {
+    thiz->buffer = (char *)malloc((size_t)thiz->size);
+    if (!thiz->buffer)
+      ret = -ENOMEM;
+  }
+  if (ret < 0) {
+    snd_pcm_close(thiz->handle);
+    thiz->handle = NULL;
+  }
+  return ret;
+#else
 	// Open PCM device.
 	thiz->handle = NULL;
 	int rc = snd_pcm_open(&thiz->handle, dev, flag ? SND_PCM_STREAM_PLAYBACK : SND_PCM_STREAM_CAPTURE, 0);
@@ -56,7 +100,13 @@ int AUDIO_init(AUDIO *thiz, char *dev, unsigned int freq, int ch, int frames, in
 
 	// Allocate a hardware parameters object.
 	snd_pcm_hw_params_t *params;
-	snd_pcm_hw_params_alloca(&params);
+	if (snd_pcm_hw_params_malloc(&params) < 0) {
+		fprintf(stderr, "cannot allocate hw params\n");
+		snd_pcm_hw_params_free(params);
+		snd_pcm_close(thiz->handle);
+		thiz->handle = NULL;
+		return 1;
+	}
 
 	// Fill it in with default values.
 	snd_pcm_hw_params_any(thiz->handle, params);
@@ -66,6 +116,7 @@ int AUDIO_init(AUDIO *thiz, char *dev, unsigned int freq, int ch, int frames, in
 	rc = snd_pcm_hw_params_set_access(thiz->handle, params, SND_PCM_ACCESS_RW_INTERLEAVED);
 	if (rc < 0) {
 		fprintf(stderr, "cannot set access type (%s)\n", snd_strerror(rc));
+		snd_pcm_hw_params_free(params);
 		snd_pcm_close(thiz->handle);
 		thiz->handle = NULL;
 		return 1;
@@ -75,6 +126,7 @@ int AUDIO_init(AUDIO *thiz, char *dev, unsigned int freq, int ch, int frames, in
 	rc = snd_pcm_hw_params_set_format(thiz->handle, params, format ? format : SND_PCM_FORMAT_S16_LE);
 	if (rc < 0) {
 		fprintf(stderr, "cannot set sample format (%s)\n", snd_strerror(rc));
+		snd_pcm_hw_params_free(params);
 		snd_pcm_close(thiz->handle);
 		thiz->handle = NULL;
 		return 1;
@@ -84,6 +136,7 @@ int AUDIO_init(AUDIO *thiz, char *dev, unsigned int freq, int ch, int frames, in
 	rc = snd_pcm_hw_params_set_channels(thiz->handle, params, ch);
 	if (rc < 0) {
 		fprintf(stderr, "cannot set channel count (%s)\n", snd_strerror(rc));
+		snd_pcm_hw_params_free(params);
 		snd_pcm_close(thiz->handle);
 		thiz->handle = NULL;
 		return 1;
@@ -97,6 +150,7 @@ int AUDIO_init(AUDIO *thiz, char *dev, unsigned int freq, int ch, int frames, in
 	rc = snd_pcm_hw_params_set_rate_near(thiz->handle, params, &freq, &dir);
 	if (rc < 0) {
 		fprintf(stderr, "cannot set sample rate (%s)\n", snd_strerror(rc));
+		snd_pcm_hw_params_free(params);
 		snd_pcm_close(thiz->handle);
 		thiz->handle = NULL;
 		return 1;
@@ -140,6 +194,7 @@ int AUDIO_init(AUDIO *thiz, char *dev, unsigned int freq, int ch, int frames, in
 	rc = snd_pcm_hw_params(thiz->handle, params);
 	if (rc < 0) {
 		fprintf(stderr, "unable to set parameters (%s)\n", snd_strerror(rc));
+		snd_pcm_hw_params_free(params);
 		snd_pcm_close(thiz->handle);
 		thiz->handle = NULL;
 		return 1;
@@ -149,13 +204,25 @@ int AUDIO_init(AUDIO *thiz, char *dev, unsigned int freq, int ch, int frames, in
 	snd_pcm_hw_params_get_period_size(params, &thiz->frames, &dir);
 //	thiz->size = thiz->frames * 2 * ch; /* 2 bytes/sample, 2 channels */
 	thiz->size = thiz->frames * 4 * ch; /* 4 bytes/sample, 2 channels */
+	snd_pcm_hw_params_free(params);
 	thiz->buffer = (char*)malloc(thiz->size);
 
 	return 0;
+#endif
 }
 
-int AUDIO_frame(AUDIO *thiz)
+SLIBS_AUDIO_API int AUDIO_frame(AUDIO *thiz)
 {
+#ifdef SLIBS_ALSA_AVDEVICE
+  /* ALSA's null PCM reports frames without writing samples. */
+  memset(thiz->buffer, 0, (size_t)thiz->size);
+  snd_pcm_sframes_t frames = snd_pcm_readi(thiz->handle, thiz->buffer, thiz->frames);
+  if (frames < 0 && frames != -EAGAIN) {
+    int ret = snd_pcm_recover(thiz->handle, (int)frames, 1);
+    frames = ret < 0 ? ret : snd_pcm_readi(thiz->handle, thiz->buffer, thiz->frames);
+  }
+  return frames ? (int)frames : -EAGAIN;
+#else
 	int rc = snd_pcm_readi(thiz->handle, thiz->buffer, thiz->frames);
 	if (rc == -EPIPE) {
 		// EPIPE means overrun
@@ -167,10 +234,28 @@ int AUDIO_frame(AUDIO *thiz)
 		fprintf(stderr, "short read, read %d frames\n", rc);
 	}
 	return rc;
+#endif
 }
 
-int AUDIO_play(AUDIO *thiz, char *data, int frames)
+SLIBS_AUDIO_API int AUDIO_play(AUDIO *thiz, char *data, int frames)
 {
+#ifdef SLIBS_ALSA_AVDEVICE
+  if (!thiz || !thiz->handle || frames < 0 || (frames && !data))
+    return -EINVAL;
+  int done = 0;
+  while (done < frames) {
+    const char *at = data + (size_t)done * thiz->ch * 2;
+    snd_pcm_sframes_t sent = snd_pcm_writei(thiz->handle, at, (unsigned)(frames - done));
+    if (sent < 0) {
+      int ret = snd_pcm_recover(thiz->handle, (int)sent, 1);
+      sent = ret < 0 ? ret : snd_pcm_writei(thiz->handle, at, (unsigned)(frames - done));
+    }
+    if (sent <= 0)
+      return sent ? (int)sent : -EIO;
+    done += (int)sent;
+  }
+  return done;
+#else
 	if (!thiz || !thiz->handle) return -1;
 	int done = 0;
 	while (done < frames) {
@@ -194,8 +279,10 @@ int AUDIO_play(AUDIO *thiz, char *data, int frames)
 		done += rc;
 	}
 	return done;
+#endif
 }
 
+#ifndef SLIBS_ALSA_AVDEVICE
 int AUDIO_play0(AUDIO *thiz)
 {
 	return AUDIO_play(thiz, thiz->buffer, thiz->frames);
@@ -207,10 +294,14 @@ void AUDIO_wait(AUDIO *thiz, int msec)
 	snd_pcm_wait(thiz->handle, msec);
 }
 
-void AUDIO_close(AUDIO *thiz)
+#endif
+
+SLIBS_AUDIO_API void AUDIO_close(AUDIO *thiz)
 {
 	if (thiz->handle) {
+#ifndef SLIBS_ALSA_AVDEVICE
 		snd_pcm_drain(thiz->handle);
+#endif
 		snd_pcm_close(thiz->handle);
 		thiz->handle = NULL;
 	}
@@ -218,6 +309,7 @@ void AUDIO_close(AUDIO *thiz)
 	thiz->buffer = NULL;
 }
 
+#ifndef SLIBS_ALSA_AVDEVICE
 // Fully lets go of the sound card: drains and snd_pcm_close()'s the handle,
 // so another process can open the same device while we're "paused". Unlike
 // snd_pcm_pause(), this actually releases the hardware. The AUDIO struct
@@ -281,22 +373,25 @@ static snd_mixer_elem_t *AUDIO_find_playback_volume(snd_mixer_t *mixer)
 		"Master", "PCM", "Speaker", "Headphone", "Playback", "Digital", NULL
 	};
 	snd_mixer_selem_id_t *sid;
-	snd_mixer_selem_id_alloca(&sid);
+	if (snd_mixer_selem_id_malloc(&sid) < 0) return NULL;
 	snd_mixer_selem_id_set_index(sid, 0);
 
 	for (int i = 0; prefer[i]; i++) {
 		snd_mixer_selem_id_set_name(sid, prefer[i]);
 		snd_mixer_elem_t *elem = snd_mixer_find_selem(mixer, sid);
 		if (elem && snd_mixer_selem_has_playback_volume(elem)) {
+			snd_mixer_selem_id_free(sid);
 			return elem;
 		}
 	}
 	for (snd_mixer_elem_t *elem = snd_mixer_first_elem(mixer); elem;
 	     elem = snd_mixer_elem_next(elem)) {
 		if (snd_mixer_selem_has_playback_volume(elem)) {
+			snd_mixer_selem_id_free(sid);
 			return elem;
 		}
 	}
+	snd_mixer_selem_id_free(sid);
 	return NULL;
 }
 
@@ -369,3 +464,61 @@ int AUDIO_set_volume(const char *card, float vol)
 	snd_mixer_close(mixer);
 	return 0;
 }
+
+#else
+
+static int cats_add_alsa_device(AVDeviceInfoList *list, char *name, char *description)
+{
+  AVDeviceInfo *item;
+  AVDeviceInfo **entries;
+  if ((size_t)list->nb_devices >= INT_MAX / sizeof(*entries))
+    return AVERROR(ENOMEM);
+  item = av_mallocz(sizeof *item);
+  if (!item)
+    return AVERROR(ENOMEM);
+  entries = av_realloc(list->devices, (list->nb_devices + 1) * sizeof(*entries));
+  if (!entries) {
+    av_free(item);
+    return AVERROR(ENOMEM);
+  }
+  item->device_name = name;
+  item->device_description = description;
+  list->devices = entries;
+  if (!strcmp(name, "default"))
+    list->default_device = list->nb_devices;
+  list->devices[list->nb_devices++] = item;
+  return 0;
+}
+
+static int cats_list_alsa(AVDeviceInfoList *list, int capture)
+{
+  const char *direction = capture ? "Input" : "Output";
+  void **hints = NULL;
+  int ret = snd_device_name_hint(-1, "pcm", &hints);
+  if (ret < 0)
+    return ret;
+  for (void **hint = hints; hint && *hint; hint++) {
+    char *name = snd_device_name_get_hint(*hint, "NAME");
+    char *description = snd_device_name_get_hint(*hint, "DESC");
+    char *io = snd_device_name_get_hint(*hint, "IOID");
+    if (name && (!io || !strcmp(io, direction))) {
+      ret = cats_add_alsa_device(list, name, description);
+      if (ret >= 0) {
+        name = NULL;
+        description = NULL;
+      }
+    }
+    free(name);
+    free(description);
+    free(io);
+    if (ret < 0)
+      break;
+  }
+  snd_device_name_free_hint(hints);
+  return ret;
+}
+
+#endif /* SLIBS_ALSA_AVDEVICE */
+
+#undef SLIBS_AUDIO_API
+#endif /* SLIBS_ALSA_AUDIO_H */

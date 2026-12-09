@@ -33,6 +33,8 @@ extern "C" {
 #define AVFMT_NOFILE 1
 #define AVFMT_FLAG_NONBLOCK 0x0004
 #define AVFMT_FLAG_CUSTOM_IO 0x0080
+/* Fail MP4 opening if any track cannot be exposed by this demuxer. */
+#define AVFMT_FLAG_CATS_STRICT_TRACKS 0x01000000
 #define AVIO_SEEKABLE_NORMAL 1
 #define AVSEEK_SIZE 0x10000
 #define AVSEEK_FORCE 0x20000

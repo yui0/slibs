@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: opus
+Description: opus (CATS)
+Version: 1.6
+Libs: -L${libdir} -lopus
+Cflags: -I${includedir}/opus

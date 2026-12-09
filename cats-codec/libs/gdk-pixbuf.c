@@ -11,7 +11,6 @@
 #include "gdk-pixbuf/gdk-pixbuf.h"
 #include "gdk-pixbuf/gdk-pixdata.h"
 #include "libcats/codec.h"
-#include "libswscale/swscale.h"
 #include "cats_gif.h"
 #include "cats_png.h"
 #include "cats_webp.h"
@@ -306,7 +305,7 @@ typedef struct {
 #define IMAGE(name) {#name, cats_shared_##name##_decode, cats_shared_##name##_encode}
 static const ImageCodec codecs[] = {
   IMAGE(png), IMAGE(jpeg), IMAGE(gif), IMAGE(bmp), IMAGE(tiff), IMAGE(pnm),
-  IMAGE(qoi), IMAGE(webp), IMAGE(dds), IMAGE(tga)
+  IMAGE(qoi), IMAGE(webp), IMAGE(dds), IMAGE(tga), IMAGE(jpeg2000)
 };
 #undef IMAGE
 
@@ -315,6 +314,180 @@ GdkPixbuf *gdk_pixbuf_new_from_file(const char *filename, GError **error)
   g_autoptr(GdkPixbufAnimation) animation = cats_pixbuf_load_file(filename, FALSE, error);
   GdkPixbuf *pixbuf = animation ? gdk_pixbuf_animation_get_static_image(animation) : NULL;
   return pixbuf ? g_object_ref(pixbuf) : NULL;
+}
+
+static guint16 metadata_u16(const guint8 *p, gboolean be)
+{
+  return be ? ((guint16)p[0] << 8) | p[1] : ((guint16)p[1] << 8) | p[0];
+}
+
+static guint32 metadata_u32(const guint8 *p, gboolean be)
+{
+  guint32 first = metadata_u16(p, be), second = metadata_u16(p + 2, be);
+  return be ? (first << 16) | second : (second << 16) | first;
+}
+
+static void set_density(GdkPixbuf *pixbuf, const char *key, double dpi)
+{
+  if (dpi >= 0.5 && dpi <= G_MAXINT) {
+    char number[16];
+    g_snprintf(number, sizeof number, "%u", (unsigned)round(dpi));
+    gdk_pixbuf_set_option(pixbuf, key, number);
+  }
+}
+
+static void read_tiff_metadata(GdkPixbuf *pixbuf, const guint8 *data, gsize size, gboolean density)
+{
+  if (size < 8 || (memcmp(data, "II", 2) && memcmp(data, "MM", 2)))
+    return;
+  gboolean be = data[0] == 'M';
+  if (metadata_u16(data + 2, be) != 42)
+    return;
+  guint32 offset = metadata_u32(data + 4, be);
+  if (offset < 8 || offset > size - 2)
+    return;
+  unsigned count = metadata_u16(data + offset, be);
+  if (count > (size - offset - 2) / 12)
+    return;
+  unsigned unit = 2;
+  double resolution[2] = {0, 0};
+  const guint8 *entry = data + offset + 2;
+  for (unsigned i = 0; i < count; i++, entry += 12) {
+    unsigned tag = metadata_u16(entry, be), type = metadata_u16(entry + 2, be);
+    if (metadata_u32(entry + 4, be) != 1)
+      continue;
+    if (tag == 0x112 && type == 3) {
+      unsigned orientation = metadata_u16(entry + 8, be);
+      if (orientation >= 1 && orientation <= 8) {
+        char value[] = {'0' + orientation, 0};
+        gdk_pixbuf_set_option(pixbuf, "orientation", value);
+      }
+    } else if (density && tag == 0x128 && type == 3) {
+      unit = metadata_u16(entry + 8, be);
+    } else if (density && (tag == 0x11a || tag == 0x11b) && type == 5) {
+      guint32 value = metadata_u32(entry + 8, be);
+      if (size >= 8 && value <= size - 8) {
+        guint32 denominator = metadata_u32(data + value + 4, be);
+        if (denominator)
+          resolution[tag - 0x11a] = (double)metadata_u32(data + value, be) / denominator;
+      }
+    }
+  }
+  if (density && (unit == 2 || unit == 3)) {
+    double scale = unit == 3 ? 2.54 : 1;
+    set_density(pixbuf, "x-dpi", resolution[0] * scale);
+    set_density(pixbuf, "y-dpi", resolution[1] * scale);
+  }
+}
+
+static void set_profile(GdkPixbuf *pixbuf, const guint8 *profile, gsize size)
+{
+  if (size) {
+    g_autofree gchar *encoded = g_base64_encode(profile, size);
+    gdk_pixbuf_set_option(pixbuf, "icc-profile", encoded);
+  }
+}
+
+enum { MAX_PROFILE_SIZE = 16 * 1024 * 1024 };
+
+static void read_jpeg_metadata(GdkPixbuf *pixbuf, const guint8 *data, gsize size)
+{
+  struct { const guint8 *data; gsize size; } icc[256] = {{0}};
+  const guint8 *exif = NULL;
+  gsize exif_size = 0, profile_size = 0;
+  unsigned parts = 0, received = 0;
+  gboolean bad_profile = FALSE;
+  for (gsize pos = 2; size - pos >= 4 && data[pos++] == 0xff;) {
+    while (pos < size && data[pos] == 0xff)
+      pos++;
+    if (size - pos < 3)
+      break;
+    unsigned marker = data[pos++];
+    unsigned length = metadata_u16(data + pos, TRUE);
+    if (marker == 0xda || marker == 0xd9 || length < 2 || length > size - pos)
+      break;
+    const guint8 *payload = data + pos + 2;
+    gsize bytes = length - 2;
+    if (marker == 0xe0 && bytes >= 14 && !memcmp(payload, "JFIF\0", 5)) {
+      unsigned unit = payload[7];
+      if (unit == 1 || unit == 2) {
+        double scale = unit == 2 ? 2.54 : 1;
+        set_density(pixbuf, "x-dpi", metadata_u16(payload + 8, TRUE) * scale);
+        set_density(pixbuf, "y-dpi", metadata_u16(payload + 10, TRUE) * scale);
+      }
+    } else if (marker == 0xe1 && bytes >= 14 && !memcmp(payload, "Exif\0\0", 6) && !exif) {
+      exif = payload + 6;
+      exif_size = bytes - 6;
+    } else if (marker == 0xe2 && bytes >= 14 && !memcmp(payload, "ICC_PROFILE\0", 12)) {
+      unsigned part = payload[12], total = payload[13];
+      if (!part || part > total || (parts && parts != total) || icc[part].data ||
+          bytes - 14 > MAX_PROFILE_SIZE - profile_size) {
+        bad_profile = TRUE;
+      } else {
+        parts = total;
+        received++;
+        icc[part].data = payload + 14;
+        icc[part].size = bytes - 14;
+        profile_size += bytes - 14;
+      }
+    }
+    pos += length;
+  }
+  if (exif)
+    read_tiff_metadata(pixbuf, exif, exif_size, TRUE);
+  if (!bad_profile && parts == received && profile_size) {
+    g_autofree guint8 *profile = g_try_malloc(profile_size);
+    if (profile) {
+      gsize offset = 0;
+      for (unsigned i = 1; i <= parts; i++) {
+        memcpy(profile + offset, icc[i].data, icc[i].size);
+        offset += icc[i].size;
+      }
+      set_profile(pixbuf, profile, profile_size);
+    }
+  }
+}
+
+static void read_png_profile(GdkPixbuf *pixbuf, const guint8 *data, gsize size)
+{
+  const guint8 *end = memchr(data, 0, size);
+  gsize name = end ? (gsize)(end - data) : 0;
+  if (!name || name > 79 || size <= name + 2 || end[1] != 0)
+    return;
+  g_autoptr(GInputStream) compressed = g_memory_input_stream_new_from_data(end + 2, size - name - 2, NULL);
+  g_autoptr(GZlibDecompressor) zlib = g_zlib_decompressor_new(G_ZLIB_COMPRESSOR_FORMAT_ZLIB);
+  g_autoptr(GInputStream) stream = g_converter_input_stream_new(compressed, G_CONVERTER(zlib));
+  g_autoptr(GByteArray) profile = g_byte_array_new();
+  guint8 buffer[4096];
+  gssize n;
+  while ((n = g_input_stream_read(stream, buffer, sizeof buffer, NULL, NULL)) > 0) {
+    if ((gsize)n > MAX_PROFILE_SIZE - profile->len)
+      return;
+    g_byte_array_append(profile, buffer, n);
+  }
+  if (!n)
+    set_profile(pixbuf, profile->data, profile->len);
+}
+
+static void read_png_metadata(GdkPixbuf *pixbuf, const guint8 *data, gsize size)
+{
+  gboolean found_profile = FALSE;
+  for (gsize pos = 8; size - pos >= 12;) {
+    guint32 length = metadata_u32(data + pos, TRUE);
+    const guint8 *type = data + pos + 4, *payload = type + 4;
+    if (length > size - pos - 12 || !memcmp(type, "IEND", 4))
+      break;
+    if (length == 9 && !memcmp(type, "pHYs", 4) && payload[8] == 1) {
+      set_density(pixbuf, "x-dpi", metadata_u32(payload, TRUE) * 0.0254);
+      set_density(pixbuf, "y-dpi", metadata_u32(payload + 4, TRUE) * 0.0254);
+    } else if (!memcmp(type, "eXIf", 4)) {
+      read_tiff_metadata(pixbuf, payload, length, FALSE);
+    } else if (!found_profile && !memcmp(type, "iCCP", 4)) {
+      read_png_profile(pixbuf, payload, length);
+      found_profile = TRUE;
+    }
+    pos += (gsize)length + 12;
+  }
 }
 
 GdkPixbuf *cats_pixbuf_decode(const guint8 *contents, gsize bytes, const char *filename,
@@ -327,6 +500,7 @@ GdkPixbuf *cats_pixbuf_decode(const guint8 *contents, gsize bytes, const char *f
   cats_image image = {0};
   const gchar *extension = filename ? strrchr(filename, '.') : NULL;
   int failure = CATS_ERR_FORMAT;
+  const char *decoded_type = NULL;
   for (size_t i = 0; i < G_N_ELEMENTS(codecs); i++) {
     if (type ? strcmp(codecs[i].name, type) != 0 :
         (!cats_pixbuf_format_find(codecs[i].name, FALSE) ||
@@ -335,6 +509,7 @@ GdkPixbuf *cats_pixbuf_decode(const guint8 *contents, gsize bytes, const char *f
     }
     int rc = codecs[i].decode((const uint8_t *)contents, bytes, &image);
     if (rc == CATS_OK) {
+      decoded_type = codecs[i].name;
       break;
     }
     if (rc != CATS_ERR_FORMAT && failure == CATS_ERR_FORMAT) {
@@ -375,6 +550,12 @@ GdkPixbuf *cats_pixbuf_decode(const guint8 *contents, gsize bytes, const char *f
   cats_image_free(&image);
   if (!p) {
     g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY, "Cannot allocate pixel buffer");
+  } else if (!g_strcmp0(decoded_type, "jpeg") && bytes >= 2) {
+    read_jpeg_metadata(p, contents, bytes);
+  } else if (!g_strcmp0(decoded_type, "png") && bytes >= 8) {
+    read_png_metadata(p, contents, bytes);
+  } else if (!g_strcmp0(decoded_type, "tiff")) {
+    read_tiff_metadata(p, contents, bytes, TRUE);
   }
   return p;
 }
@@ -391,17 +572,8 @@ GdkPixbuf *gdk_pixbuf_scale_simple(const GdkPixbuf *p, int width, int height, Gd
   if (!dst) {
     return NULL;
   }
-  enum AVPixelFormat format = p->channels == 4 ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
-  int flags = interp == GDK_INTERP_NEAREST ? SWS_POINT : interp == GDK_INTERP_TILES ? SWS_AREA : SWS_BILINEAR;
-  struct SwsContext *s = sws_getContext(p->width, p->height, format, width, height, format, flags, NULL, NULL, NULL);
-  const uint8_t *src[] = {gdk_pixbuf_read_pixels(p)};
-  uint8_t *out[] = {dst->pixels};
-  int rows = s ? sws_scale(s, src, &p->stride, 0, p->height, out, &dst->stride) : 0;
-  sws_freeContext(s);
-  if (rows != height) {
-    g_object_unref(dst);
-    return NULL;
-  }
+  gdk_pixbuf_scale(p, dst, 0, 0, width, height, 0, 0,
+                   (double)width / p->width, (double)height / p->height, interp);
   return dst;
 }
 
@@ -429,6 +601,8 @@ GdkPixbuf *gdk_pixbuf_new_from_file_at_scale(const char *filename, int width, in
     height = MAX(1, (int)round(h));
   }
   GdkPixbuf *result = gdk_pixbuf_scale_simple(p, width, height, GDK_INTERP_BILINEAR);
+  if (result)
+    gdk_pixbuf_copy_options(p, result);
   g_object_unref(p);
   if (!result) {
     g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY, "Cannot scale the image");
@@ -867,6 +1041,8 @@ REGISTER_ENUM(gdk_pixbuf_error_get_type, "GdkPixbufError",
 #define PATTERNS(id, ...) static GdkPixbufModulePattern id[] = {__VA_ARGS__, {NULL, NULL, 0}}
 PATTERNS(png, {"\211PNG\r\n\032\n", NULL, 100});
 PATTERNS(jpeg, {"\377\330", NULL, 100});
+PATTERNS(jpeg2000, {"   \014jP  \015\012\207\012", "zzz         ", 100},
+         {"\377\117\377\121", NULL, 100});
 PATTERNS(gif, {"GIF87a", NULL, 100}, {"GIF89a", NULL, 100});
 PATTERNS(bmp, {"BM", NULL, 100});
 PATTERNS(tiff, {"II\052 ", "   z", 100}, {"MM \052", "  z ", 100});
@@ -891,6 +1067,7 @@ typedef struct {
 static Format builtins[] = {
   BUILTIN(png, png, "PNG", LIST("image/png", "image/apng"), LIST("png", "apng")),
   BUILTIN(jpeg, jpeg, "JPEG", LIST("image/jpeg"), LIST("jpeg", "jpg", "jpe")),
+  BUILTIN(jpeg2000, jpeg2000, "JPEG 2000", LIST("image/jp2", "image/j2c"), LIST("jp2", "j2k", "j2c", "jpc")),
   BUILTIN(gif, gif, "GIF", LIST("image/gif"), LIST("gif")),
   BUILTIN(bmp, bmp, "BMP", LIST("image/bmp", "image/x-bmp", "image/x-MS-bmp"), LIST("bmp")),
   BUILTIN(tiff, tiff, "TIFF", LIST("image/tiff"), LIST("tiff", "tif")),
@@ -2216,6 +2393,7 @@ static void finish_buffer(GdkPixbufLoader *loader, GError **error)
       g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY, "Cannot scale image");
       return;
     }
+    gdk_pixbuf_copy_options(pixbuf, scaled);
     g_clear_object(&animation);
     g_object_unref(pixbuf);
     pixbuf = scaled;
@@ -2660,22 +2838,114 @@ typedef struct {
   int width, height, stride, channels;
 } Raster;
 
-static void sample(const Raster *src, double x, double y, gboolean nearest, double rgba[4])
+typedef enum { FILTER_POINT, FILTER_LINEAR, FILTER_BOX, FILTER_HYPER } AxisFilter;
+
+typedef struct {
+  AxisFilter filter;
+  double coordinate, scale;
+  int first, last, edge;
+} Axis;
+
+static int clamp_index(double value, int last)
 {
-  x = CLAMP(x, 0, src->width - 1);
-  y = CLAMP(y, 0, src->height - 1);
-  int ix = nearest ? (int)floor(x + 0.5) : (int)x;
-  int iy = nearest ? (int)floor(y + 0.5) : (int)y;
-  double fx = nearest ? 0 : x - ix, fy = nearest ? 0 : y - iy;
-  for (int dy = 0; dy <= !nearest; dy++) {
-    for (int dx = 0; dx <= !nearest; dx++) {
-      const guint8 *p = src->pixels + (gsize)MIN(iy + dy, src->height - 1) * src->stride +
-                        (gsize)MIN(ix + dx, src->width - 1) * src->channels;
-      double weight = (dy ? fy : 1 - fy) * (dx ? fx : 1 - fx);
-      double alpha = (src->channels == 4 ? p[3] / 255.0 : 1) * weight;
-      for (int c = 0; c < 3; c++) {
+  return value <= 0 ? 0 : value >= last ? last : (int)value;
+}
+
+static Axis axis_filter(int pixel, double offset, double scale, int size, GdkInterpType interp)
+{
+  Axis axis = {.coordinate = pixel - floor(offset + 0.5), .scale = scale, .edge = size - 1};
+  double step = floor(65536.0 / scale) / 65536.0;
+  if (size == 1 || interp == GDK_INTERP_NEAREST) {
+    double point = isfinite(step) ? (axis.coordinate + 0.5) * step : (axis.coordinate + 0.5) / scale;
+    axis.first = axis.last = clamp_index(point, axis.edge);
+    return axis;
+  }
+  double left = axis.coordinate / scale, right = (axis.coordinate + 1) / scale;
+  /* Pixops samples a table with sixteen fractional positions per pixel. */
+  double position = isfinite(step) && fabs(left) <= G_MAXINT ? axis.coordinate * step : left;
+  gboolean hyper = interp == GDK_INTERP_HYPER && scale > 1e-6;
+  if (hyper || interp == GDK_INTERP_TILES || scale < 1) {
+    axis.filter = hyper ? FILTER_HYPER : FILTER_BOX;
+    if (isfinite(position) && fabs(position) <= G_MAXINT) {
+      left = floor(position * 16) / 16;
+      right = left + 1 / scale;
+      axis.coordinate = left * scale;
+    }
+    axis.first = clamp_index(floor(left - (hyper ? 1.5 : 0)), axis.edge);
+    axis.last = clamp_index(hyper ? floor(right + 0.5) : ceil(right) - 1, axis.edge);
+  } else {
+    axis.filter = FILTER_LINEAR;
+    double center = position + 0.5 / scale - 0.5;
+    axis.coordinate = floor(center * 16) / 16;
+    axis.first = clamp_index(floor(axis.coordinate), axis.edge);
+    axis.last = clamp_index(ceil(axis.coordinate), axis.edge);
+  }
+  /* Constant extrapolation outside the image collapses to the edge pixel. */
+  if (axis.first >= axis.last) {
+    axis.last = axis.first;
+    axis.filter = FILTER_POINT;
+  }
+  return axis;
+}
+
+static double tent_integral(double x)
+{
+  if (x <= -1)
+    return 0;
+  if (x >= 1)
+    return 1;
+  if (x <= 0)
+    return (x + 1) * (x + 1) / 2;
+  return 1 - (1 - x) * (1 - x) / 2;
+}
+
+/* The edge sample extends as a constant past the end of the image. */
+static double edge_integral(double x)
+{
+  if (x <= 0)
+    return x;
+  return x < 1 ? x * (1 - x / 2) : 0.5;
+}
+
+static double axis_weight(const Axis *axis, int index)
+{
+  switch (axis->filter) {
+  case FILTER_POINT:
+    return 1;
+  case FILTER_LINEAR:
+    return fmax(0, 1 - fabs(axis->coordinate - index));
+  case FILTER_BOX: {
+    double lo = index ? CLAMP(index * axis->scale - axis->coordinate, 0, 1) : 0;
+    double hi = index < axis->edge ? CLAMP((index + 1) * axis->scale - axis->coordinate, 0, 1) : 1;
+    return hi - lo;
+  }
+  case FILTER_HYPER: {
+    double lo = axis->coordinate / axis->scale - 0.5 - index;
+    double hi = (axis->coordinate + 1) / axis->scale - 0.5 - index;
+    if (!index)
+      return (edge_integral(hi) - edge_integral(lo)) * axis->scale;
+    if (index == axis->edge)
+      return (edge_integral(-lo) - edge_integral(-hi)) * axis->scale;
+    return (tent_integral(hi) - tent_integral(lo)) * axis->scale;
+  }
+  }
+  return 0;
+}
+
+static const guint8 *raster_pixel(const Raster *src, int x, int y)
+{
+  return src->pixels + (gsize)y * src->stride + (gsize)x * src->channels;
+}
+
+static void sample(const Raster *src, const Axis *x, const Axis *y, double rgba[4])
+{
+  for (int j = y->first; j <= y->last; j++) {
+    double wy = axis_weight(y, j);
+    for (int i = x->first; i <= x->last; i++) {
+      const guint8 *p = raster_pixel(src, i, j);
+      double alpha = (src->channels == 4 ? p[3] / 255.0 : 1) * wy * axis_weight(x, i);
+      for (int c = 0; c < 3; c++)
         rgba[c] += p[c] * alpha;
-      }
       rgba[3] += alpha;
     }
   }
@@ -2691,7 +2961,8 @@ static void transform(const GdkPixbuf *src, GdkPixbuf *dst, int x, int y, int wi
                       int opacity, gboolean blend, const Checker *checker)
 {
   g_return_if_fail(inside(dst, x, y, width, height) && isfinite(ox) && isfinite(oy) &&
-                   isfinite(sx) && isfinite(sy) && sx > 0 && sy > 0 && opacity >= 0 && opacity <= 255);
+                   isfinite(sx) && isfinite(sy) && sx > 0 && sy > 0 && opacity >= 0 && opacity <= 255 &&
+                   interp >= GDK_INTERP_NEAREST && interp <= GDK_INTERP_HYPER);
   g_autoptr(GdkPixbuf) copy = NULL;
   guint8 *dst_pixels = gdk_pixbuf_get_pixels(dst);
   const guint8 *src_pixels = gdk_pixbuf_read_pixels(src);
@@ -2708,12 +2979,26 @@ static void transform(const GdkPixbuf *src, GdkPixbuf *dst, int x, int y, int wi
                    gdk_pixbuf_get_rowstride(src), gdk_pixbuf_get_n_channels(src)
                   };
   int stride = gdk_pixbuf_get_rowstride(dst), channels = gdk_pixbuf_get_n_channels(dst);
+  g_autofree Axis *horizontal_filters = g_try_new(Axis, width);
+  if (horizontal_filters) {
+    for (int i = 0; i < width; i++)
+      horizontal_filters[i] = axis_filter(x + i, ox, sx, raster.width, interp);
+  }
   for (int j = y; j < y + height; j++) {
+    Axis vertical = axis_filter(j, oy, sy, raster.height, interp);
     for (int i = x; i < x + width; i++) {
       guint8 *p = dst_pixels + (gsize)j * stride + (gsize)i * channels;
+      Axis horizontal = horizontal_filters ? horizontal_filters[i - x] :
+                                              axis_filter(i, ox, sx, raster.width, interp);
+      if (!blend && interp == GDK_INTERP_NEAREST) {
+        const guint8 *source = raster_pixel(&raster, horizontal.first, vertical.first);
+        memcpy(p, source, 3);
+        if (channels == 4)
+          p[3] = raster.channels == 4 ? source[3] : 255;
+        continue;
+      }
       double rgba[4] = {0};
-      sample(&raster, (i - ox + 0.5) / sx - 0.5, (j - oy + 0.5) / sy - 0.5,
-             interp == GDK_INTERP_NEAREST, rgba);
+      sample(&raster, &horizontal, &vertical, rgba);
       double coverage = opacity / 255.0;
       double alpha = rgba[3] * coverage;
       double under = blend ? (1 - alpha) * (channels == 4 && !checker ? p[3] / 255.0 : 1) : 0;
@@ -2728,7 +3013,7 @@ static void transform(const GdkPixbuf *src, GdkPixbuf *dst, int x, int y, int wi
         p[c] = alpha + under > 0 ? (guint8)CLAMP(round((rgba[c] * coverage + background * under) / (alpha + under)), 0, 255) : 0;
       }
       if (channels == 4) {
-        p[3] = (guint8)CLAMP(round((alpha + under) * 255), 0, 255);
+        p[3] = (guint8)CLAMP(floor((alpha + under) * 255 + 1e-9), 0, 255);
       }
     }
   }

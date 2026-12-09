@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: FLAC
+Description: FLAC compatibility library (CATS)
+Version: 1.5.0
+Libs: -L${libdir} -lFLAC
+Cflags: -I${includedir}

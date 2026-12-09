@@ -12,6 +12,7 @@ CXXFLAGS ?= -std=c++11 -O2 -Wall
 CFLAGS  ?= -std=c99 -O2 -Wall -Wno-misleading-indentation -Wno-maybe-uninitialized
 override CFLAGS += -D_DEFAULT_SOURCE -I../include -Iinclude -fPIC -MMD -MP
 B       = build
+.DEFAULT_GOAL := all
 PREFIX  ?= /usr/local
 LIBDIR  ?= $(PREFIX)/lib
 INCLUDEDIR ?= $(PREFIX)/include
@@ -19,10 +20,11 @@ BINDIR ?= $(PREFIX)/bin
 FLAC_INSTALL_LIBDIR ?= $(LIBDIR)/cats-flac
 OGG_INSTALL_LIBDIR ?= $(LIBDIR)/cats-ogg
 POSTPROC_INSTALL_LIBDIR ?= $(LIBDIR)/cats-postproc
+AVDEVICE_INSTALL_LIBDIR ?= $(LIBDIR)/cats-avdevice
 AVRESAMPLE_INSTALL_LIBDIR ?= $(LIBDIR)/cats-avresample
 
 AV_COMPONENTS := avdevice avfilter avformat avcodec avresample postproc swscale swresample avutil
-AV_OBJECTS := $(AV_COMPONENTS:%=$(B)/%.o) $(B)/mov.o
+AV_OBJECTS := $(AV_COMPONENTS:%=$(B)/%.o) $(B)/mov.o $(B)/wav_demux.o $(B)/mp4_mux.o
 AV_ARCHIVES := $(AV_COMPONENTS:%=$(B)/lib%.a)
 AV_LINKS := $(AV_COMPONENTS:%=$(B)/lib%.so)
 AV_LIBS := $(AV_COMPONENTS:%=-l%)
@@ -33,15 +35,34 @@ CODEC_LINKS := $(CODEC_NAMES:%=$(B)/libcats_%.so)
 SHARED := $(B)/libcats_media.so.2
 POSTPROC_SHARED := $(B)/libpostproc.so.52
 AVRESAMPLE_SHARED := $(B)/libavresample.so.1
+LAME_ABI := $(B)/libmp3lame.so.0
+LAME_INSTALL_LIBDIR ?= $(LIBDIR)/cats-lame
+OPUS_ABI := $(B)/libopus.so.0
+OPUS_INSTALL_LIBDIR ?= $(LIBDIR)/cats-opus
+MPG123_ABI := $(B)/libmpg123.so.0
+MPG123_INSTALL_LIBDIR ?= $(LIBDIR)/cats-mpg123
 SHARED_LINKS := $(B)/libcats_media.so $(B)/libmpg123.so $(AV_LINKS) $(CODEC_LINKS)
 ORIGIN := -Wl,-rpath,'$$ORIGIN'
 PKG_CONFIG ?= pkg-config
 WITH_ALSA ?= $(shell $(PKG_CONFIG) --exists alsa && echo 1 || echo 0)
+ALSA_HEADER ?= $(firstword $(wildcard include/alsa.h ../../alsa.h))
+ALSA_HEADER_CPPFLAGS = -I$(dir $(abspath $(ALSA_HEADER)))
 ALSA_CONFIG := $(B)/.alsa-$(WITH_ALSA)
 ifeq ($(WITH_ALSA),1)
 ALSA_CFLAGS := $(shell $(PKG_CONFIG) --cflags alsa)
 ALSA_LIBS := $(shell $(PKG_CONFIG) --libs alsa)
 ALSA_TESTS := $(B)/test_avdevice $(B)/test_avdevice_shared
+endif
+
+WITH_LEGACY_AVDEVICE ?= $(shell $(PKG_CONFIG) --exists 'libavformat = 55.33.100' 'libavcodec = 55.52.102' 'libavutil = 52.66.100' && echo $(WITH_ALSA) || echo 0)
+ifeq ($(WITH_LEGACY_AVDEVICE),1)
+AVDEVICE_ABI := $(B)/libavdevice.so.55
+LEGACY_AV_CFLAGS := $(shell $(PKG_CONFIG) --cflags libavformat libavcodec libavutil)
+LEGACY_AV_LIBS := $(shell $(PKG_CONFIG) --libs libavformat libavcodec libavutil)
+$(B)/avdevice-abi55.o: avdevice-abi55.c $(ALSA_HEADER) Makefile | $(B)
+	$(CC) $(LEGACY_AV_CFLAGS) $(ALSA_CFLAGS) $(ALSA_HEADER_CPPFLAGS) $(CFLAGS) -Wno-attributes -pthread -c $< -o $@
+$(AVDEVICE_ABI): $(B)/avdevice-abi55.o avdevice-abi55.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,avdevice-abi55.map $< $(LEGACY_AV_LIBS) $(ALSA_LIBS) -pthread -o $@
 endif
 
 WITH_FFPLAY ?= $(shell $(PKG_CONFIG) --exists sdl2 && echo 1 || echo 0)
@@ -59,6 +80,8 @@ GDK_OBJECT := $(B)/gdk-pixbuf.o
 GDK_SHARED := $(B)/libgdk_pixbuf-2.0.so.0
 GDK_CACHE ?= $(LIBDIR)/gdk-pixbuf-2.0/2.10.0/loaders.cache
 GDK_TEST := $(B)/test_gdk_pixbuf
+GDK_QUERY := $(B)/gdk-pixbuf-query-loaders
+GDK_LOADER_DIR ?= $(LIBDIR)/gdk-pixbuf-2.0/2.10.0/loaders
 GDK_TEST_MODULE := $(B)/test_pixbuf_module.so
 GDK_HEADER := include/gdk-pixbuf
 GDK_LINK := $(B)/libgdk_pixbuf-2.0.so
@@ -75,26 +98,67 @@ GST_HEADER := include/gst
 GST_TEST := $(B)/test_gstreamer
 endif
 
-WITH_OGG ?= $(shell $(PKG_CONFIG) --exists ogg && echo 1 || echo 0)
+WITH_OGG ?= 1
 ifeq ($(WITH_OGG),1)
-OGG_CFLAGS := $(shell $(PKG_CONFIG) --cflags ogg)
 OGG_SHARED := $(B)/libogg.so.0
 OGG_TEST := $(B)/test_ogg_compat
 endif
 
-FLAC_XIPH := flac-xiph
-FLAC_CPPFLAGS := -I$(FLAC_XIPH) -D_FILE_OFFSET_BITS=64 -DHAVE_STDINT_H=1 -DFLAC__USE_VISIBILITY_ATTR -DPACKAGE_VERSION='"1.5.0"'
-FLAC_SUPPORT := bitmath bitwriter crc format memory metadata_iterators metadata_object stream_encoder_framing
-FLAC_O := $(B)/flac-compat.o $(addprefix $(B)/$(FLAC_XIPH)/,$(FLAC_SUPPORT:%=%.o))
-FLACXX_O := $(addprefix $(B)/$(FLAC_XIPH)/,metadata.o stream_decoder.o stream_encoder.o)
+FLAC_CPPFLAGS := -D_FILE_OFFSET_BITS=64 -DFLAC__USE_VISIBILITY_ATTR
+FLAC_O := $(B)/flac.o
+FLACXX_O := $(B)/flacxx-decoder.o $(B)/flacxx-encoder.o $(B)/flacxx-metadata.o
 FLAC_SHARED := $(B)/libFLAC.so.14
 FLACXX_SHARED := $(B)/libFLAC++.so.11
 FLAC_LINKS := $(B)/libFLAC.so $(B)/libFLAC++.so
-FLAC_TESTS := $(B)/test_flac_compat $(B)/test_flacxx_compat $(B)/test_flac_ogg $(B)/test_flac_subframes
+FLAC_TESTS := $(B)/test_flac_compat $(B)/test_flac_metadata $(B)/test_flac_edit $(B)/test_flacxx_compat $(B)/test_flacxx_metadata $(B)/test_flac_ogg $(B)/test_flac_subframes
 
 all: static shared $(FFPLAY)
 static: $(AV_ARCHIVES)
-shared: $(SHARED_LINKS) $(POSTPROC_SHARED) $(AVRESAMPLE_SHARED) $(GDK_LINK) $(GST_LINK) $(FLAC_LINKS) $(OGG_SHARED)
+FDK_INSTALL_LIBDIR ?= $(LIBDIR)/cats-fdk-aac
+WITH_FDK_AAC ?= 1
+ifeq ($(WITH_FDK_AAC),1)
+FDK_AAC_SHARED := $(B)/libfdk-aac.so.2
+$(B)/fdk-aac.o: CFLAGS += -Wno-unused-function
+$(FDK_AAC_SHARED): $(B)/fdk-aac.o fdk-aac.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,fdk-aac.map $< -lm -o $@
+$(B)/test_fdk_aac: tests/test_fdk_aac.c $(FDK_AAC_SHARED) Makefile
+	$(CC) $(CFLAGS) -Wno-unused-function $(LDFLAGS) $< $(FDK_AAC_SHARED) $(ORIGIN) -lm -o $@
+
+.PHONY: test-fdk-aac
+test-fdk-aac: $(B)/test_fdk_aac
+	for transport in 0 2 6 10; do \
+	  $(B)/test_fdk_aac encode "$$transport" $(B)/fdk-test.aac && \
+	  $(B)/test_fdk_aac decode "$$transport" $(B)/fdk-test.aac || exit 1; \
+	done
+
+test: test-fdk-aac
+endif
+
+PNG12_INSTALL_LIBDIR ?= $(LIBDIR)/cats-png12
+WITH_PNG12 ?= 1
+ifeq ($(WITH_PNG12),1)
+PNG12_SHARED := $(B)/libpng12.so.0
+$(PNG12_SHARED): $(B)/png12.o png12.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,png12.map $< -o $@
+endif
+
+SNDFILE_INSTALL_LIBDIR ?= $(LIBDIR)/cats-sndfile
+WITH_SNDFILE ?= 1
+ifeq ($(WITH_SNDFILE),1)
+SNDFILE_SHARED := $(B)/libsndfile.so.1
+$(SNDFILE_SHARED): $(B)/sndfile.o sndfile.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,sndfile.map $< -lm -o $@
+endif
+
+GIFLIB_INSTALL_LIBDIR ?= $(LIBDIR)/cats-giflib
+WITH_GIFLIB ?= 1
+ifeq ($(WITH_GIFLIB),1)
+GIFLIB_ABI := $(B)/libgif.so.7
+$(GIFLIB_ABI): $(B)/giflib.o giflib.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,giflib.map $< -o $@
+endif
+
+shared: $(LAME_ABI) $(OPUS_ABI) $(GIFLIB_ABI) $(MPG123_ABI) $(PNG12_SHARED) $(SNDFILE_SHARED) $(SHARED_LINKS) $(FDK_AAC_SHARED) $(AVDEVICE_ABI) $(POSTPROC_SHARED) $(AVRESAMPLE_SHARED) $(GDK_LINK) $(GDK_QUERY) $(GST_LINK) $(FLAC_LINKS) $(OGG_SHARED)
 
 $(B)/%.o: %.c Makefile | $(B)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
@@ -105,7 +169,7 @@ $(B)/shared_codec.o: shared_codec.c $(B)/shared_codec_headers.h Makefile
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(B) -c $< -o $@
 
 $(B)/libavcodec.a: $(B)/shared_codec.o
-$(B)/libavformat.a: $(B)/mov.o
+$(B)/libavformat.a: $(B)/mov.o $(B)/wav_demux.o $(B)/mp4_mux.o
 $(AV_ARCHIVES): $(B)/lib%.a: $(B)/%.o
 	$(AR) rcs $@ $^
 
@@ -119,6 +183,10 @@ $(AVRESAMPLE_SHARED): $(B)/avresample-abi52.o $(B)/swresample.o $(B)/avutil.o av
 	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,avresample.map $(filter %.o,$^) -lm -o $@
 
 $(B)/avdevice.o: CPPFLAGS += -DCATS_WITH_ALSA=$(WITH_ALSA) $(ALSA_CFLAGS)
+ifeq ($(WITH_ALSA),1)
+$(B)/avdevice.o: $(ALSA_HEADER)
+$(B)/avdevice.o: CPPFLAGS += $(ALSA_HEADER_CPPFLAGS)
+endif
 $(B)/avdevice.o: $(ALSA_CONFIG)
 
 $(ALSA_CONFIG): | $(B)
@@ -137,6 +205,9 @@ $(GDK_SHARED): $(GDK_OBJECT) $(SHARED) gdk-pixbuf.map
 
 $(GDK_LINK): $(GDK_SHARED)
 	ln -sfn $(<F) $@
+
+$(GDK_QUERY): gdk-pixbuf-query-loaders.c Makefile | $(B)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -DCATS_PIXBUF_LOADER_DIR='"$(GDK_LOADER_DIR)"' $(GDK_CFLAGS) $< $(GDK_LIBS) -o $@
 endif
 
 ifeq ($(WITH_GSTREAMER),1)
@@ -174,21 +245,16 @@ test: test-ffplay
 endif
 
 ifeq ($(WITH_OGG),1)
-$(B)/ogg-compat.o: CPPFLAGS += $(OGG_CFLAGS)
 $(OGG_SHARED): $(B)/ogg-compat.o
 	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) $^ -o $@
 $(OGG_TEST): tests/test_ogg_compat.c $(OGG_SHARED)
-	$(CC) $(CPPFLAGS) $(OGG_CFLAGS) $(CFLAGS) $(LDFLAGS) $< -L$(B) $(ORIGIN) -l:$(notdir $(OGG_SHARED)) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< -L$(B) $(ORIGIN) -l:$(notdir $(OGG_SHARED)) -o $@
 endif
 
-$(B)/flac-compat.o: CPPFLAGS += $(FLAC_CPPFLAGS)
-$(B)/flac-compat.o: CFLAGS += -fvisibility=hidden
-$(B)/$(FLAC_XIPH): | $(B)
-	mkdir -p $@
-$(B)/$(FLAC_XIPH)/%.o: $(FLAC_XIPH)/%.c Makefile | $(B)/$(FLAC_XIPH)
-	$(CC) $(CPPFLAGS) $(FLAC_CPPFLAGS) $(CFLAGS) -fvisibility=hidden -c $< -o $@
-$(B)/$(FLAC_XIPH)/%.o: $(FLAC_XIPH)/%.cpp Makefile | $(B)/$(FLAC_XIPH)
-	$(CXX) $(CPPFLAGS) $(FLAC_CPPFLAGS) $(CXXFLAGS) -Iinclude -fPIC -fvisibility=hidden -MMD -MP -c $< -o $@
+$(FLAC_O): CPPFLAGS += $(FLAC_CPPFLAGS)
+$(FLAC_O): CFLAGS += -fvisibility=hidden
+$(FLACXX_O): $(B)/%.o: %.cpp Makefile | $(B)
+	$(CXX) $(CPPFLAGS) -DFLAC__USE_VISIBILITY_ATTR $(CXXFLAGS) -Iinclude -fPIC -fvisibility=hidden -MMD -MP -c $< -o $@
 $(FLAC_SHARED): $(FLAC_O)
 	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) $^ -lm -o $@
 $(FLACXX_SHARED): $(FLACXX_O) $(FLAC_SHARED)
@@ -204,11 +270,42 @@ $(B)/test_flac_subframes: tests/test_flac_subframes.c $(B)/libFLAC.so
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< -L$(B) $(ORIGIN) -lFLAC -o $@
 $(B)/test_flac_compat: tests/test_flac_compat.c $(B)/libFLAC.so
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< -L$(B) $(ORIGIN) -lFLAC -o $@
+$(B)/test_flac_metadata: tests/test_flac_metadata.c $(B)/libFLAC.so
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< -L$(B) $(ORIGIN) -lFLAC -o $@
+$(B)/test_flac_edit: tests/test_flac_edit.c $(B)/libFLAC.so
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< -L$(B) $(ORIGIN) -lFLAC -o $@
 $(B)/test_flacxx_compat: tests/test_flacxx_compat.cpp $(FLAC_LINKS)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Iinclude -fPIC $(LDFLAGS) $< -L$(B) $(ORIGIN) -lFLAC++ -lFLAC -o $@
+$(B)/test_flacxx_metadata: tests/test_flacxx_metadata.cpp $(FLAC_LINKS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Iinclude -fPIC $(LDFLAGS) $< -L$(B) $(ORIGIN) -lFLAC++ -lFLAC -o $@
 
 $(SHARED): $(AV_OBJECTS) $(B)/shared_codec.o $(B)/mpg123.o libav.map $(GDK_CONFIG)
 	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,libav.map $(filter %.o,$^) $(ALSA_LIBS) -lm -o $@
+
+$(LAME_ABI): $(B)/lame.o lame.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-Bsymbolic-functions -Wl,-soname,$(@F) -Wl,--version-script,lame.map $< -lm -o $@
+
+$(B)/test_lame_abi: tests/test_lame_abi.c $(LAME_ABI)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< -L$(B) $(ORIGIN) -l:$(notdir $(LAME_ABI)) -lm -o $@
+
+.PHONY: test-lame-abi
+test-lame-abi: $(B)/test_lame_abi
+	$(B)/test_lame_abi
+test: test-lame-abi
+
+$(OPUS_ABI): $(B)/opus.o opus.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-Bsymbolic-functions -Wl,-soname,$(@F) -Wl,--version-script,opus.map $< -lm -o $@
+
+$(B)/test_opus_abi: tests/test_opus_abi.c $(OPUS_ABI)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< -L$(B) $(ORIGIN) -l:$(notdir $(OPUS_ABI)) -lm -o $@
+
+.PHONY: test-opus-abi
+test-opus-abi: $(B)/test_opus_abi
+	$(B)/test_opus_abi
+test: test-opus-abi
+
+$(MPG123_ABI): $(B)/mpg123.o mpg123.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,mpg123.map $< -lm -o $@
 
 $(SHARED_LINKS): $(SHARED)
 	ln -sfn $(<F) $@
@@ -253,20 +350,51 @@ test: $(B)/test_libav $(B)/test_libav_shared $(B)/test_mov $(B)/test_mov_shared 
 	$(if $(GDK_TEST),$(GDK_TEST) $(abspath $(GDK_TEST_MODULE)))
 	$(GST_TEST)
 	$(B)/test_flac_compat
+	$(B)/test_flac_metadata
+	$(B)/test_flac_edit
 	$(B)/test_flacxx_compat
+	$(B)/test_flacxx_metadata
 	$(B)/test_flac_ogg
 	$(B)/test_flac_subframes
 	$(OGG_TEST)
 
 install: all
+	install -Dpm0755 $(LAME_ABI) $(DESTDIR)$(LAME_INSTALL_LIBDIR)/$(notdir $(LAME_ABI))
+	ln -sfn $(notdir $(LAME_ABI)) $(DESTDIR)$(LAME_INSTALL_LIBDIR)/libmp3lame.so
+	install -Dpm0755 $(OPUS_ABI) $(DESTDIR)$(OPUS_INSTALL_LIBDIR)/$(notdir $(OPUS_ABI))
+	ln -sfn $(notdir $(OPUS_ABI)) $(DESTDIR)$(OPUS_INSTALL_LIBDIR)/libopus.so
+ifeq ($(WITH_GIFLIB),1)
+	install -Dpm0755 $(GIFLIB_ABI) $(DESTDIR)$(GIFLIB_INSTALL_LIBDIR)/$(notdir $(GIFLIB_ABI))
+	ln -sfn $(notdir $(GIFLIB_ABI)) $(DESTDIR)$(GIFLIB_INSTALL_LIBDIR)/libgif.so
+endif
+	install -Dpm0755 $(MPG123_ABI) $(DESTDIR)$(MPG123_INSTALL_LIBDIR)/$(notdir $(MPG123_ABI))
+ifeq ($(WITH_PNG12),1)
+	install -Dpm0755 $(PNG12_SHARED) $(DESTDIR)$(PNG12_INSTALL_LIBDIR)/$(notdir $(PNG12_SHARED))
+	ln -sfn $(notdir $(PNG12_SHARED)) $(DESTDIR)$(PNG12_INSTALL_LIBDIR)/libpng12.so
+endif
+ifeq ($(WITH_SNDFILE),1)
+	install -Dpm0755 $(SNDFILE_SHARED) $(DESTDIR)$(SNDFILE_INSTALL_LIBDIR)/$(notdir $(SNDFILE_SHARED))
+	ln -sfn $(notdir $(SNDFILE_SHARED)) $(DESTDIR)$(SNDFILE_INSTALL_LIBDIR)/libsndfile.so
+endif
+ifeq ($(WITH_FDK_AAC),1)
+	install -Dpm0755 $(FDK_AAC_SHARED) $(DESTDIR)$(FDK_INSTALL_LIBDIR)/$(notdir $(FDK_AAC_SHARED))
+	ln -sfn $(notdir $(FDK_AAC_SHARED)) $(DESTDIR)$(FDK_INSTALL_LIBDIR)/libfdk-aac.so
+endif
+ifeq ($(WITH_LEGACY_AVDEVICE),1)
+	install -Dpm0755 $(AVDEVICE_ABI) $(DESTDIR)$(AVDEVICE_INSTALL_LIBDIR)/$(notdir $(AVDEVICE_ABI))
+endif
 	install -Dpm0755 $(AVRESAMPLE_SHARED) $(DESTDIR)$(AVRESAMPLE_INSTALL_LIBDIR)/$(notdir $(AVRESAMPLE_SHARED))
 	install -Dpm0755 $(POSTPROC_SHARED) $(DESTDIR)$(POSTPROC_INSTALL_LIBDIR)/$(notdir $(POSTPROC_SHARED))
+ifeq ($(WITH_GDK_PIXBUF),1)
+	install -Dpm0755 $(GDK_QUERY) $(DESTDIR)$(BINDIR)/gdk-pixbuf-query-loaders-64
+endif
 ifeq ($(WITH_FFPLAY),1)
 	install -Dpm0755 $(FFPLAY) $(DESTDIR)$(BINDIR)/cats-ffplay
 endif
 ifeq ($(WITH_OGG),1)
 	install -Dpm0755 $(OGG_SHARED) $(DESTDIR)$(OGG_INSTALL_LIBDIR)/$(notdir $(OGG_SHARED)).8.6
 	ln -sfn $(notdir $(OGG_SHARED)).8.6 $(DESTDIR)$(OGG_INSTALL_LIBDIR)/$(notdir $(OGG_SHARED))
+	ln -sfn $(notdir $(OGG_SHARED)) $(DESTDIR)$(OGG_INSTALL_LIBDIR)/libogg.so
 endif
 	install -d $(DESTDIR)$(LIBDIR)/cats-libav $(DESTDIR)$(INCLUDEDIR)/cats-libav
 	install -pm0644 $(AV_ARCHIVES) $(DESTDIR)$(LIBDIR)/cats-libav/
@@ -286,9 +414,9 @@ else
 	cp -a $(FLAC_SHARED) $(FLACXX_SHARED) $(FLAC_LINKS) $(DESTDIR)$(FLAC_INSTALL_LIBDIR)/
 	cp -a include/FLAC include/FLAC++ $(DESTDIR)$(INCLUDEDIR)/cats-libav/
 endif
-	cp -a include/lib* include/mpg123.h $(GDK_HEADER) $(GST_HEADER) $(DESTDIR)$(INCLUDEDIR)/cats-libav/
+	cp -a include/lib* include/mpg123.h include/fdk-aac include/ogg include/lame include/opus include/sndfile.h include/gif_lib.h $(GDK_HEADER) $(GST_HEADER) $(DESTDIR)$(INCLUDEDIR)/cats-libav/
 
 clean:
 	rm -rf $(B)
--include $(wildcard $(B)/*.d $(B)/$(FLAC_XIPH)/*.d)
+-include $(wildcard $(B)/*.d)
 .PHONY: all static shared test install clean

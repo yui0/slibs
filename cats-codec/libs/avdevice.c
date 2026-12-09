@@ -16,10 +16,12 @@
 #include "avformat_internal.h"
 
 #if CATS_WITH_ALSA
-#include <alsa/asoundlib.h>
+#define SLIBS_ALSA_AVDEVICE
+#include <alsa.h>
+#undef SLIBS_ALSA_AVDEVICE
 
 typedef struct AlsaPcm {
-  snd_pcm_t *pcm;
+  AUDIO audio;
   unsigned channels;
   int64_t pts;
 } AlsaPcm;
@@ -45,8 +47,7 @@ static void alsa_close(AVFormatContext *ctx)
 {
   AlsaPcm *state = ctx->priv_data;
   if (state) {
-    if (state->pcm)
-      snd_pcm_close(state->pcm);
+    AUDIO_close(&state->audio);
     av_freep(&ctx->priv_data);
   }
 }
@@ -58,17 +59,13 @@ static int alsa_open(AVFormatContext *ctx, snd_pcm_stream_t direction, int rate,
   int ret;
   if (ctx->priv_data || ctx->pb || rate <= 0 || channels <= 0 || channels > 64)
     return AVERROR(EINVAL);
-  if (direction == SND_PCM_STREAM_PLAYBACK && (ctx->flags & AVFMT_FLAG_NONBLOCK))
-    return AVERROR(ENOSYS);
   state = av_mallocz(sizeof *state);
   if (!state)
     return AVERROR(ENOMEM);
   ctx->priv_data = state;
-  ret = snd_pcm_open(&state->pcm, ctx->url && *ctx->url ? ctx->url : "default", direction,
-                     (ctx->flags & AVFMT_FLAG_NONBLOCK) ? SND_PCM_NONBLOCK : 0);
-  if (ret >= 0)
-    ret = snd_pcm_set_params(state->pcm, format, SND_PCM_ACCESS_RW_INTERLEAVED,
-                             (unsigned)channels, (unsigned)rate, 1, 50000);
+  int flags = (direction == SND_PCM_STREAM_PLAYBACK ? AUDIO_PLAYBACK : AUDIO_CAPTURE) |
+              ((ctx->flags & AVFMT_FLAG_NONBLOCK) ? AUDIO_NONBLOCK : 0);
+  ret = AUDIO_init(&state->audio, ctx->url, (unsigned)rate, channels, 1024, flags, format);
   if (ret < 0) {
     alsa_close(ctx);
     return ret;
@@ -107,26 +104,23 @@ static int alsa_capture_header(AVFormatContext *ctx, AVDictionary **options)
 
 static int alsa_capture_packet(AVFormatContext *ctx, AVPacket *pkt)
 {
-  enum { FRAMES = 1024 };
   AlsaPcm *state = ctx->priv_data;
+  int max_frames = (int)state->audio.frames;
   int stride = (int)state->channels * 2;
   int ret;
-  snd_pcm_sframes_t frames;
-  if (state->pts > INT64_MAX - FRAMES)
+  int frames;
+  if (state->pts > INT64_MAX - max_frames)
     return AVERROR(EOVERFLOW);
-  ret = av_new_packet(pkt, FRAMES * stride);
+  ret = av_new_packet(pkt, max_frames * stride);
   if (ret < 0)
     return ret;
-  frames = snd_pcm_readi(state->pcm, pkt->data, FRAMES);
-  if (frames < 0 && frames != -EAGAIN) {
-    ret = snd_pcm_recover(state->pcm, (int)frames, 1);
-    frames = ret < 0 ? ret : snd_pcm_readi(state->pcm, pkt->data, FRAMES);
-  }
-  if (frames <= 0) {
+  frames = AUDIO_frame(&state->audio);
+  if (frames < 0) {
     av_packet_unref(pkt);
-    return frames < 0 ? (int)frames : AVERROR(EAGAIN);
+    return frames;
   }
-  pkt->size = (int)frames * stride;
+  pkt->size = frames * stride;
+  memcpy(pkt->data, state->audio.buffer, (size_t)pkt->size);
   pkt->stream_index = 0;
   pkt->pts = pkt->dts = state->pts;
   pkt->duration = frames;
@@ -163,33 +157,19 @@ static int alsa_playback_header(AVFormatContext *ctx, AVDictionary **options)
 static int alsa_playback_packet(AVFormatContext *ctx, AVPacket *pkt)
 {
   AlsaPcm *state = ctx->priv_data;
-  unsigned stride = state->channels * 2;
-  unsigned left;
-  const uint8_t *data;
   if (!pkt)
     return 0;
-  if (pkt->stream_index || pkt->size < 0 || pkt->size % stride || (pkt->size && !pkt->data))
+  int stride = state->channels * 2;
+  if (pkt->stream_index || !stride || pkt->size < 0 || pkt->size % stride)
     return AVERROR(EINVAL);
-  left = (unsigned)pkt->size / stride;
-  data = pkt->data;
-  while (left) {
-    snd_pcm_sframes_t sent = snd_pcm_writei(state->pcm, data, left);
-    if (sent < 0) {
-      int ret = snd_pcm_recover(state->pcm, (int)sent, 1);
-      sent = ret < 0 ? ret : snd_pcm_writei(state->pcm, data, left);
-    }
-    if (sent <= 0)
-      return sent < 0 ? (int)sent : AVERROR(EIO);
-    left -= (unsigned)sent;
-    data += (size_t)sent * stride;
-  }
-  return 0;
+  int ret = AUDIO_play(&state->audio, (char *)pkt->data, pkt->size / stride);
+  return ret < 0 ? ret : 0;
 }
 
 static int alsa_playback_trailer(AVFormatContext *ctx)
 {
   AlsaPcm *state = ctx->priv_data;
-  int ret = snd_pcm_drain(state->pcm);
+  int ret = snd_pcm_drain(state->audio.handle);
   alsa_close(ctx);
   return ret;
 }
@@ -214,66 +194,19 @@ static const AVOutputFormat alsa_output = {
   .close = alsa_close
 };
 
-static int add_device(AVDeviceInfoList *list, char *name, char *description)
-{
-  AVDeviceInfo *item;
-  AVDeviceInfo **entries;
-  if ((size_t)list->nb_devices >= INT_MAX / sizeof(*entries))
-    return AVERROR(ENOMEM);
-  item = av_mallocz(sizeof *item);
-  if (!item)
-    return AVERROR(ENOMEM);
-  entries = av_realloc(list->devices, (list->nb_devices + 1) * sizeof(*entries));
-  if (!entries) {
-    av_free(item);
-    return AVERROR(ENOMEM);
-  }
-  item->device_name = name;
-  item->device_description = description;
-  list->devices = entries;
-  if (!strcmp(name, "default"))
-    list->default_device = list->nb_devices;
-  list->devices[list->nb_devices++] = item;
-  return 0;
-}
-
 static int list_alsa(AVDeviceInfoList **devices, int capture)
 {
-  const char *direction = capture ? "Input" : "Output";
-  void **hints = NULL;
   AVDeviceInfoList *list = av_mallocz(sizeof *list);
-  int ret;
   if (!list)
     return AVERROR(ENOMEM);
   list->default_device = -1;
-  ret = snd_device_name_hint(-1, "pcm", &hints);
-  if (ret < 0)
-    goto fail;
-  for (void **hint = hints; hint && *hint; hint++) {
-    char *name = snd_device_name_get_hint(*hint, "NAME");
-    char *description = snd_device_name_get_hint(*hint, "DESC");
-    char *io = snd_device_name_get_hint(*hint, "IOID");
-    if (name && (!io || !strcmp(io, direction))) {
-      ret = add_device(list, name, description);
-      if (ret >= 0) {
-        name = NULL;
-        description = NULL;
-      }
-    }
-    free(name);
-    free(description);
-    free(io);
-    if (ret < 0)
-      break;
+  int ret = cats_list_alsa(list, capture);
+  if (ret < 0) {
+    avdevice_free_list_devices(&list);
+    return ret;
   }
-  snd_device_name_free_hint(hints);
-  if (ret >= 0) {
-    *devices = list;
-    return list->nb_devices;
-  }
-fail:
-  avdevice_free_list_devices(&list);
-  return ret;
+  *devices = list;
+  return list->nb_devices;
 }
 #endif
 

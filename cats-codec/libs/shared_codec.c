@@ -7,6 +7,7 @@
  *
  * SPDX-License-Identifier: MPL-2.0
  */
+
 #include "shared_codec_headers.h"
 #include "packet_codec.h"
 

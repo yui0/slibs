@@ -61,10 +61,11 @@ static CatsCodec CODECS[] = {
   AUD(qoa, AV_CODEC_ID_QOA, "QOA", "qoa"),
   {{"h264", "H.264 / AVC", AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_H264, AV_CODEC_CAP_DELAY},
    "h264", NULL, NULL, NULL, NULL, 1, 0},
+  IMG(jpeg2000, AV_CODEC_ID_JPEG2000, "JPEG 2000", "jp2,j2k,j2c,jpc"),
 };
 #define NCODEC ((int)(sizeof CODECS / sizeof CODECS[0]))
 static const char *const NAMES[] = {"png", "mjpeg", "gif", "bmp", "targa", "tiff", "ppm", "qoi", "webp", "jpegxl", "dds",
-                                    "pcm_s16le", "pcm_s16be", "flac", "alac", "wavpack", "tta", "aac", "ac3", "eac3", "wmav2", "mp3", "vorbis", "qoa", "h264"
+                                    "pcm_s16le", "pcm_s16be", "flac", "alac", "wavpack", "tta", "aac", "ac3", "eac3", "wmav2", "mp3", "vorbis", "qoa", "h264", "jpeg2000"
                                    };
 /* one AVCodec object per direction, like ffmpeg: find_decoder and find_encoder return different objects */
 typedef struct {
@@ -103,6 +104,8 @@ static const AVCodec *find(enum AVCodecID id, const char *name, int enc)
 {
   int k;
   init_caps();
+  if (name && !strcmp(name, "libopenjpeg"))
+    name = "jpeg2000";
   for (k = 0; k < NCODEC; k++) {
     const CatsCodec *c = &CODECS[k];
     if ((name ? !strcmp(c->pub.name, name) : c->pub.id == id) && (enc ? c->can_enc : c->can_dec)) {

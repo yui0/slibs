@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: GdkPixbuf
+Description: GdkPixbuf (CATS)
+Version: 2.44.4
+Requires: gio-2.0 gobject-2.0
+Libs: -L${libdir} -lgdk_pixbuf-2.0
+Cflags: -I${includedir}/gdk-pixbuf-2.0

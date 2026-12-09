@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sndfile
+Description: sndfile (CATS)
+Version: 1.2.2
+Libs: -L${libdir} -lsndfile
+Cflags: -I${includedir}

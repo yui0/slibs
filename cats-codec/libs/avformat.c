@@ -51,6 +51,8 @@ const AVInputFormat *av_find_input_format(const char *name)
     return NULL;
   if (device && !strcmp(name, device->name))
     return device;
+  if (!strcmp(name, "wav"))
+    return &cats_wav_demuxer;
   const char *aliases = cats_mov_demuxer.name;
   size_t size = strlen(name);
   while (*aliases) {
@@ -69,13 +71,15 @@ static const char *EXTS[][2] = {
   {"png", "png"}, {"mjpeg", "jpg,jpeg"}, {"gif", "gif"}, {"bmp", "bmp"}, {"targa", "tga"}, {"tiff", "tif,tiff"},
   {"ppm", "ppm,pnm,pgm"}, {"qoi", "qoi"}, {"webp", "webp"}, {"jpegxl", "jxl"}, {"dds", "dds"},
   {"wav", "wav"}, {"caf", "caf"}, {"flac", "flac"}, {"ipod", "m4a"}, {"wv", "wv"}, {"tta", "tta"}, {"adts", "aac"},
-  {"ac3", "ac3"}, {"eac3", "eac3,ec3"}, {"asf", "wma"}, {"mp3", "mp3"}, {"ogg", "ogg,oga"}, {"qoa", "qoa"}
+  {"ac3", "ac3"}, {"eac3", "eac3,ec3"}, {"asf", "wma"}, {"mp3", "mp3"}, {"ogg", "ogg,oga"}, {"qoa", "qoa"},
+  {"jp2", "jp2"}
 };
 static const enum AVCodecID IDS[] = {
   AV_CODEC_ID_PNG, AV_CODEC_ID_MJPEG, AV_CODEC_ID_GIF, AV_CODEC_ID_BMP, AV_CODEC_ID_TARGA, AV_CODEC_ID_TIFF,
   AV_CODEC_ID_PPM, AV_CODEC_ID_QOI, AV_CODEC_ID_WEBP, AV_CODEC_ID_JPEGXL, AV_CODEC_ID_DDS,
   AV_CODEC_ID_PCM_S16LE, AV_CODEC_ID_PCM_S16BE, AV_CODEC_ID_FLAC, AV_CODEC_ID_ALAC, AV_CODEC_ID_WAVPACK, AV_CODEC_ID_TTA,
-  AV_CODEC_ID_AAC, AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3, AV_CODEC_ID_WMAV2, AV_CODEC_ID_MP3, AV_CODEC_ID_VORBIS, AV_CODEC_ID_QOA
+  AV_CODEC_ID_AAC, AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3, AV_CODEC_ID_WMAV2, AV_CODEC_ID_MP3, AV_CODEC_ID_VORBIS, AV_CODEC_ID_QOA,
+  AV_CODEC_ID_JPEG2000
 };
 static void init_ofmt(void)
 {
@@ -130,6 +134,8 @@ const AVOutputFormat *av_guess_format(const char *short_name, const char *filena
   (void)mime;
   if (short_name && device && !strcmp(short_name, device->name))
     return device;
+  if (short_name ? !strcmp(short_name, cats_mp4_muxer.name) : ext_in("mp4", filename))
+    return &cats_mp4_muxer;
   init_ofmt();
   for (k = 0; k < nofmt; k++) {
     if (short_name ? !strcmp(OFMT[k].name, short_name) : ext_in(OFMT[k].extensions, filename)) {
@@ -466,6 +472,22 @@ int avformat_open_input(AVFormatContext **ps, const char *url, const AVInputForm
     if (ret < 0)
       goto fail;
   }
+  if (fmt == &cats_wav_demuxer || (!fmt && (s->pb->seekable & AVIO_SEEKABLE_NORMAL))) {
+    int64_t start = avio_tell(s->pb);
+    ret = cats_wav_open(s);
+    if (!ret) {
+      *ps = s;
+      return 0;
+    }
+    if (fmt == &cats_wav_demuxer ||
+        (ret != AVERROR_DEMUXER_NOT_FOUND && ret != AVERROR_PATCHWELCOME))
+      goto fail;
+    int64_t restored = avio_seek(s->pb, start, SEEK_SET);
+    if (restored != start) {
+      ret = restored < 0 ? (int)restored : AVERROR(EIO);
+      goto fail;
+    }
+  }
   if ((!fmt || fmt == &cats_mov_demuxer) && (s->pb->seekable & AVIO_SEEKABLE_NORMAL)) {
     int64_t start = avio_tell(s->pb);
     ret = cats_mov_open_seekable(s);
@@ -662,11 +684,11 @@ int avformat_alloc_output_context2(AVFormatContext **ctx, const AVOutputFormat *
 int avformat_write_header(AVFormatContext *s, AVDictionary **opts)
 {
   Priv *p;
-  if (!s || s->nb_streams != 1)
+  if (!s || !s->nb_streams)
     return AVERROR(EINVAL);
   if (s->oformat && s->oformat->write_header)
     return s->oformat->write_header(s, opts);
-  if (!s->pb)
+  if (s->nb_streams != 1 || !s->pb)
     return AVERROR(EINVAL);
   p = (Priv *)calloc(1, sizeof *p);
   if (!p) {

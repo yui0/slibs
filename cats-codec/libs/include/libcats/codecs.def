@@ -10,6 +10,7 @@
 /* Library name, source header, media type, decoder, encoder. */
 CATS_CODEC(png, png, image, cats_png_image_decode, cats_png_image_encode)
 CATS_CODEC(jpeg, jpeg, image, cats_jpeg_image_decode, cats_jpeg_image_encode)
+CATS_CODEC(jpeg2000, jpeg2000, image, cats_jpeg2000_image_decode, cats_jpeg2000_image_encode)
 CATS_CODEC(gif, gif, image, cats_gif_image_decode, cats_gif_image_encode)
 CATS_CODEC(bmp, bmp, image, cats_bmp_image_decode, cats_bmp_image_encode)
 CATS_CODEC(tga, tga, image, cats_tga_image_decode, cats_tga_image_encode)

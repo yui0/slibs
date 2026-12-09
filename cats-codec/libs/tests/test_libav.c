@@ -175,6 +175,23 @@ static void test_audio(enum AVCodecID id, const char *path, int exact)
   avcodec_free_context(&ec);
   av_frame_free(&dst);
 }
+static void test_wav_packets(const char *path)
+{
+  AVFormatContext *ctx = NULL;
+  AVPacket *pkt = av_packet_alloc();
+  CHECK(pkt && !avformat_open_input(&ctx, path, NULL, NULL), "open waveform packets");
+  CHECK(!strcmp(ctx->iformat->name, "wav") && ctx->streams[0]->duration == 4800,
+        "PCM WAV demux and sample count");
+  CHECK(!av_seek_frame(ctx, 0, 4799, 0) && !av_read_frame(ctx, pkt) &&
+        pkt->pts == 4799 && pkt->duration == 1 && pkt->size == 4,
+        "seek to final sample");
+  CHECK(av_read_frame(ctx, pkt) == AVERROR_EOF, "stop at end of PCM data");
+  CHECK(!av_seek_frame(ctx, -1, 0, AVSEEK_FLAG_BACKWARD) && !av_read_frame(ctx, pkt) &&
+        pkt->pts == 0 && (pkt->flags & AV_PKT_FLAG_CATS_RAW_PCM), "rewind waveform");
+  av_packet_free(&pkt);
+  avformat_close_input(&ctx);
+  puts("WAV PCM packet seek ok");
+}
 static void test_errors(void)
 {
   AVFormatContext *ic = NULL;
@@ -576,6 +593,8 @@ int main(void)
   for (i = 0; i < sizeof aud / sizeof aud[0]; i++) {
     snprintf(p, sizeof p, "/tmp/cats_libav_t.%s", ae[i]);
     test_audio(aud[i], p, aud[i] != AV_CODEC_ID_MP3);
+    if (aud[i] == AV_CODEC_ID_PCM_S16LE)
+      test_wav_packets(p);
     remove(p);
   }
   test_errors();

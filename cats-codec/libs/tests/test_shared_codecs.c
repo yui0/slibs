@@ -34,6 +34,31 @@ static int check_exports(const char *directory, const char *name, void *media)
   return !ok;
 }
 
+typedef struct {
+  const uint8_t *data;
+  size_t remaining;
+  int cleaned;
+} MemoryReader;
+
+static ssize_t read_mpeg(void *opaque, void *buffer, size_t size)
+{
+  MemoryReader *reader = opaque;
+  if (size > reader->remaining)
+    size = reader->remaining;
+  if (size > 37)
+    size = 37;
+  memcpy(buffer, reader->data, size);
+  reader->remaining -= size;
+  reader->data += size;
+  return (ssize_t)size;
+}
+
+static void close_mpeg(void *opaque)
+{
+  MemoryReader *reader = opaque;
+  reader->cleaned++;
+}
+
 int main(int argc, char **argv)
 {
   CHECK(argc == 2);
@@ -88,7 +113,6 @@ int main(int argc, char **argv)
   CHECK(fd >= 0);
   FILE *f = fdopen(fd, "wb");
   CHECK(f && fwrite(encoded, 1, bytes, f) == bytes && fclose(f) == 0);
-  cats_free(encoded);
   CHECK(mpg123_init() == MPG123_OK);
   mpg123_handle *h = mpg123_new(NULL, NULL);
   int rc = mpg123_open(h, path);
@@ -106,6 +130,25 @@ int main(int argc, char **argv)
   CHECK(pcm[0] == decoded_audio.pcm[4094] && pcm[1] == decoded_audio.pcm[4095]);
   CHECK(mpg123_tell(h) == 4096);
   mpg123_delete(h);
+
+  h = mpg123_new(NULL, NULL);
+  CHECK(h != NULL);
+  MemoryReader reader = {encoded, bytes, 0};
+  CHECK(mpg123_replace_reader_handle(h, read_mpeg, NULL, close_mpeg) == MPG123_OK);
+  CHECK(mpg123_param2(h, MPG123_ADD_FLAGS, MPG123_FORCE_FLOAT, 0) == MPG123_OK);
+  CHECK(mpg123_open_handle(h, &reader) == MPG123_OK && !reader.remaining);
+  CHECK(mpg123_getformat(h, &rate, &channels, &encoding) == MPG123_OK);
+  CHECK(rate == 44100 && channels == MPG123_MONO && encoding == MPG123_ENC_FLOAT_32);
+  struct mpg123_frameinfo2 info;
+  CHECK(mpg123_info2(h, &info) == MPG123_OK && info.layer == 3 && info.rate == rate);
+  CHECK(mpg123_length(h) == 4096 && mpg123_seek(h, 4094, SEEK_SET) == 4094);
+  float decoded_pcm[4];
+  CHECK(mpg123_read(h, decoded_pcm, sizeof decoded_pcm, &done) == MPG123_DONE && done == 2 * sizeof *decoded_pcm);
+  CHECK(abs(decoded_audio.pcm[4094] - (int)(32768 * decoded_pcm[0])) <= 1);
+  CHECK(mpg123_close(h) == MPG123_OK && reader.cleaned == 1);
+  mpg123_delete(h);
+  CHECK(reader.cleaned == 1);
+  cats_free(encoded);
   mpg123_exit();
   cats_audio_free(&decoded_audio);
   dlclose(mp3);

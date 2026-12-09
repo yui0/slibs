@@ -6,22 +6,39 @@
 #
 # SPDX-License-Identifier: MPL-2.0
 
+%bcond_without legacy_avdevice
+# --with ffmpeg_replace: also replace the ffmpeg 2.2.3 package (see below).
+%bcond_with ffmpeg_replace
+%bcond_without fdk_aac
+%bcond_without png12
+%bcond_without sndfile
+%bcond_without giflib
+
+%global libs_flags WITH_ALSA=1 WITH_FDK_AAC=%{with fdk_aac} WITH_PNG12=%{with png12} WITH_SNDFILE=%{with sndfile} WITH_GIFLIB=%{with giflib} WITH_LEGACY_AVDEVICE=%{use_avdev} WITH_GDK_PIXBUF=1 WITH_GSTREAMER=1 WITH_OGG=1 WITH_FFPLAY=1 LIBDIR="%{_libdir}" INCLUDEDIR="%{_includedir}"
+# The libav 55 avdevice shim needs the system FFmpeg libraries, so it is not
+# built when that package is replaced.
+%global use_avdev 0
+%if %{with legacy_avdevice} && %{without ffmpeg_replace}
+%global use_avdev 1
+%endif
+
 %global build_date %(TZ=Asia/Tokyo date +%Y%m%d)
 
-# These library ABIs are selected through the application library path.
-%global __provides_exclude ^(libgdk_pixbuf-2[.]0[.]so[.]0|libgstreamer-1[.]0[.]so[.]0|libFLAC[.]so[.]14|libFLAC[+][+][.]so[.]11|libogg[.]so[.]0|libpostproc[.]so[.]52|libavresample[.]so[.]1).*$
+# These ABIs are not complete replacements and stay in private directories.
+%global __provides_exclude ^(libgstreamer-1[.]0[.]so[.]0|libpostproc[.]so[.]52|libavresample[.]so[.]1|libavdevice[.]so[.]55).*$
 # Development linker names select the private libraries from this same build.
 %global __requires_exclude %{__provides_exclude}
 
 Name:           cats-codec
 Version:        %{build_date}
-Release:        b19
+Release:        b22
 Summary:        C codecs, FFmpeg-style converter and multimedia compatibility libraries
 
 # Project code is MPL-2.0; a few bundled sections keep their BSD/MIT notices
 # (see licenses/ and the notices inside the headers).
 License:        MPL-2.0 AND BSD-2-Clause AND BSD-3-Clause AND MIT
 URL:            https://github.com/yui0/slibs
+
 # Produced by `make dist-src` / `make rpm`.
 Source0:        %{name}-%{version}.tar
 
@@ -29,10 +46,54 @@ BuildRequires:  gcc
 BuildRequires:  gcc-c++
 BuildRequires:  make
 BuildRequires:  pkgconfig(gio-2.0)
-BuildRequires:  pkgconfig(ogg)
 BuildRequires:  pkgconfig(alsa)
+%if %{use_avdev}
+BuildRequires:  pkgconfig(libavformat) = 55.33.100
+BuildRequires:  pkgconfig(libavcodec) = 55.52.102
+BuildRequires:  pkgconfig(libavutil) = 52.66.100
+BuildRequires:  pkgconfig(libavdevice) = 55.10.100
+%endif
 BuildRequires:  pkgconfig(sdl2) >= 2.0.5
 BuildRequires:  pkgconfig(gmodule-no-export-2.0)
+
+# Replaces these distribution packages with CATS implementations of the same
+# ABI. Every library listed has all symbols that the installed software imports.
+Provides:       flac-libs = 1.5.0-100
+Provides:       flac-libs%{?_isa} = 1.5.0-100
+Obsoletes:      flac-libs < 1.5.0-100
+Provides:       libogg = 2:1.3.6-100
+Provides:       libogg%{?_isa} = 2:1.3.6-100
+Obsoletes:      libogg < 2:1.3.6-100
+Provides:       giflib = 6.1.3-100
+Provides:       giflib%{?_isa} = 6.1.3-100
+Obsoletes:      giflib < 6.1.3-100
+Provides:       lame-libs = 3.100-100
+Provides:       lame-libs%{?_isa} = 3.100-100
+Obsoletes:      lame-libs < 3.100-100
+Provides:       mpg123-libs = 1.32.10-100
+Provides:       mpg123-libs%{?_isa} = 1.32.10-100
+Obsoletes:      mpg123-libs < 1.32.10-100
+Provides:       libpng12 = 1.2.57-100
+Provides:       libpng12%{?_isa} = 1.2.57-100
+Obsoletes:      libpng12 < 1.2.57-100
+Provides:       libsndfile = 1.2.2-100
+Provides:       libsndfile%{?_isa} = 1.2.2-100
+Obsoletes:      libsndfile < 1.2.2-100
+Provides:       opus = 1.6-100
+Provides:       opus%{?_isa} = 1.6-100
+Obsoletes:      opus < 1.6-100
+Provides:       fdk-aac-free = 2.0.3-100
+Provides:       fdk-aac-free%{?_isa} = 2.0.3-100
+Obsoletes:      fdk-aac-free < 2.0.3-100
+Provides:       gdk-pixbuf2 = 2.44.6^really2.44.4-100
+Provides:       gdk-pixbuf2%{?_isa} = 2.44.6^really2.44.4-100
+Obsoletes:      gdk-pixbuf2 < 2.45
+
+%if %{with ffmpeg_replace}
+Provides:       ffmpeg = 2.2.3-100
+Provides:       ffmpeg%{?_isa} = 2.2.3-100
+Obsoletes:      ffmpeg < 3
+%endif
 
 %description
 cats-codec is a collection of dependency-free C99 single-header codecs
@@ -41,20 +102,15 @@ WavPack, TTA, CAF, QOA, MP3, AAC, AC-3, WMA, Vorbis, Opus, Speex, H.264,
 HEVC, AV1, VP8/VP9 and more).  Image and audio codecs share one API:
 cats_<codec>_{image,audio}_{decode,encode}.
 
-This package provides FFmpeg-style conversion, probing and playback commands,
-shared CATS codecs,
-libav, mpg123 and GdkPixbuf compatibility under %{_libdir}/cats-libav,
-and GStreamer, FLAC, Ogg, libpostproc 52 and libavresample 1 compatibility libraries in private subdirectories
-of %{_libdir}.
-
-%package ffmpeg
-Summary:        FFmpeg command names for cats-codec
-Requires:       %{name}%{?_isa} = %{version}-%{release}
-Conflicts:      ffmpeg
-Conflicts:      ffmpeg-free
-
-%description ffmpeg
-Install ffmpeg, ffprobe and ffplay as links to the CATS commands.
+This package provides FFmpeg-style conversion, probing and playback commands
+and shared CATS codecs. It replaces the distribution packages flac-libs,
+libogg, giflib, lame-libs, mpg123-libs, libpng12, libsndfile, opus,
+fdk-aac-free and gdk-pixbuf2 (libraries, plus gdk-pixbuf-query-loaders-64)
+with the same sonames in %{_libdir}. Built with `--with ffmpeg_replace` it also
+replaces ffmpeg and provides ffmpeg, ffprobe and ffplay (audio and image
+conversion only; general H.264/HEVC video decoding is not supported). FFmpeg libav 55 (avdevice, avresample),
+libpostproc 52 and GStreamer compatibility libraries remain in private
+subdirectories of %{_libdir}.
 
 %package devel
 Summary:        Headers and development libraries for cats-codec
@@ -63,11 +119,36 @@ Requires:       pkgconfig(gio-2.0)
 Provides:       cats-codec-devel = %{version}-%{release}
 Provides:       cats-codec-libav-devel = %{version}-%{release}
 Provides:       %{name}-static = %{version}-%{release}
+Provides:       flac-devel = 1.5.0-100
+Obsoletes:      flac-devel < 1.5.0-100
+Provides:       libogg-devel = 2:1.3.6-100
+Obsoletes:      libogg-devel < 2:1.3.6-100
+Provides:       giflib-devel = 6.1.3-100
+Obsoletes:      giflib-devel < 6.1.3-100
+Provides:       lame-devel = 3.100-100
+Obsoletes:      lame-devel < 3.100-100
+Provides:       mpg123-devel = 1.32.10-100
+Obsoletes:      mpg123-devel < 1.32.10-100
+Provides:       libpng12-devel = 1.2.57-100
+Obsoletes:      libpng12-devel < 1.2.57-100
+Provides:       libsndfile-devel = 1.2.2-100
+Obsoletes:      libsndfile-devel < 1.2.2-100
+Provides:       opus-devel = 1.6-100
+Obsoletes:      opus-devel < 1.6-100
+Provides:       fdk-aac-free-devel = 2.0.3-100
+Obsoletes:      fdk-aac-free-devel < 2.0.3-100
+Provides:       gdk-pixbuf2-devel = 2.44.6-100
+Obsoletes:      gdk-pixbuf2-devel < 2.45
+%if %{with ffmpeg_replace}
+Provides:       ffmpeg-devel = 2.2.3-100
+Obsoletes:      ffmpeg-devel < 3
+%endif
 
 %description devel
-C99 single-header codecs, static and linker libraries, and compatibility
-headers. Codec headers install under %{_includedir}/%{name}. Compatibility
-headers and libraries are in the cats-libav include and library directories.
+C99 single-header codecs, static and linker libraries, compatibility headers
+and pkg-config files. Codec headers install under %{_includedir}/%{name}.
+The headers of the replaced libraries (FLAC, ogg, opus, gif, lame, mpg123,
+png12, sndfile, fdk-aac, gdk-pixbuf) install in their usual places.
 
 
 %prep
@@ -80,24 +161,69 @@ test -f include/cats_png.h
 # Plain -O2: several codecs are bit-exact, so the distribution's
 # -ffast-math style flags must not be applied.
 %{__make} build/cats-ffmpeg CFLAGS="-std=c99 -O2 -fPIE -Wall -Wno-misleading-indentation -Wno-maybe-uninitialized -Iinclude"
-%{__make} -C libs all WITH_ALSA=1 WITH_GDK_PIXBUF=1 WITH_GSTREAMER=1 WITH_OGG=1 WITH_FFPLAY=1 LIBDIR="%{_libdir}" INCLUDEDIR="%{_includedir}" CXXFLAGS="-std=c++11 -O2 -Wall" CFLAGS="-std=c99 -O2 -Wall -Wno-misleading-indentation -Wno-maybe-uninitialized"
+%{__make} -C libs all %{libs_flags} CXXFLAGS="-std=c++11 -O2 -Wall" CFLAGS="-std=c99 -O2 -Wall -Wno-misleading-indentation -Wno-maybe-uninitialized"
 
 
 %check
-%{__make} test WITH_ALSA=1 WITH_GDK_PIXBUF=1 WITH_GSTREAMER=1 WITH_OGG=1 WITH_FFPLAY=1 LIBDIR="%{_libdir}" INCLUDEDIR="%{_includedir}" CFLAGS="-std=c99 -O1 -fPIE -Wno-misleading-indentation -Wno-maybe-uninitialized -Iinclude"
+%{__make} test %{libs_flags} CFLAGS="-std=c99 -O1 -fPIE -Wno-misleading-indentation -Wno-maybe-uninitialized -Iinclude"
 
 
 %install
 install -Dpm0755 build/cats-ffmpeg %{buildroot}%{_bindir}/cats-ffmpeg
 ln -s cats-ffmpeg %{buildroot}%{_bindir}/cats-ffprobe
+install -d %{buildroot}%{_libexecdir}/cats-codec
+ln -s ../../bin/cats-ffmpeg %{buildroot}%{_libexecdir}/cats-codec/ffmpeg
+ln -s ../../bin/cats-ffprobe %{buildroot}%{_libexecdir}/cats-codec/ffprobe
+ln -s ../../bin/cats-ffplay %{buildroot}%{_libexecdir}/cats-codec/ffplay
+%if %{with ffmpeg_replace}
 ln -s cats-ffmpeg %{buildroot}%{_bindir}/ffmpeg
-ln -s cats-ffmpeg %{buildroot}%{_bindir}/ffprobe
+ln -s cats-ffprobe %{buildroot}%{_bindir}/ffprobe
 ln -s cats-ffplay %{buildroot}%{_bindir}/ffplay
+%endif
 
 install -d %{buildroot}%{_includedir}/%{name}
 install -pm0644 include/*.h %{buildroot}%{_includedir}/%{name}/
 
-%{__make} -C libs install WITH_ALSA=1 WITH_GDK_PIXBUF=1 WITH_GSTREAMER=1 WITH_OGG=1 WITH_FFPLAY=1 BINDIR="%{_bindir}" DESTDIR="%{buildroot}" LIBDIR="%{_libdir}" INCLUDEDIR="%{_includedir}"
+# The replaced libraries install straight into %{_libdir}.
+%{__make} -C libs install %{libs_flags} BINDIR="%{_bindir}" DESTDIR="%{buildroot}" \
+  FLAC_INSTALL_LIBDIR="%{_libdir}" OGG_INSTALL_LIBDIR="%{_libdir}" LAME_INSTALL_LIBDIR="%{_libdir}" \
+  OPUS_INSTALL_LIBDIR="%{_libdir}" MPG123_INSTALL_LIBDIR="%{_libdir}" GIFLIB_INSTALL_LIBDIR="%{_libdir}" \
+  PNG12_INSTALL_LIBDIR="%{_libdir}" SNDFILE_INSTALL_LIBDIR="%{_libdir}" FDK_INSTALL_LIBDIR="%{_libdir}"
+
+cd %{buildroot}%{_libdir}
+ln -sfn libFLAC.so.14 libFLAC.so
+ln -sfn libFLAC++.so.11 libFLAC++.so
+ln -sfn libmpg123.so.0 libmpg123.so
+# GdkPixbuf and its codec core sit next to the other replaced libraries.
+mv cats-libav/libgdk_pixbuf-2.0.so.0 libgdk_pixbuf-2.0.so.0
+ln -sfn libgdk_pixbuf-2.0.so.0 libgdk_pixbuf-2.0.so
+rm -f cats-libav/libgdk_pixbuf-2.0.so
+mv cats-libav/libcats_media.so.2 libcats_media.so.2
+ln -s ../libcats_media.so.2 cats-libav/libcats_media.so.2
+install -d gdk-pixbuf-2.0/2.10.0/loaders pkgconfig
+touch gdk-pixbuf-2.0/2.10.0/loaders.cache
+cd - >/dev/null
+
+# Headers of the replaced libraries in their conventional locations.
+cd libs/include
+install -d %{buildroot}%{_includedir}/gdk-pixbuf-2.0
+cp -a FLAC FLAC++ ogg opus lame fdk-aac libpng12 %{buildroot}%{_includedir}/
+install -pm0644 mpg123.h sndfile.h gif_lib.h %{buildroot}%{_includedir}/
+cp -a gdk-pixbuf %{buildroot}%{_includedir}/gdk-pixbuf-2.0/
+cd ../..
+for n in flac flac++ ogg opus libmpg123 sndfile fdk-aac libpng12 gdk-pixbuf-2.0; do
+  sed -e 's|@PREFIX@|%{_prefix}|; s|@LIBDIR@|%{_libdir}|; s|@INCLUDEDIR@|%{_includedir}|' libs/pkgconfig/$n.pc.in > %{buildroot}%{_libdir}/pkgconfig/$n.pc
+done
+
+
+%posttrans
+%{_bindir}/gdk-pixbuf-query-loaders-64 --update-cache || :
+
+%transfiletriggerin -- %{_libdir}/gdk-pixbuf-2.0/2.10.0/loaders
+%{_bindir}/gdk-pixbuf-query-loaders-64 --update-cache || :
+
+%transfiletriggerpostun -- %{_libdir}/gdk-pixbuf-2.0/2.10.0/loaders
+%{_bindir}/gdk-pixbuf-query-loaders-64 --update-cache || :
 
 
 %files
@@ -106,46 +232,154 @@ install -pm0644 include/*.h %{buildroot}%{_includedir}/%{name}/
 %{_bindir}/cats-ffmpeg
 %{_bindir}/cats-ffprobe
 %{_bindir}/cats-ffplay
+%{_bindir}/gdk-pixbuf-query-loaders-64
+%if %{with ffmpeg_replace}
+%{_bindir}/ffmpeg
+%{_bindir}/ffprobe
+%{_bindir}/ffplay
+%endif
+%{_libexecdir}/cats-codec/
+%{_libdir}/libcats_media.so.2
+%{_libdir}/libFLAC.so.14*
+%{_libdir}/libFLAC++.so.11*
+%{_libdir}/libogg.so.0*
+%{_libdir}/libgif.so.7
+%{_libdir}/libmp3lame.so.0
+%{_libdir}/libmpg123.so.0
+%{_libdir}/libopus.so.0
+%{_libdir}/libpng12.so.0
+%{_libdir}/libsndfile.so.1
+%{_libdir}/libfdk-aac.so.2
+%{_libdir}/libgdk_pixbuf-2.0.so.0
+%dir %{_libdir}/gdk-pixbuf-2.0
+%dir %{_libdir}/gdk-pixbuf-2.0/2.10.0
+%dir %{_libdir}/gdk-pixbuf-2.0/2.10.0/loaders
+%ghost %{_libdir}/gdk-pixbuf-2.0/2.10.0/loaders.cache
 %dir %{_libdir}/cats-libav
 %{_libdir}/cats-libav/libcats_media.so.2
 %{_libdir}/cats-libav/libcats_*.so
 %exclude %{_libdir}/cats-libav/libcats_media.so
 %{_libdir}/cats-libav/libmpg123.so
-%{_libdir}/cats-libav/libgdk_pixbuf-2.0.so.0
 %dir %{_libdir}/cats-avresample
 %{_libdir}/cats-avresample/libavresample.so.1
 %dir %{_libdir}/cats-postproc
 %{_libdir}/cats-postproc/libpostproc.so.52
 %dir %{_libdir}/cats-gstreamer
 %{_libdir}/cats-gstreamer/libgstreamer-1.0.so.0
-%dir %{_libdir}/cats-ogg
-%{_libdir}/cats-ogg/libogg.so.0*
-%dir %{_libdir}/cats-flac
-%{_libdir}/cats-flac/libFLAC.so.14
-%{_libdir}/cats-flac/libFLAC++.so.11
 
-%files ffmpeg
-%{_bindir}/ffmpeg
-%{_bindir}/ffprobe
-%{_bindir}/ffplay
+%if %{use_avdev}
+%dir %{_libdir}/cats-avdevice
+%{_libdir}/cats-avdevice/libavdevice.so.55
+%endif
 
 %files devel
-%{_libdir}/cats-flac/libFLAC.so
-%{_libdir}/cats-flac/libFLAC++.so
 %license LICENSE licenses
 %{_includedir}/%{name}/
 %{_includedir}/cats-libav/
+%{_includedir}/FLAC/
+%{_includedir}/FLAC++/
+%{_includedir}/ogg/
+%{_includedir}/opus/
+%{_includedir}/lame/
+%{_includedir}/fdk-aac/
+%{_includedir}/libpng12/
+%{_includedir}/mpg123.h
+%{_includedir}/sndfile.h
+%{_includedir}/gif_lib.h
+%{_includedir}/gdk-pixbuf-2.0/
+%{_libdir}/libFLAC.so
+%{_libdir}/libFLAC++.so
+%{_libdir}/libogg.so
+%{_libdir}/libgif.so
+%{_libdir}/libmp3lame.so
+%{_libdir}/libmpg123.so
+%{_libdir}/libopus.so
+%{_libdir}/libpng12.so
+%{_libdir}/libsndfile.so
+%{_libdir}/libfdk-aac.so
+%{_libdir}/libgdk_pixbuf-2.0.so
+%{_libdir}/pkgconfig/*.pc
 %{_libdir}/cats-libav/libpostproc.a
 %{_libdir}/cats-libav/libpostproc.so
 %{_libdir}/cats-libav/libav*.a
 %{_libdir}/cats-libav/libsw*.a
 %{_libdir}/cats-libav/libav*.so
 %{_libdir}/cats-libav/libsw*.so
-%{_libdir}/cats-libav/libgdk_pixbuf-2.0.so
 %{_libdir}/cats-gstreamer/libgstreamer-1.0.so
-%{_libdir}/cats-libav/libcats_media.so
 
 %changelog
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b21
+- Replace the last Xiph FLAC sources (metadata iterators, chains, FLAC++ metadata) and headers with CATS code.
+- Merge flac-compat, flac-format and flac-metadata into libs/flac.c.
+- Replace the distribution packages flac-libs, libogg, giflib, lame-libs, mpg123-libs, libpng12, libsndfile, opus, fdk-aac-free and gdk-pixbuf2 (and their -devel packages) inside this single package, installing the same sonames into %{_libdir}.
+- Add gdk-pixbuf-query-loaders-64 and pkg-config files; add the opus_custom_* entry points.
+- Add `--with ffmpeg_replace` to replace the ffmpeg package and install ffmpeg, ffprobe and ffplay; cats-ffmpeg accepts more ffmpeg options and `-f null`.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b20
+- Replace the vendored FLAC++ stream and file encoder and decoder implementations.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b19
+- Implement FLAC metadata objects, format validation and metadata parsing in CATS.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b18
+- Write FLAC metadata with the CATS implementation and remove the upstream framing and bit-writer sources.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b17
+- Add the native JPEG 2000 single-header codec and integrate JP2 and J2K.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b16
+- Add a private native MP3 encoder ABI for libmp3lame clients.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b15
+- Add private native Opus packet and multistream ABI libraries.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b14
+- Use the existing slibs AUDIO API for ALSA and move the libavdevice device list code into alsa.h.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b13
+- Share PCM operations and device enumeration with the slibs ALSA header.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b12
+- Standardize the project copyright and MPL-2.0 notices.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b11
+- Use project-written MPL-2.0 declarations for GIFLIB and Ogg.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b10
+- Build GIFLIB, FDK AAC, libpng 1.2, libsndfile and Ogg using the CATS ABI headers.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b9
+- Use CATS GIF compression and decoding through the GIFLIB 7 ABI used by Imlib2 and Leptonica.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b8
+- Add a private mpg123 0 ABI with callback input and float decoding for libsndfile.
+- Consolidate the runtime RPM and install the FFmpeg command names in a directory selectable through PATH.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b7
+- Add private PNG 1.2 screenshot and libsndfile WAV read adapters.
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b6
+- Provide a private FDK AAC 2 ABI adapter for AAC-LC
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b5
+- Improve GdkPixbuf interpolation and alpha handling when scaling and compositing
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b4
+- Expose embedded image orientation, resolution and ICC profiles in GdkPixbuf
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b3
+- Remultiplex H.264 and AAC tracks into MP4 without decoding
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b2
+- Play and seek large PCM WAV and RF64 recordings with bounded memory
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261209-b1
+- Read and seek signed 16-bit PCM RIFF/RF64 in bounded packets
+- Probe large WAV files from metadata
+
+* Wed Dec 09 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261208-b20
+- Add the Berry Linux libavdevice 55 ABI for ALSA capture and playback
+
 * Tue Dec 08 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261208-b19
 - Add anti-aliased audio rate conversion and legacy resampler filter options
 

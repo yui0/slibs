@@ -113,18 +113,21 @@ For static linking, pass the `.a` files directly in dependency order and add `-l
 
 - The libraries in `cats-libav` provide source compatibility. Recompile applications against these headers and their CATS structure layouts and enum values. The private libpostproc 52 and libavresample 1 builds described below also serve existing Berry Linux binaries.
 - Covers the send/receive model for images and audio: `avcodec_find_{en,de}coder`, `avcodec_open2`, `avcodec_send_packet/receive_frame`, `avcodec_send_frame/receive_packet`, `AVFrame`/`AVPacket`, `avformat_open_input`, `av_find_best_stream`, `av_read_frame`, `avformat_alloc_output_context2`, `av_write_frame`, `av_rescale_q`, ...
-- **Standalone image and audio formats** retain whole-stream semantics: a file is one packet. Decoders return one RGBA frame (images) or one frame holding all samples (audio, `S16` for ≤16-bit sources, otherwise `S32`). Image encoders take one frame; audio encoders collect frames and emit the file on `avcodec_send_frame(ctx, NULL)`.
+- **Buffered standalone image and audio formats** retain whole-stream semantics: a file is one packet. Decoders return one RGBA frame (images) or one frame holding all samples (audio, `S16` for ≤16-bit sources, otherwise `S32`). Image encoders take one frame; audio encoders collect frames and emit the file on `avcodec_send_frame(ctx, NULL)`.
 - Pixel formats: RGBA, BGRA, RGB24, BGR24, GRAY8. Sample formats: U8, S16, S32, FLT and DBL. The resamplers also accept their planar variants.
 - `libswscale` provides scaling and conversion for packed pixels. `libswresample` and `libavresample` share a linear resampler for packed and planar samples.
 - For `libavresample`, include `<libavresample/avresample.h>` and set the input and output channel layouts, sample rates and sample formats with `av_opt_set_int` before calling `avresample_open`. `avresample_convert` queues excess output, `avresample_read` drains it, and NULL input flushes the interpolation tail. For static linking use `-lavresample -lswresample -lavutil -lm`. Custom channel matrices, input channel maps and sample-count compensation are supported. Set `force_resampling` before opening to enable compensation for equal sample rates.
 - On Berry Linux the runtime RPM supplies `/usr/lib64/cats-avresample/libavresample.so.1` with the `LIBAVRESAMPLE_1` symbols and an option class recognized by the system `libavutil.so.52`. Select it per application with `LD_LIBRARY_PATH=/usr/lib64/cats-avresample`. Rate conversion defaults to a polyphase Kaiser-windowed sinc filter. The ABI supports `filter_size`, `phase_shift` (0–12), `linear_interp`, `cutoff`/`resample_cutoff`, `filter_type` and `kaiser_beta`. Set `filter_size=0` for linear rate conversion. With the CATS source API, set `filter_size` to enable filtering. Dithering and the legacy internal numeric format and mixing precision options are pending.
 - `libpostproc` processes 8-bit planar YUV 4:2:0, 4:2:2, 4:1:1 and 4:4:4. It supports horizontal and vertical deblocking, deringing, automatic level adjustment and linear blend, linear interpolation, cubic interpolation, median, FFmpeg-style and five-tap low-pass deinterlacing. These filters use CATS algorithms. See `pp_help` for supported modes and options.
 - On Berry Linux the runtime RPM also provides `/usr/lib64/cats-postproc/libpostproc.so.52` with versioned `LIBPOSTPROC_52` exports. Select it per application with `LD_LIBRARY_PATH=/usr/lib64/cats-postproc /usr/bin/ffmpeg -i input.mp4 -vf pp=md output.mp4`. See `pp_help` for available modes. Temporal noise reduction and the alternate deblocking modes remain outside this subset.
+- Seekable RIFF and RF64 with signed 16-bit little-endian PCM expose sample-aligned packets of up to 32 KiB with sample timestamps and seek support. Select the `wav` demuxer explicitly with a forward-only AVIO callback for packetized input. Other WAV codecs still use the buffered decoder when auto-detected. The `cats-ffprobe` command reads local PCM WAV metadata without decoding the audio.
 - MP4 input exposes AVC and AAC streams with per-sample packets, positions, PTS/DTS and codec configuration. Seekable inputs read metadata and packets on demand, including files with 64-bit chunk offsets. Local fragmented MP4 also reads its track-fragment sample tables from a complete file. Non-seekable inputs still use a buffered file image. Use `av_seek_frame` to seek to a sync sample. AAC-LC decodes immediately. AVC uses the native decoder and emits pictures in display order when the next closed GOP starts or when the caller drains the decoder. Packet decoding supports the AVC subset implemented by CATS and callers must handle `EAGAIN` and send a NULL packet at end of stream. Edit lists support a unit-rate media segment with an optional leading empty segment.
+- MP4 output writes H.264 and AAC packets to seekable files, with codec configuration, timestamps and 64-bit sample offsets. Copy each input stream's codec parameters and time base before writing the header and finish with `av_write_trailer()`. The `cats-ffmpeg -i input.mp4 -map 0 -c copy output.mp4` command remultiplexes these tracks without decoding. It accepts explicit stream maps and writes a regular MP4 from regular or fragmented inputs. Stream copy does not preserve container tags, subtitles or chapters.
 - Use `avio_alloc_context` with a caller-owned buffer and callbacks to demux and mux through memory or a custom stream. Network protocols remain outside this subset.
 - `libavfilter` connects a `buffer` or `abuffer` to a frame sink through a comma-separated filter chain. Video filters support packed pixels with `scale`, `crop`, `hflip`, `vflip` and `format`. Audio filters support `volume`, `aformat` and `aresample` for packed and planar samples. Filter links in this build have a single input and output per processing stage. For static linking use `-lavfilter -lswscale -lswresample -lavutil -lm`.
 - `libavdevice` lists and opens ALSA devices for S16 PCM capture and playback. Call `avdevice_register_all()` before selecting `alsa` through `av_find_input_format()` or `av_guess_format()`. Capture accepts `sample_rate` and `channels` dictionary options and emits timestamped raw PCM packets. Playback accepts an interleaved S16 PCM stream. Static applications also link `-lasound`. Use `WITH_ALSA=0` to build without ALSA, or the `null` PCM to test without hardware.
 - `make -C libs test` exercises demuxing, encoding and decoding, including exact MP3 sample counts and bit-exact lossless round trips. MP4 tests cover B-frame GOPs, a sparse file with 64-bit chunk offsets beyond 4 GiB, and interleaved fragments generated from `h264-aac-remux.mp4` using Berry Linux FFmpeg with `-map 0 -c copy -movflags empty_moov+frag_keyframe -frag_duration 200000`.
+- The runtime RPM provides `/usr/lib64/cats-avdevice/libavdevice.so.55`. Select it per application with `LD_LIBRARY_PATH=/usr/lib64/cats-avdevice`. This build registers ALSA capture and playback with the system libavformat 55 and uses the same PCM engine as the CATS source API. Other FFmpeg 2.2 devices, including video capture and display, need their original libavdevice. Building the adapter requires the matching FFmpeg 2.2 headers and ABI libraries. Use `rpmbuild --without legacy_avdevice` to omit the adapter.
 - The RPMs install the libav compatibility libraries under `/usr/lib64/cats-libav` and compatibility headers under `/usr/include/cats-libav`.
 
 ## Standalone shared codecs
@@ -138,13 +141,82 @@ cc app.c -Iinclude -Ilibs/include -Llibs/build -Wl,-rpath,"$PWD/libs/build" \
 
 For example, `cats_shared_png_decode(data, size, &image)` returns a `cats_image` that the caller releases with `cats_image_free(&image)`. The standalone `libcats_*.so` libraries expose the CATS API. The system ABI libraries listed in the RPM section serve applications linked against Ogg, PNG, TIFF and Vorbis.
 
+## FDK AAC compatibility on Berry Linux
+
+The runtime RPM installs `libfdk-aac.so.2` under `/usr/lib64/cats-fdk-aac`. Select it per application with `LD_LIBRARY_PATH=/usr/lib64/cats-fdk-aac`. The adapter implements mono and stereo AAC-LC with raw access units, ADTS, LATM MCP1 and LOAS. Its streaming encoder supports constant bitrate and exposes FDK encoder and decoder entry points. HE-AAC, AAC-LD/ELD, VBR, adjustable encoder bandwidth and the complete FDK parameter set are outside this build. The build uses the FDK AAC 2.0.3 ABI declarations in `libs/include/fdk-aac`. Use `rpmbuild --without fdk_aac` to build the other packages without them.
+
+## PNG 1.2 screenshot and libsndfile WAV compatibility on Berry Linux
+
+The runtime RPM installs `libpng12.so.0` under `/usr/lib64/cats-png12`. DOSBox can select it using `LD_LIBRARY_PATH=/usr/lib64/cats-png12 dosbox`. It buffers 8-bit indexed, RGB and RGBA screenshots until the final row and writes them with the CATS PNG compressor. The compression setters accept DOSBox's settings, while CATS chooses the compression parameters. PNG reading and the remaining libpng 1.2 API require the distribution library.
+
+The runtime RPM installs `libsndfile.so.1` under `/usr/lib64/cats-sndfile`. The PipeWire filter-chain plugin can use it to open, seek and read floating-point samples from local WAV and RF64 impulse responses. It uses the CATS WAV scanner and supports integer PCM, IEEE floating point, A-law and mu-law from 8 to 192 kHz, up to eight channels and 1 GiB per file. Nonfinite samples are replaced with zero. Writing, virtual I/O, other containers and the remaining libsndfile API require the distribution library.
+
+The build uses the libpng 1.2.57 and libsndfile 1.2.2 ABI declarations in `libs/include`. Use `rpmbuild --without png12 --without sndfile` to build without these two adapters.
+
+## JPEG 2000
+
+`include/cats_jpeg2000.h` is an MPL-2.0, include-only JPEG 2000 Part 1 codec.
+`cats_j2k_encode`, `cats_j2k_encode_jp2`, and `cats_j2k_decode` work with
+interleaved samples at up to 16 bits. Existing `cats_jpeg.h` users keep the
+JPEG 2000 encoder declarations through that header.
+
+The decoder supports reversible 5/3 and irreversible 9/7, one quality layer,
+and a single precinct per component and resolution. It accepts LRCP and RLCP
+packet ordering for these streams. The `cats_image` interface converts output
+to RGBA8. `cats-ffmpeg` reads JP2 and raw J2K and writes lossless JP2 or J2K
+from the output extension. `cats-ffprobe` identifies both as `jpeg2000`, and
+the GdkPixbuf adapter loads both and saves JP2.
+
+## LAME compatibility on Berry Linux
+
+The runtime RPM installs `libmp3lame.so.0` under `/usr/lib64/cats-lame`.
+It uses the native CATS Layer III encoder and the MP3-writing ABI used by
+libsndfile. It streams mono or stereo integer and floating-point PCM in CBR,
+ABR or VBR mode at the nine MPEG sample rates from 8 to 48 kHz. It includes
+ID3v1 and UTF-8 ID3v2.4 metadata and writes Xing/Info seek and gapless fields.
+The encoder disables the bit reservoir by default for compatibility with
+readers that seek directly to an MP3 frame.
+Some players, including the distribution's FFmpeg 2.2, omit gapless trimming
+when they encounter the CATS encoder identifier. Resampling and LAME's
+additional encoder, decoder and tagging APIs require a separate library.
+Set `LD_LIBRARY_PATH=/usr/lib64/cats-lame` for the process using this ABI.
+The devel RPM installs `lame/lame.h` under `/usr/include/cats-libav`.
+
+## Opus compatibility on Berry Linux
+
+The RPM installs `libopus.so.0` under `/usr/lib64/cats-opus`. The library
+uses the native CATS CELT encoder and native CELT/SILK decoders without a
+runtime dependency on the distribution Opus library. The ABI provides
+48 kHz integer and float single-stream and multistream entry points, with
+up to eight channels. The encoder writes CELT packets. The decoder handles
+the native decoder's supported CELT and SILK modes. Hybrid Opus, high-rate
+long CELT frames, packet loss concealment, FEC, and other sample rates
+require the distribution library. To select CATS for a process working
+with supported streams, set `LD_LIBRARY_PATH=/usr/lib64/cats-opus`.
+The devel RPM installs headers in `/usr/include/cats-libav/opus`.
+
+## GIFLIB compatibility on Berry Linux
+
+The runtime RPM installs `libgif.so.7` in `/usr/lib64/cats-giflib`. Select it
+per application with `LD_LIBRARY_PATH=/usr/lib64/cats-giflib`. It implements the
+callback-based GIF reader used by Imlib2, plus the GIF reader and writer used
+by Leptonica. Sequential and interlaced images, local and global palettes,
+and GIF extension blocks are supported. Frame raster decoding and compression
+use CATS GIF LZW. GIFLIB file-handle entry points and utility routines outside
+this subset require the distribution library. The build uses `libs/include/gif_lib.h`. Use `rpmbuild --without giflib`
+to build without this adapter.
+
 ## mpg123 file playback
 
-Include `<mpg123.h>` from the CATS headers and link with `-lmpg123` through the CATS library directory. The file playback subset covers opening a local seekable MPEG audio file, reading signed 16-bit PCM, querying its format and length, and sample-accurate seeking. Opening a file decodes it into memory. Feed mode, input callbacks, advanced format selection and the system mpg123 binary ABI are outside this subset.
+Include `<mpg123.h>` from the CATS headers and link with `-lmpg123` through the CATS library directory. The runtime RPM installs `libmpg123.so.0` under `/usr/lib64/cats-mpg123`. Select it for an existing application with `LD_LIBRARY_PATH=/usr/lib64/cats-mpg123`. This build supports the libsndfile MPEG reader through file and callback input, signed 16-bit and float PCM, sample-accurate seeking and ID3v1 tags. On open it buffers up to 256 MiB of compressed input and up to 256 million decoded samples. ID3v2 metadata, feed mode, resampling, and the other libraries from `mpg123-libs` still require the distribution packages.
 
 ## GdkPixbuf compatibility on Berry Linux
 
 The optional GIO/GModule build provides `libgdk_pixbuf-2.0.so.0` and the `-lgdk_pixbuf-2.0` link name. The libraries and development headers install under `cats-libav/` alongside the FFmpeg compatibility libraries. Link applications with `-lgdk_pixbuf-2.0` and the flags from `pkg-config --cflags --libs gio-2.0`. To build without this library, use `make -C libs WITH_GDK_PIXBUF=0`.
+
+Built-in JPEG and PNG still-image loaders expose embedded orientation and density options and base64-encoded ICC profiles. TIFF exposes IFD0 orientation and resolution. Loading at a requested size preserves these options for applications that apply orientation or manage color.
+
+Scaling and compositing share the nearest, tile-coverage, bilinear and hyper interpolation paths. The filtered modes interpolate premultiplied color to avoid halos around transparent pixels. The sampling rounds intermediate values differently from the stock GdkPixbuf pixops implementation.
 
 The compatibility library provides GIF, APNG and lossless WebP animation playback and frame iteration, still images, GdkPixbufLoader signals and format discovery, and synchronous and asynchronous GIO stream operations. The built-in decoders buffer image data and publish pixels when the loader closes. External incremental loaders can publish updates as they receive chunks.
 
@@ -179,6 +251,10 @@ and caps negotiation require the system GStreamer libraries.
 
 ## FLAC and FLAC++ compatibility
 
+The CATS frame codec is in `include/cats_flac.h`. The CATS FLAC adapter
+handles metadata validation, object editing, serialization and parsing.
+The C++ encoder and decoder classes use the C adapter for stream and file I/O.
+
 Use `flac-devel` to build applications against the system ABI.
 The RPM and `make -C libs install` place the libraries under `cats-flac/` and the compatibility headers under
 `cats-libav/`. You can select that private build for an existing application
@@ -193,9 +269,13 @@ and Rice parameters.
 
 The compatibility libraries also support CRC and optional MD5 checks,
 encoder verification and the FLAC metadata API. Compression presets use
-the CATS encoder's coding modes and a single encoding thread. The Xiph
-FLAC 1.5.0 metadata implementation, public headers and C++ wrappers are
-included under the Xiph BSD license.
+the CATS encoder's coding modes and a single encoding thread.
+
+`libFLAC.so.14` is a single C file, `libs/flac.c` (format, metadata objects,
+stream codec adapter, and metadata level 0/1/2 file editing). `libFLAC++.so.11`
+is only a thin C++ shim (`flacxx-*.cpp`) because the FLAC++ ABI is C++ classes.
+No Xiph source remains: the public headers under `libs/include/FLAC*` are
+interface-only declarations released under MPL-2.0.
 
 ## 🛠 cats-ffmpeg
 
@@ -229,15 +309,16 @@ make rpm      # also: make srpm
 | package | contents |
 | --- | --- |
 | `cats-codec` | `cats-ffmpeg`, `cats-ffprobe`, `cats-ffplay`, shared CATS codecs, and private compatibility libraries |
-| `cats-codec-ffmpeg` | Optional `ffmpeg`, `ffprobe` and `ffplay` links to the CATS commands |
 | `cats-codec-devel` | Single-header codecs, compatibility headers, static libraries and shared-library linker names |
 
-Install `cats-codec` alongside the Berry Linux multimedia packages. The
-`cats-codec-ffmpeg` subpackage owns `/usr/bin/ffmpeg`, `/usr/bin/ffprobe` and
-`/usr/bin/ffplay` and conflicts with `ffmpeg` and `ffmpeg-free`. On Berry Linux,
-the legacy `ffmpeg` RPM also supplies its shared libraries. Keep that RPM when
-running applications linked to those libraries and invoke the `cats-*` commands
-directly.
+Install `cats-codec` alongside the Berry Linux multimedia packages. The runtime
+RPM includes the private compatibility libraries and the `cats-*` commands.
+Select the FFmpeg command names for a shell or script by putting
+`/usr/libexec/cats-codec` first in its `PATH`.
+
+```sh
+env PATH="/usr/libexec/cats-codec:$PATH" ffprobe -show_streams input.mp4
+```
 The CATS `ffprobe` can report stream and format
 metadata for local inputs supported by the CATS decoders. It supports
 `-show_entries`, `-show_streams`, `-show_format`, `-select_streams` and the
@@ -247,8 +328,9 @@ probed without reading the media payload. Other standalone formats use
 the decoder to collect fields for one stream.
 
 `ffplay` plays local files or standard input with the CATS decoders and system
-SDL2. For supported H.264 and AAC in seekable local MP4, including fragmented
-MP4, it reads packets as needed and presents frames by timestamp. Audio is
+SDL2. It reads packets as needed from seekable local H.264/AAC MP4, including
+fragmented MP4, and signed 16-bit RIFF/RF64 audio. It presents frames by timestamp
+and seeks directly to the requested position in PCM WAV files. Audio is
 fed through a short SDL queue. H.264 decoding buffers the current GOP.
 Other local formats and standard input retain the buffered playback path.
 Supported options include
@@ -263,8 +345,10 @@ outside the current replacement.
 The RPM installs the CATS FLAC and Ogg libraries under
 `/usr/lib64/cats-flac` and `/usr/lib64/cats-ogg`. Use the corresponding
 directory in an application's library search path to select either one.
-`libogg-devel` supplies the public Ogg headers used for the build, and
-`make -C libs` builds the Ogg library when `pkg-config ogg` is available.
+The CATS build uses the Ogg headers under `libs/include/ogg`. The
+`cats-codec-devel` RPM installs the GIFLIB, FDK AAC, libpng 1.2, libsndfile
+and Ogg headers under `/usr/include/cats-libav`, with linker names in the
+corresponding private library directories.
 CATS provides its own PNG, TIFF and Vorbis APIs through the single-header codecs.
 
 `make test` runs during the build (plain `-O2`, no `-ffast-math`). The version is the date in Tokyo time.
@@ -276,7 +360,7 @@ CATS provides its own PNG, TIFF and Vorbis APIs through the single-header codecs
 
 ## 📜 License
 
-- Own code: **MPL-2.0** (`LICENSE`); the `SPDX-License-Identifier` at the top of each header is authoritative.
+- Project code and the locally written compatibility ABI headers use MPL-2.0 (`LICENSE`). See each file’s `SPDX-License-Identifier` for its terms.
 - Bundled MIT/BSD notices are in `licenses/` (AV1, JXL, Theora, Speex, and FilmCraft for Opus/CELT/SILK). Those parts keep their own license.
 - Numeric tables fixed by a standard (Huffman/VLC, quantizers, windows) are treated as standard data; the standard is cited in each header.
 - G.726 / G.722 are rewritten from the ITU-T block descriptions.

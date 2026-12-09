@@ -19,7 +19,11 @@
  *	./cats-ffmpeg -formats
  */
 
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include <stdio.h>
+#include <unistd.h>
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -30,6 +34,7 @@
 #include "libavfilter/buffersrc.h"
 #include "cats_png.h"
 #include "cats_jpeg.h"
+#include "cats_jpeg2000.h"
 #include "cats_gif.h"
 #include "cats_bmp.h"
 #include "cats_tga.h"
@@ -87,7 +92,8 @@ enum { KIND_IMAGE, KIND_AUDIO, KIND_VIDEO };
 static const Codec CODECS[] = {
   IMG(png, "png"), IMG(jpeg, "jpg,jpeg"), IMG(gif, "gif"), IMG(bmp, "bmp"),
   IMG(tga, "tga"), IMG(tiff, "tif,tiff"), IMG(pnm, "ppm,pnm,pgm"), IMG(qoi, "qoi"),
-  IMG(webp, "webp"), IMG(jxl, "jxl"), IMG(dds, "dds"),
+  IMG(webp, "webp"), IMG(jxl, "jxl"), IMG(dds, "dds"), IMG(jpeg2000, "jp2"),
+  {"j2k", "j2k,j2c,jpc", cats_jpeg2000_image_decode, cats_j2k_image_encode, NULL, NULL},
   AUD(wav, "wav"), AUD(flac, "flac"), AUD(caf, "caf"), AUD(qoa, "qoa"),
   AUD(tta, "tta"), AUD(wavpack, "wv"), AUD(mpeg_audio, "mp3"), AUD(vorbis, "ogg,oga"),
   AUD(aac, "aac"), AUD(alac, "m4a"), AUD(ac3, "ac3"), AUD(eac3, "eac3,ec3"), AUD(wma, "wma"),
@@ -184,6 +190,8 @@ static const Codec *by_name(const char *s)
 {
   char t[16];
   int k;
+  if (!strcmp(s, "libopenjpeg"))
+    s = "jpeg2000";
   for (k = 0; k < NCODEC; k++) {
     if (!strcmp(CODECS[k].name, s)) {
       return &CODECS[k];
@@ -578,7 +586,7 @@ static const Codec *decode_any(const uint8_t *b, size_t n, const char *name, cat
 static void usage(void)
 {
   puts(VERSION "\nusage: cats-ffmpeg [options] -i input output\n"
-               "  -i file        input (png jpeg gif bmp tga tiff pnm qoi | wav flac caf qoa tta wv mp3 ogg aac m4a ac3 eac3 | y4m avi h264 mp4 mov)\n"
+               "  -i file        input (png jpeg jp2 j2k gif bmp tga tiff pnm qoi | wav flac caf qoa tta wv mp3 ogg aac m4a ac3 eac3 | y4m avi h264 mp4 mov)\n"
                "  -f fmt         output format (default: from extension)\n"
                "  -y             overwrite output\n"
                "  -ar hz         audio sample rate    -ac n   audio channels\n"
@@ -591,6 +599,7 @@ static void usage(void)
                "  -c:a codec    audio encoder (e.g. libmp3lame, aac, alac)\n"
                "  -c:v codec    video encoder (e.g. h264, qtrle)\n"
                "  -b:a rate     audio bitrate (128k, 128000, or 128)\n"
+               "  -map 0 -c copy copy MP4 tracks without transcoding\n"
                "  -formats       list supported formats\n"
                "  -version");
 }
@@ -856,7 +865,7 @@ static int64_t probe_memory_seek(void *opaque, int64_t offset, int whence)
   return memory->offset = offset;
 }
 
-static void probe_mov_stream(ProbeReport *report, const AVStream *stream)
+static void probe_demuxed_stream(ProbeReport *report, const AVStream *stream)
 {
   const AVCodecParameters *par = stream->codecpar;
   int is_audio = par->codec_type == AVMEDIA_TYPE_AUDIO;
@@ -889,7 +898,7 @@ static void probe_mov_stream(ProbeReport *report, const AVStream *stream)
     {"codec_type", is_audio ? "audio" : "video", 0},
     {"width", is_audio ? NULL : width, 1}, {"height", is_audio ? NULL : height, 1},
     {"sample_rate", is_audio ? rate : NULL, 0}, {"channels", is_audio ? channels : NULL, 1},
-    {"bits_per_sample", is_audio ? "0" : NULL, 1},
+    {"bits_per_sample", par->codec_id == AV_CODEC_ID_PCM_S16LE ? "16" : is_audio ? "0" : NULL, 1},
     {"r_frame_rate", fps, 0}, {"avg_frame_rate", fps, 0}, {"time_base", time_base, 0},
     {"start_time", stream->start_time == AV_NOPTS_VALUE ? NULL : start, 0},
     {"duration", stream->duration > 0 ? duration : NULL, 0},
@@ -898,9 +907,9 @@ static void probe_mov_stream(ProbeReport *report, const AVStream *stream)
   probe_stream(report, fields, sizeof fields / sizeof *fields);
 }
 
-static int probe_mov(ProbeReport *report, const char *path, const uint8_t *data, int64_t size)
+static int probe_demuxed(ProbeReport *report, const char *path, const uint8_t *data, int64_t size, const char *name)
 {
-  const AVInputFormat *mov = av_find_input_format("mov");
+  const AVInputFormat *format = av_find_input_format(name);
   AVFormatContext *ctx = NULL;
   AVIOContext *io = NULL;
   uint8_t buffer[4096];
@@ -915,7 +924,7 @@ static int probe_mov(ProbeReport *report, const char *path, const uint8_t *data,
     }
     ctx->pb = io;
   }
-  int ret = avformat_open_input(&ctx, path, mov, NULL);
+  int ret = avformat_open_input(&ctx, path, format, NULL);
   if (!ret) {
     if (!data)
       size = avio_size(ctx->pb);
@@ -926,7 +935,7 @@ static int probe_mov(ProbeReport *report, const char *path, const uint8_t *data,
       int is_audio = stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
       int type_index = is_audio ? audio++ : video++;
       if (probe_selected(report, stream->index, is_audio ? 'a' : 'v', type_index))
-        probe_mov_stream(report, stream);
+        probe_demuxed_stream(report, stream);
     }
     double seconds = ctx->duration > 0 ? (double)ctx->duration / AV_TIME_BASE : -1;
     probe_finish(report, path, ctx->nb_streams, ctx->iformat->name, seconds, size);
@@ -995,7 +1004,8 @@ static int probe_main(int argc, char **argv)
 
   struct stat info;
   int regular = strcmp(path, "-") && !stat(path, &info) && S_ISREG(info.st_mode);
-  if (regular && !probe_mov(&report, path, NULL, 0))
+  if (regular && (!probe_demuxed(&report, path, NULL, 0, "mov") ||
+                  !probe_demuxed(&report, path, NULL, 0, "wav")))
     return ferror(stdout) != 0;
 
   size_t size;
@@ -1003,7 +1013,9 @@ static int probe_main(int argc, char **argv)
   if (!input) {
     return die("cannot read", path);
   }
-  if (!regular && size <= INT64_MAX && !probe_mov(&report, path, input, (int64_t)size)) {
+  if (!regular && size <= INT64_MAX &&
+      (!probe_demuxed(&report, path, input, (int64_t)size, "mov") ||
+       !probe_demuxed(&report, path, input, (int64_t)size, "wav"))) {
     free(input);
     return ferror(stdout) != 0;
   }
@@ -1093,6 +1105,192 @@ static int probe_main(int argc, char **argv)
   return ferror(stdout) != 0;
 }
 
+static int mp4_map(AVFormatContext *input, const char *const *maps, unsigned count,
+                    int no_video, int no_audio, int *selected)
+{
+  if (!count) {
+    unsigned tracks = 0;
+    if (!no_video) {
+      int index = av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+      if (index >= 0)
+        selected[tracks++] = index;
+    }
+    if (!no_audio) {
+      int index = av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+      if (index >= 0)
+        selected[tracks++] = index;
+    }
+    return tracks ? (int)tracks : AVERROR_STREAM_NOT_FOUND;
+  }
+  unsigned tracks = 0;
+  for (unsigned i = 0; i < count; i++) {
+    const char *spec = maps[i];
+    if (spec[0] != '0' || (spec[1] && spec[1] != ':'))
+      return AVERROR(EINVAL);
+    enum AVMediaType type = AVMEDIA_TYPE_UNKNOWN;
+    int ordinal = -1;
+    if (spec[1]) {
+      spec += 2;
+      if (*spec == 'a' || *spec == 'v') {
+        type = *spec++ == 'a' ? AVMEDIA_TYPE_AUDIO : AVMEDIA_TYPE_VIDEO;
+        if (*spec && (*spec++ != ':' || !*spec))
+          return AVERROR(EINVAL);
+      } else if (!*spec) {
+        return AVERROR(EINVAL);
+      }
+      if (*spec) {
+        if (*spec < '0' || *spec > '9')
+          return AVERROR(EINVAL);
+        char *end;
+        long number = strtol(spec, &end, 10);
+        if (*end || number < 0 || number >= 128)
+          return AVERROR(EINVAL);
+        ordinal = (int)number;
+      }
+    }
+    int relative = 0, matched = 0;
+    for (unsigned k = 0; k < input->nb_streams; k++) {
+      enum AVMediaType kind = input->streams[k]->codecpar->codec_type;
+      if (type != AVMEDIA_TYPE_UNKNOWN && kind != type)
+        continue;
+      int index = type == AVMEDIA_TYPE_UNKNOWN ? (int)k : relative++;
+      if (ordinal >= 0 && ordinal != index)
+        continue;
+      matched = 1;
+      if ((kind == AVMEDIA_TYPE_VIDEO && no_video) || (kind == AVMEDIA_TYPE_AUDIO && no_audio))
+        continue;
+      if (tracks == 128)
+        return AVERROR(EFBIG);
+      selected[tracks++] = (int)k;
+    }
+    if (!matched)
+      return AVERROR_STREAM_NOT_FOUND;
+  }
+  return tracks ? (int)tracks : AVERROR_STREAM_NOT_FOUND;
+}
+
+static int copy_mp4(const char *input, const char *output, const char *format, int overwrite,
+                    const char *const *maps, unsigned map_count, int no_video, int no_audio)
+{
+  if (!output || !strcmp(output, "-") || !strcmp(input, "-"))
+    return die("MP4 stream copy requires local input and output paths", NULL);
+  const AVOutputFormat *muxer = av_guess_format(format, output, NULL);
+  if (!muxer || strcmp(muxer->name, "mp4"))
+    return die("stream copy requires MP4 output", output);
+  struct stat info;
+  if (!overwrite && !lstat(output, &info))
+    return die("output exists (use -y)", output);
+
+  AVFormatContext *source = avformat_alloc_context(), *target = NULL;
+  if (!source)
+    return die("cannot allocate input context", NULL);
+  source->flags |= AVFMT_FLAG_CATS_STRICT_TRACKS;
+  AVPacket *pkt = NULL;
+  char *temporary = NULL;
+  int temporary_created = 0;
+  int err = avformat_open_input(&source, input, av_find_input_format("mp4"), NULL);
+  if (err < 0)
+    goto done;
+  int selected[128];
+  int tracks = mp4_map(source, maps, map_count, no_video, no_audio, selected);
+  if (tracks < 0) {
+    err = tracks;
+    goto done;
+  }
+  err = avformat_alloc_output_context2(&target, muxer, NULL, output);
+  if (err < 0)
+    goto done;
+  for (int i = 0; i < tracks; i++) {
+    const AVStream *from = source->streams[selected[i]];
+    AVStream *to = avformat_new_stream(target, NULL);
+    if (!to) {
+      err = AVERROR(ENOMEM);
+      goto done;
+    }
+    err = avcodec_parameters_copy(to->codecpar, from->codecpar);
+    if (err < 0)
+      goto done;
+    to->time_base = from->time_base;
+    to->start_time = from->start_time;
+    to->duration = from->duration;
+  }
+  pkt = av_packet_alloc();
+  size_t size = strlen(output) + sizeof ".cats-XXXXXX";
+  temporary = malloc(size);
+  if (!temporary || !pkt) {
+    err = AVERROR(ENOMEM);
+    goto done;
+  }
+  snprintf(temporary, size, "%s.cats-XXXXXX", output);
+  int fd = mkstemp(temporary);
+  if (fd < 0) {
+    err = AVERROR(errno);
+    goto done;
+  }
+  temporary_created = 1;
+  if (close(fd)) {
+    err = AVERROR(errno);
+    goto done;
+  }
+  err = avio_open(&target->pb, temporary, AVIO_FLAG_WRITE);
+  if (err < 0 || (err = avformat_write_header(target, NULL)) < 0)
+    goto done;
+  while ((err = av_read_frame(source, pkt)) >= 0) {
+    int index = pkt->stream_index;
+    for (int i = 0; i < tracks; i++) {
+      if (selected[i] != index)
+        continue;
+      pkt->stream_index = i;
+      err = av_interleaved_write_frame(target, pkt);
+      if (err < 0)
+        goto done;
+    }
+    av_packet_unref(pkt);
+  }
+  if (err != AVERROR_EOF || (err = av_write_trailer(target)) < 0 ||
+      (err = avio_closep(&target->pb)) < 0)
+    goto done;
+  if ((overwrite ? rename(temporary, output) : link(temporary, output)) < 0)
+    err = AVERROR(errno);
+
+done:
+  if (target)
+    avio_closep(&target->pb);
+  if (temporary_created)
+    unlink(temporary);
+  free(temporary);
+  av_packet_free(&pkt);
+  avformat_free_context(target);
+  avformat_close_input(&source);
+  if (err < 0) {
+    char message[AV_ERROR_MAX_STRING_SIZE];
+    av_strerror(err, message, sizeof message);
+    return die("MP4 stream copy failed", message);
+  }
+  return 0;
+}
+
+/* ffmpeg options that do not change the result here. Those with a value consume it. */
+static int ignored_option(const char *s, int *takes_value, int *warn)
+{
+  static const char *const quiet[] = {"-threads", "-preset", "-crf", "-tune", "-profile", "-profile:v", "-level",
+      "-vsync", "-fps_mode", "-movflags", "-map_metadata", "-map_chapters", "-metadata", "-metadata:s",
+      "-metadata:s:a", "-metadata:s:v", "-strict", "-async", "-analyzeduration", "-probesize", "-fflags",
+      "-thread_queue_size", "-max_muxing_queue_size", "-avoid_negative_ts", "-bufsize", "-maxrate", "-minrate",
+      "-g", "-bf", "-aspect", "-disposition", "-hwaccel", "-filter_threads", "-flags", "-id3v2_version", NULL};
+  static const char *const lossy[] = {"-r", "-s", "-pix_fmt", "-b:v", "-vb", "-sample_fmt", "-channel_layout",
+      "-itsoffset", "-stream_loop", "-aq", "-ac:a", NULL};
+  static const char *const flags[] = {"-nostats", "-stats", "-sn", "-dn", "-copyts", "-shortest", "-ignore_unknown",
+      "-benchmark", "-report", "-xerror", "-bitexact", NULL};
+  for (int i = 0; quiet[i]; i++)
+    if (!strcmp(s, quiet[i])) { *takes_value = 1; *warn = 0; return 1; }
+  for (int i = 0; lossy[i]; i++)
+    if (!strcmp(s, lossy[i])) { *takes_value = 1; *warn = 1; return 1; }
+  for (int i = 0; flags[i]; i++)
+    if (!strcmp(s, flags[i])) { *takes_value = 0; *warn = 0; return 1; }
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   const char *program = strrchr(argv[0], '/');
@@ -1101,7 +1299,9 @@ int main(int argc, char **argv)
     return probe_main(argc, argv);
   }
   const char *in = NULL, *outp = NULL, *fopt = NULL, *audio_encoder = NULL, *video_encoder = NULL;
-  int audio_only = 0;
+  int audio_only = 0, no_audio = 0, copy = 0;
+  const char *maps[128];
+  unsigned map_count = 0;
   const char *video_filters = NULL, *audio_filters = NULL;
   int i, yes = 0;
   unsigned ar = 0, ac = 0;
@@ -1121,6 +1321,13 @@ int main(int argc, char **argv)
     } else if (!strcmp(s, "-n") || !strcmp(s, "-hide_banner") || !strcmp(s, "-nostdin")) {
     } else if ((!strcmp(s, "-loglevel") || !strcmp(s, "-v")) && more) {
       i++;
+    } else if ((!strcmp(s, "-c") || !strcmp(s, "-codec")) && more && !strcmp(argv[i + 1], "copy")) {
+      copy = 1;
+      i++;
+    } else if (!strcmp(s, "-map") && more && map_count < sizeof maps / sizeof *maps) {
+      maps[map_count++] = argv[++i];
+    } else if (!strcmp(s, "-an")) {
+      no_audio = 1;
     } else if ((!strcmp(s, "-c:a") || !strcmp(s, "-codec:a") || !strcmp(s, "-acodec")) && more) {
       audio_encoder = argv[++i];
     } else if ((!strcmp(s, "-c:v") || !strcmp(s, "-codec:v") || !strcmp(s, "-vcodec")) && more) {
@@ -1163,7 +1370,15 @@ int main(int argc, char **argv)
       usage();
       return 0;
     } else if (s[0] == '-' && s[1] && strcmp(s, "-")) {
-      return die("unknown option", s);
+      int takes_value, warn;
+      if (!ignored_option(s, &takes_value, &warn))
+        return die("unknown option", s);
+      if (takes_value && !more)
+        return die("missing value for option", s);
+      if (warn)
+        fprintf(stderr, "cats-ffmpeg: warning: %s %s is not supported and was ignored\n", s, takes_value ? argv[i + 1] : "");
+      if (takes_value)
+        i++;
     } else {
       outp = s;
     }
@@ -1172,6 +1387,16 @@ int main(int argc, char **argv)
     usage();
     return 1;
   }
+  if (copy) {
+    if (audio_encoder || video_encoder || audio_filters || video_filters || ac || ar || ss || tt >= 0 ||
+        maxframes || opt.quality || opt.bitrate)
+      return die("unsupported option for MP4 stream copy", NULL);
+    return copy_mp4(in, outp, fopt, yes, maps, map_count, audio_only, no_audio);
+  }
+  /* A single input with "-map 0..." selects what is converted anyway. */
+  for (unsigned m = 0; m < map_count; m++)
+    if (maps[m][0] != '0')
+      return die("stream mapping requires -c copy", NULL);
   {
     size_t n = 0, on = 0;
     uint8_t *data = read_file(in, &n), *ob = NULL;
@@ -1195,6 +1420,8 @@ int main(int argc, char **argv)
     if (rc) {
       return die("decode failed", in);
     }
+    if (outp && fopt && !strcmp(fopt, "null"))
+      return 0; /* -f null: decode only */
     if (!outp) {
       printf("Input '%s' (%s, %zu bytes)\n", in, dc->name, n);
       if (kind == KIND_AUDIO) {
@@ -1223,10 +1450,11 @@ int main(int argc, char **argv)
     okind = kind_of(oc);
     if (video_encoder) {
       const Codec *selected = by_name(!strcmp(video_encoder, "libx264") ? "h264" : video_encoder);
-      if (!selected || !selected->venc) {
+      if (!selected || (!selected->venc && !selected->ienc)) {
         return die("unknown video encoder", video_encoder);
       }
-      if (selected != oc && !(selected->venc == cats_h264_video_encode && oc->venc == cats_h264_mp4_video_encode)) {
+      if (selected != oc && !(selected->ienc && oc->ienc && selected->idec == oc->idec) &&
+          !(selected->venc == cats_h264_video_encode && oc->venc == cats_h264_mp4_video_encode)) {
         return die("video encoder does not match output format", video_encoder);
       }
     }

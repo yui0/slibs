@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: libpng
+Description: libpng (CATS)
+Version: 1.2.57
+Libs: -L${libdir} -lpng12
+Cflags: -I${includedir}/libpng12

@@ -11,7 +11,11 @@
 #define CATS_AVFORMAT_INTERNAL_H
 #include "libavformat/avformat.h"
 
+extern const AVInputFormat cats_wav_demuxer;
+int cats_wav_open(AVFormatContext *ctx);
+
 extern const AVInputFormat cats_mov_demuxer;
+extern const AVOutputFormat cats_mp4_muxer;
 int cats_mov_open(AVFormatContext *ctx, uint8_t *data, size_t size);
 int cats_mov_open_seekable(AVFormatContext *ctx);
 

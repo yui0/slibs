@@ -3301,6 +3301,7 @@ typedef struct {
   /* v1758: optional prefix-bounded ABR. Credit units are bitrate indices
    * expressed in bits/s, accumulated once per equal-duration coded frame. */
   unsigned abr_target_bps, abr_credit_frames;
+  unsigned independent_stereo;   /* keep both channels in independent stereo mode */
   uint64_t abr_credit;
 } cats_mpeg_audio_mp3_stream_v1641;
 typedef struct {
@@ -3410,7 +3411,7 @@ static inline int cats_mpeg_audio__mp3_stream_code_v1730(cats_mpeg_audio_mp3_str
   memset(view + 2 * scalar, 0, scalar * sizeof *view);
   if (next_count)memcpy(view + 2 * scalar, pcm, (size_t)next_count * ch * sizeof *view);
   double x[4][576], ms[4][576], energy = 0;
-  unsigned blocks[4] = {0, 0, 0, 0}, use_ms = ch == 2 && s->coded_frames >= 2;
+  unsigned blocks[4] = {0, 0, 0, 0}, use_ms = ch == 2 && !s->independent_stereo && s->coded_frames >= 2;
   cats_mpeg_audio__mp3_scaled best[4], candidate[4];
   for (unsigned gr = 0; gr < ng; gr++) {
     unsigned block = 0, gi = ng + gr;
@@ -4068,54 +4069,65 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 #ifndef CATS_MPEG_AUDIO_API_V1
 #define CATS_MPEG_AUDIO_API_V1
 
+/* Decode MPEG Layers I–III into native float samples. */
+static inline int cats_mpeg_audio_decode_float(const uint8_t *src, size_t n,
+    size_t max_values, int gapless, float **out, size_t *values, unsigned *rate, unsigned *channels)
+{
+  if (!src || !out || !values || !rate || !channels)
+    return CATS_ERR_ARG;
+  *out = NULL;
+  *values = 0;
+  int tagged = n >= 10 && !memcmp(src, "ID3", 3);
+  if (!tagged && (n < 4 || src[0] != 0xFF || (src[1] & 0xE0) != 0xE0 ||
+                  !((src[1] >> 1) & 3) || ((src[1] >> 3) & 3) == 1))
+    return CATS_ERR_FORMAT;
+
+  cats_mpeg_audio_mp3_info mp3;
+  int rc = gapless ? cats_mpeg_audio_mp3_decode_gapless(src, n, max_values, out, values, &mp3, NULL) : -1;
+  if (rc)
+    rc = cats_mpeg_audio_mp3_decode(src, n, max_values, out, values, &mp3);
+  if (!rc) {
+    *rate = mp3.rate;
+    *channels = mp3.channels;
+    return CATS_OK;
+  }
+
+  cats_mpeg_audio_l12_info l12;
+  if (cats_mpeg_audio_l12_decode(src, n, max_values, out, values, &l12))
+    return CATS_ERR_DECODE;
+  *rate = l12.rate;
+  *channels = l12.channels;
+  return CATS_OK;
+}
+
+static inline int16_t cats_mpeg_audio_float_to_s16(float sample)
+{
+  double rounded = floor((double)sample * 32768.0 + 0.5);
+  return (int16_t)(rounded > 32767 ? 32767 : rounded < -32768 ? -32768 : rounded);
+}
+
 /* MPEG-1/2 audio Layer III, II and I (ID3 tags skipped; LAME/Xing delay trimmed when present). */
 static inline int cats_mpeg_audio_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
-  float *f = NULL;
-  size_t values = 0, i;
-  unsigned rate, ch;
-  const size_t max_values = (size_t)1 << 28;
-  cats_mpeg_audio_mp3_info mi;
-  cats_mpeg_audio_l12_info li;
-  int rc, tagged;
-  if (!src || !out) {
+  if (!src || !out)
     return CATS_ERR_ARG;
-  }
   memset(out, 0, sizeof *out);
-  tagged = n >= 10 && !memcmp(src, "ID3", 3);
-  /* sync word, a valid layer (not 00) and a valid version (not 01): rules out ADTS AAC */
-  if (!tagged && (n < 4 || src[0] != 0xFF || (src[1] & 0xE0) != 0xE0 || !((src[1] >> 1) & 3) || ((src[1] >> 3) & 3) == 1)) {
-    return CATS_ERR_FORMAT;
-  }
-  memset(&mi, 0, sizeof mi);
-  rc = cats_mpeg_audio_mp3_decode_gapless(src, n, max_values, &f, &values, &mi, NULL);
-  if (rc) {
-    rc = cats_mpeg_audio_mp3_decode(src, n, max_values, &f, &values, &mi);
-  }
-  rate = mi.rate;
-  ch = mi.channels;
-  if (rc) {
-    memset(&li, 0, sizeof li);
-    rc = cats_mpeg_audio_l12_decode(src, n, max_values, &f, &values, &li);
-    rate = li.rate;
-    ch = li.channels;
-  }
-  if (rc || !f || !ch) {
-    free(f);
-    return CATS_ERR_DECODE;
-  }
+  float *pcm;
+  size_t values;
+  unsigned rate, channels;
+  int rc = cats_mpeg_audio_decode_float(src, n, (size_t)1 << 28, 1, &pcm, &values, &rate, &channels);
+  if (rc)
+    return rc;
   out->pcm = (int32_t *)malloc(values * sizeof(int32_t) + 4);
   if (!out->pcm) {
-    free(f);
+    free(pcm);
     return CATS_ERR_NOMEM;
   }
-  for (i = 0; i < values; i++) {
-    double v = floor((double)f[i] * 32768.0 + 0.5);
-    out->pcm[i] = (int32_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
-  }
-  free(f);
-  out->frames = values / ch;
-  out->channels = ch;
+  for (size_t i = 0; i < values; i++)
+    out->pcm[i] = cats_mpeg_audio_float_to_s16(pcm[i]);
+  free(pcm);
+  out->frames = values / channels;
+  out->channels = channels;
   out->sample_rate = rate;
   out->bits = 16;
   return CATS_OK;

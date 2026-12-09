@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: libmpg123
+Description: libmpg123 (CATS)
+Version: 1.32.10
+Libs: -L${libdir} -lmpg123
+Cflags: -I${includedir}

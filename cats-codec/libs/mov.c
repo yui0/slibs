@@ -864,7 +864,7 @@ static int open_mov(AVFormatContext *ctx, MovSource source)
     if (memcmp(tag, "trak", 4))
       continue;
     ret = open_track(ctx, mov, box, &media, mvex.p != NULL);
-    if (ret < 0 && ret != AVERROR_PATCHWELCOME)
+    if (ret < 0 && (ret != AVERROR_PATCHWELCOME || (ctx->flags & AVFMT_FLAG_CATS_STRICT_TRACKS)))
       goto done;
   }
   if (!mov->count) {

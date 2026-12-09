@@ -71,7 +71,7 @@ typedef struct {
   MovieTrack audio, video;
   AVFrame *shown;
   double origin;
-  int priming;
+  int independent_tracks, priming;
   int16_t wave[4096];
   size_t wave_samples;
 } Movie;
@@ -286,7 +286,7 @@ static int open_movie_track(Movie *movie, MovieTrack *track, enum AVMediaType ty
   if (index < 0)
     return 0;
   track->stream = movie->input->streams[index];
-  if (!track->stream->nb_frames)
+  if (movie->independent_tracks && !track->stream->nb_frames)
     return 0;
   track->codec = avcodec_alloc_context3(decoder);
   track->frame = av_frame_alloc();
@@ -303,18 +303,22 @@ static int try_movie(Player *p, const Options *opt)
   if (!strcmp(opt->input, "-") || stat(opt->input, &info) || !S_ISREG(info.st_mode))
     return 0;
   Movie *movie = &p->movie;
-  int ret = avformat_open_input(&movie->input, opt->input, av_find_input_format("mp4"), NULL);
+  int ret = avformat_open_input(&movie->input, opt->input, av_find_input_format("wav"), NULL);
+  if (ret == AVERROR_DEMUXER_NOT_FOUND) {
+    ret = avformat_open_input(&movie->input, opt->input, av_find_input_format("mp4"), NULL);
+    movie->independent_tracks = !ret;
+  }
   if (ret == AVERROR_DEMUXER_NOT_FOUND || ret == AVERROR_PATCHWELCOME)
     return 0;
   if (ret < 0)
-    return playback_error("open MP4", ret);
+    return playback_error("open media stream", ret);
   if (!opt->no_audio && (ret = open_movie_track(movie, &movie->audio, AVMEDIA_TYPE_AUDIO)) < 0)
     return playback_error("open audio decoder", ret);
   if (!opt->no_video && !opt->no_display &&
       (ret = open_movie_track(movie, &movie->video, AVMEDIA_TYPE_VIDEO)) < 0)
     return playback_error("open video decoder", ret);
   if (!movie->audio.codec && !movie->video.codec)
-    return SDL_SetError("MP4 has no selected playable tracks");
+    return SDL_SetError("input has no selected playable tracks");
   if (movie->audio.codec) {
     p->audio.sample_rate = (unsigned)movie->audio.codec->sample_rate;
     p->audio.channels = (unsigned)movie->audio.codec->channels;
@@ -450,21 +454,23 @@ static int next_movie_frame(Movie *movie, MovieTrack *track, unsigned *budget)
       return 0;
     }
     if (ret != AVERROR(EAGAIN))
-      return playback_error("receive MP4 frame", ret);
+      return playback_error("receive frame", ret);
     if (!track->packet->data && !track->input_eof) {
-      ret = cats_avformat_read_track(movie->input, track->stream->index, track->packet);
+      ret = movie->independent_tracks
+          ? cats_avformat_read_track(movie->input, track->stream->index, track->packet)
+          : av_read_frame(movie->input, track->packet);
       if (ret == AVERROR(EAGAIN))
         return 0;
       if (ret == AVERROR_EOF)
         track->input_eof = 1;
       else if (ret < 0)
-        return playback_error("read MP4 packet", ret);
+        return playback_error("read packet", ret);
     }
     ret = avcodec_send_packet(track->codec, track->input_eof ? NULL : track->packet);
     if (ret == AVERROR(EAGAIN))
       continue;
     if (ret < 0 && ret != AVERROR_EOF)
-      return playback_error("decode MP4 packet", ret);
+      return playback_error("decode packet", ret);
     if (!track->input_eof)
       track->packet_duration = track->packet->duration;
     av_packet_unref(track->packet);
@@ -491,14 +497,19 @@ static int seek_movie_track(Movie *movie, MovieTrack *track, double position, in
   if (!track->codec)
     return 0;
   double timestamp = (movie->origin + position) / av_q2d(track->stream->time_base);
-  if (preroll)
+  if (preroll && movie->independent_tracks)
     timestamp -= 2048.0 / track->codec->sample_rate / av_q2d(track->stream->time_base);
   int64_t target = timestamp_floor(timestamp);
-  int ret = cats_avformat_seek_track(movie->input, track->stream->index, target, AVSEEK_FLAG_BACKWARD);
-  if (ret == AVERROR(EINVAL))
-    ret = cats_avformat_seek_track(movie->input, track->stream->index, target, 0);
+  int ret;
+  if (movie->independent_tracks) {
+    ret = cats_avformat_seek_track(movie->input, track->stream->index, target, AVSEEK_FLAG_BACKWARD);
+    if (ret == AVERROR(EINVAL))
+      ret = cats_avformat_seek_track(movie->input, track->stream->index, target, 0);
+  } else {
+    ret = av_seek_frame(movie->input, track->stream->index, target, 0);
+  }
   if (ret < 0)
-    return playback_error("seek MP4 track", ret);
+    return playback_error("seek track", ret);
   avcodec_flush_buffers(track->codec);
   av_frame_unref(track->frame);
   av_packet_unref(track->packet);
@@ -531,7 +542,7 @@ static int fill_movie_audio(Player *p, int volume)
         frame->channels != (int)channels || frame->sample_rate != (int)rate ||
         frame->nb_samples <= 0 || (size_t)frame->nb_samples > INT_MAX / channels / sizeof(int16_t) ||
         frame->linesize[0] < (int)((size_t)frame->nb_samples * channels * sizeof(int16_t)))
-      return SDL_SetError("invalid MP4 audio frame");
+      return SDL_SetError("invalid audio frame");
     int64_t valid = av_rescale_q(track->packet_duration, track->stream->time_base, av_make_q(1, (int)rate));
     if (valid > frame->nb_samples)
       valid = frame->nb_samples;
@@ -849,7 +860,7 @@ static int run_player(Player *p, const Options *opt)
     if (have_audio) {
       double samples = fmax(0, audio_duration) * p->audio.sample_rate;
       if (samples >= (double)SIZE_MAX || samples >= (double)INT64_MAX)
-        return SDL_SetError("MP4 audio timeline is out of range");
+        return SDL_SetError("audio timeline is out of range");
       p->audio.frames = (size_t)(samples + 0.5);
     }
   }
