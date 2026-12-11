@@ -45,6 +45,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <limits.h>
+#include <stdlib.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -1809,7 +1810,9 @@ static inline int cats_tiff_scalar_v1746(const uint8_t*s, size_t len, unsigned b
 {
   return tag.count != 1u ? -1 : cats_tiff_array32_v1746(s, len, big, be, tag, 0u, v);
 }
-static inline int cats_tiff_decode_ifd_v1746(const uint8_t*src, size_t len, size_t ifd, unsigned big, int be, size_t max_raw, uint8_t**out, size_t*bytes, cats_tiff_storage_info_v1745*report)
+typedef int (*cats_tiff__raw_jpeg_fn)(const uint8_t *, size_t, uint16_t *, size_t, unsigned);
+
+static inline int cats_tiff__decode_ifd_photo(const uint8_t*src, size_t len, size_t ifd, unsigned big, int be, size_t max_raw, unsigned raw_photo, cats_tiff__raw_jpeg_fn raw_jpeg, uint8_t**out, size_t*bytes, cats_tiff_storage_info_v1745*report)
 {
   cats_tiff_tag_v1746 t[340];
   uint8_t seen[340] = {0},*dst = NULL,*stage = NULL,*scratch = NULL;
@@ -1820,6 +1823,8 @@ static inline int cats_tiff_decode_ifd_v1746(const uint8_t*src, size_t len, size
   size_t cs = big ? 8u : 2u, es = big ? 20u : 12u;
   int rc = -1;
   uint64_t count64, next;
+  unsigned packed, jpeg;
+  size_t stage_row;
   if (!src || !out || !bytes || cats_tiff_dir_v1746(src, len, ifd, big, be, &count64, &next))return -1;
   n = (uint32_t)count64;
   memset(t, 0, sizeof(t));
@@ -1852,20 +1857,25 @@ static inline int cats_tiff_decode_ifd_v1746(const uint8_t*src, size_t len, size
   CATS_TIFF_GET1745(322, tw);
   CATS_TIFF_GET1745(323, th);
 #undef CATS_TIFF_GET1745
-  if (ch < 1u || ch > 4u || !rps || fill != 1u || photo != (ch <= 2u ? 1u : 2u) || !seen[258] || t[258].type != 3u || t[258].count != ch || cats_tiff_array32_v1746(src, len, big, be, t[258], 0, &bits))return -1;
+  if (ch < 1u || ch > 4u || !rps || fill != 1u || photo != (raw_photo ? raw_photo : ch <= 2u ? 1u : 2u) || !seen[258] || t[258].type != 3u || t[258].count != ch || cats_tiff_array32_v1746(src, len, big, be, t[258], 0, &bits))return -1;
   for (i = 1; i < ch; i++)if (cats_tiff_array32_v1746(src, len, big, be, t[258], i, &v) || v != bits)return -1;
   if (seen[339]) {
     if (t[339].type != 3u || t[339].count != ch || cats_tiff_array32_v1746(src, len, big, be, t[339], 0, &fmt))return -1;
     for (i = 1; i < ch; i++)if (cats_tiff_array32_v1746(src, len, big, be, t[339], i, &v) || v != fmt)return -1;
   }
   if (seen[338] && ((ch != 2u && ch != 4u) || t[338].count != 1u || cats_tiff_array32_v1746(src, len, big, be, t[338], 0, &v) || v > 2u))return -1;
-  if (cats_tiff_geometry_make_v1745(&g, w, h, ch, bits, fmt, tiled, planar, tw, tiled ? th : rps) || !cats_tiff_policy_v1744(fmt, comp, pred) || (max_raw && g.raw > max_raw) || t[ot].count != g.blocks || t[ct].count != g.blocks)return -1;
+  if (raw_photo && (ch != 1 || fmt != 1 || bits < 8 || bits > 16)) return -1;
+  jpeg = raw_photo && raw_jpeg && comp == 7;
+  packed = raw_photo && !jpeg && bits != 8 && bits != 16;
+  if ((packed || jpeg) && pred != 1) return -1;
+  if (cats_tiff_geometry_make_v1745(&g, w, h, ch, packed || jpeg ? 16 : bits, fmt, tiled, planar, tw, tiled ? th : rps) || (!jpeg && !cats_tiff_policy_v1744(fmt, comp, pred)) || (max_raw && g.raw > max_raw) || t[ot].count != g.blocks || t[ct].count != g.blocks)return -1;
+  stage_row = packed ? ((size_t)g.bw * bits + 7) / 8 : g.block_row;
   for (i = 0; i < g.blocks; i++) {
     uint64_t off, z;
     uint32_t x, y, rows;
     unsigned plane;
     cats_tiff_block_v1745(&g, i, &x, &y, &plane, &rows);
-    if (cats_tiff_array_v1746(src, len, big, be, t[ot], i, &off) || cats_tiff_array_v1746(src, len, big, be, t[ct], i, &z) || !z || off > len || z > len - off || z > SIZE_MAX / 8u || (comp == 1u && z != g.block_row * rows))return -1;
+    if (cats_tiff_array_v1746(src, len, big, be, t[ot], i, &off) || cats_tiff_array_v1746(src, len, big, be, t[ct], i, &z) || !z || off > len || z > len - off || z > SIZE_MAX / 8u || (comp == 1u && z != stage_row * rows))return -1;
   }
   dst = (uint8_t*)malloc(g.raw);
   stage = (uint8_t*)malloc(g.block_max);
@@ -1886,22 +1896,38 @@ static inline int cats_tiff_decode_ifd_v1746(const uint8_t*src, size_t len, size
     unsigned plane;
     size_t need;
     cats_tiff_block_v1745(&g, i, &x, &y, &plane, &rows);
-    need = g.block_row * rows;
+    need = stage_row * rows;
     vw = w - x < g.bw ? w - x : g.bw;
     if (cats_tiff_array_v1746(src, len, big, be, t[ot], i, &off) || cats_tiff_array_v1746(src, len, big, be, t[ct], i, &z))goto cleanup;
-    if (comp == 1u)memcpy(stage, src + off, need);
+    if (jpeg) {
+      if (raw_jpeg(src + off, z, (uint16_t *)stage, need / 2, bits)) goto cleanup;
+    } else if (comp == 1u)memcpy(stage, src + off, need);
     else if (comp == 32773u) {
-      if (cats_tiff__packbits_strip_v955(src + off, z, stage, need, g.block_row, g.block_row, 0))goto cleanup;
+      if (cats_tiff__packbits_strip_v955(src + off, z, stage, need, stage_row, stage_row, 0))goto cleanup;
     } else if (comp == 5u) {
-      if (cats_tiff__lzw_decode_v956(src + off, z, stage, need, g.block_row, g.block_row, 0))goto cleanup;
+      if (cats_tiff__lzw_decode_v956(src + off, z, stage, need, stage_row, stage_row, 0))goto cleanup;
     } else if (cats_exr_z__inflate(src + off, z, stage, need))goto cleanup;
     for (j = 0; j < rows; j++) {
-      uint8_t*p = stage + (size_t)j * g.block_row,*d;
-      cats_tiff_inverse_v1744(p, scratch, (size_t)g.bw * g.pc, g.pc, g.b, pred, be);
+      uint8_t*p = stage + (size_t)j * stage_row,*d;
       if (y + j >= h)continue;
       d = dst + (size_t)(y + j) * g.row + (size_t)x * ch * g.b;
-      if (planar == 1u)memcpy(d, p, (size_t)vw * ch * g.b);
-      else for (uint32_t k = 0; k < vw; k++)memcpy(d + ((size_t)k * ch + plane) * g.b, p + (size_t)k * g.b, g.b);
+      if (jpeg) {
+        const uint16_t *samples = (const uint16_t *)p;
+        for (uint32_t k = 0; k < vw; k++)
+          cats_tiff_put_sample_v1744(d + 2u * k, 2, samples[k]);
+      } else if (packed) {
+        uint32_t val = 0, mask = (1u << bits) - 1;
+        unsigned avail = 0;
+        for (uint32_t k = 0; k < vw; k++) {
+          while (avail < bits) { val = (val << 8) | *p++; avail += 8; }
+          avail -= bits;
+          cats_tiff_put_sample_v1744(d + 2u * k, 2, (val >> avail) & mask);
+        }
+      } else {
+        cats_tiff_inverse_v1744(p, scratch, (size_t)g.bw * g.pc, g.pc, g.b, pred, be);
+        if (planar == 1u)memcpy(d, p, (size_t)vw * ch * g.b);
+        else for (uint32_t k = 0; k < vw; k++)memcpy(d + ((size_t)k * ch + plane) * g.b, p + (size_t)k * g.b, g.b);
+      }
     }
   }
   memset(&info, 0, sizeof(info));
@@ -1932,6 +1958,12 @@ cleanup: free(dst);
   free(stage);
   free(scratch);
   return rc;
+}
+static inline int cats_tiff_decode_ifd_v1746(const uint8_t *src, size_t len, size_t ifd, unsigned big,
+                                             int be, size_t max_raw, uint8_t **out, size_t *bytes,
+                                             cats_tiff_storage_info_v1745 *report)
+{
+  return cats_tiff__decode_ifd_photo(src, len, ifd, big, be, max_raw, 0, NULL, out, bytes, report);
 }
 static inline int cats_tiff_decode_storage_v1745(const uint8_t*src, size_t len, size_t max_raw, uint8_t**out, size_t*bytes, cats_tiff_storage_info_v1745*report)
 {

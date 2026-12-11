@@ -257,7 +257,15 @@ static inline int cats_webp_image_decode(const uint8_t *src, size_t n, cats_imag
   }
   rc = cats_webp_decode(src, n, &rgba, &rgba_size, &info);
   if (rc) {
-    return rc == -2 ? CATS_ERR_NOMEM : rc == -3 ? CATS_ERR_UNSUPPORTED : CATS_ERR_DECODE;
+    unsigned lw = 0, lh = 0;
+    int la = 0, lrc = cats_webp_lossy_decode(src, n, &rgba, &lw, &lh, &la);
+    if (!lrc) {
+      out->width = lw;
+      out->height = lh;
+      out->rgba = rgba;
+      return CATS_OK;
+    }
+    return lrc == -5 ? CATS_ERR_NOMEM : lrc == -6 ? CATS_ERR_UNSUPPORTED : rc == -2 ? CATS_ERR_NOMEM : rc == -3 ? CATS_ERR_UNSUPPORTED : CATS_ERR_DECODE;
   }
   out->width = info.width;
   out->height = info.height;

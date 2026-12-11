@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: libwebpmux
+Description: WebP mux and animation encoder (CATS)
+Version: 1.6.0
+Libs: -L${libdir} -lwebpmux
+Cflags: -I${includedir}
+Requires: libwebp

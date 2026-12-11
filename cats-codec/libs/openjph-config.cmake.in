@@ -1,0 +1,7 @@
+if(NOT TARGET openjph)
+  add_library(openjph SHARED IMPORTED)
+  set_target_properties(openjph PROPERTIES
+    IMPORTED_LOCATION "@LIBDIR@/libopenjph.so.0.25"
+    INTERFACE_INCLUDE_DIRECTORIES "@INCLUDEDIR@"
+    INTERFACE_COMPILE_DEFINITIONS "_FILE_OFFSET_BITS=64")
+endif()

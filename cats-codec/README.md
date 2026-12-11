@@ -50,9 +50,10 @@ int cats_<codec>_audio_encode(const cats_audio *in, const cats_options *opt, uin
 | **[cats_pnm.h](include/cats_pnm.h)** | MPL-2.0 | 437 | PNM (PGM/PPM) decode/encode | ✅ decode + encode |
 | **[cats_qoi.h](include/cats_qoi.h)** | MPL-2.0 | 495 | [QOI](https://qoiformat.org/) decode/encode | ✅ decode + encode |
 | **[cats_webp.h](include/cats_webp.h)** | MPL-2.0 | 244 | WebP via cats_vpx.h | ✅ still VP8L decode, lossy VP8 encode |
-| **[cats_jxl.h](include/cats_jxl.h)** | MPL-2.0 + BSD-2/3 | 101615 | JPEG XL lossless encode | ✅ encode only |
+| **[cats_jxl.h](include/cats_jxl.h)** | MPL-2.0 + BSD-2/3 | 101615 | JPEG XL lossless encode, decode (Modular with noise/splines, VarDCT incl. AFV/EPF/patches/noise/splines, alpha, JPEG transcodes) | ✅ encode + decode |
 | **[cats_dds.h](include/cats_dds.h)** | MPL-2.0 | 2750 | DDS 2D textures: BGRA8, BC1-5, BC7 | ✅ decode base mip level, encode BGRA8 |
-| **[cats_hdr.h](include/cats_hdr.h)** | MPL-2.0 | 3804 | Radiance RGBE (.hdr) | `UNSUPPORTED` stub |
+| **[cats_hdr.h](include/cats_hdr.h)** | MPL-2.0 | 3804 | Radiance RGBE (.hdr) and OpenEXR; common API tone-maps to 8-bit sRGB (gdk-pixbuf `hdr`/`exr` loaders) | ✅ decode + encode |
+| **[cats_avif.h](include/cats_avif.h)** | MPL-2.0 | 700 | AVIF stills: ISOBMFF/HEIF parsing, alpha item, grids, clap/irot/imir, matrix/range handling (gdk-pixbuf `avif` loader) | ✅ decode |
 
 ## 🎶 audio
 | library | license | LoC | description | common API |
@@ -82,8 +83,8 @@ The top comment of each header describes the native API. Y4M, HuffYUV, Ut Video,
 | library | license | LoC | description |
 | --- |:---:|:---:| --- |
 | **[cats_h264.h](include/cats_h264.h)** | MPL-2.0 | 15675 | H.264/AVC Annex B encode/decode |
-| **[cats_hevc.h](include/cats_hevc.h)** | MPL-2.0 | 12044 | H.265/HEVC Main/Main10 encoder |
-| **[cats_av1.h](include/cats_av1.h)** | MPL-2.0 + BSD-2/MIT | 108700 | AV1 encode |
+| **[cats_hevc.h](include/cats_hevc.h)** | MPL-2.0 | 12044 | H.265/HEVC Main/Main10 encoder and intra-picture decoder |
+| **[cats_av1.h](include/cats_av1.h)** | MPL-2.0 + BSD-2/MIT | 119800 | AV1 encode + AV1 intra-frame decoder (still images, IntraBC, film grain; bit-exact with dav1d; used by cats_avif.h) |
 | **[cats_vpx.h](include/cats_vpx.h)** | MPL-2.0 | 8652 | VP8/VP9 and WebP encoders |
 | **[cats_theora.h](include/cats_theora.h)** | MPL-2.0 + BSD-3 | 62931 | Theora |
 | **[cats_mpeg_video.h](include/cats_mpeg_video.h)** | MPL-2.0 | 6960 | MPEG video and VC-1 (see the header for the supported profiles) |
@@ -130,6 +131,38 @@ For static linking, pass the `.a` files directly in dependency order and add `-l
 - The runtime RPM provides `/usr/lib64/cats-avdevice/libavdevice.so.55`. Select it per application with `LD_LIBRARY_PATH=/usr/lib64/cats-avdevice`. This build registers ALSA capture and playback with the system libavformat 55 and uses the same PCM engine as the CATS source API. Other FFmpeg 2.2 devices, including video capture and display, need their original libavdevice. Building the adapter requires the matching FFmpeg 2.2 headers and ABI libraries. Use `rpmbuild --without legacy_avdevice` to omit the adapter.
 - The RPMs install the libav compatibility libraries under `/usr/lib64/cats-libav` and compatibility headers under `/usr/include/cats-libav`.
 
+## Digital Negative RAW preview
+
+`cats_dng_image_decode` demosaics rectangular Bayer and 6×6 X-Trans DNG
+files with 8–16-bit samples in TIFF strips or tiles. It linearizes the stored
+samples, applies the black-level pattern and row/column offsets, and uses the
+white level and as-shot neutral values. The RGBA8 preview follows the active
+area, default crop, and orientation. The TIFF storage decoders handle
+uncompressed, PackBits, LZW, Deflate, and lossless JPEG input. Packed samples
+use predictor 1. Embedded ForwardMatrix or ColorMatrix tags supply the camera
+color transform for the preview. The decoder interpolates the first two
+recognized calibration illuminants in reciprocal temperature, uses the
+as-shot white balance, and applies the optional matching camera calibration
+and analog gains. Advanced DNG profile adjustments remain outside this path.
+DNG is registered with the CATS shared API, libavcodec, GdkPixbuf, and GStreamer.
+
+`cats_raw_image_decode` (`cats_raw.h`) opens proprietary camera RAW files (Canon CR2/CR3, Nikon NEF,
+Sony ARW, Olympus ORF, Panasonic RW2, Pentax PEF, Fujifilm RAF and other TIFF-based files) by decoding the
+largest embedded JPEG preview; the sensor data itself is not demosaiced. It is registered as the `raw`
+GdkPixbuf format and the `rawdec` GStreamer element.
+
+## HEVC intra and HEIC still images
+
+`cats_hevc_image_decode` returns the first Annex-B HEVC intra picture as RGBA8.
+The planar API also accepts an `hvcC` record with length-prefixed NAL units and
+returns cropped luma and chroma geometry with 8–12-bit samples.
+`cats_heic_image_decode` reads coded items, derived grids, auxiliary alpha,
+`nclx` matrix and range, and crop, rotation, and mirror properties.
+GdkPixbuf exposes HEIC as a built-in image loader.
+The CATS libavformat adapter recognizes `hvc1` and `hev1` MP4 tracks and passes
+each intra access unit to libavcodec. Inter prediction, coded HEVC tiles, and
+HEIC sequences remain outside this decoder's coverage.
+
 ## Standalone shared codecs
 
 The shared build exposes the supported CATS codecs through `libcats_<codec>.so` aliases of the same shared object. Applications include `libcats/codec.h` and call `cats_shared_<codec>_decode` or `cats_shared_<codec>_encode`. These functions use the header-only API's data types, error codes and free helpers. A codec with only one direction implemented returns `CATS_ERR_UNSUPPORTED` for the other direction. See `libs/include/libcats/codecs.def` for the built codec list.
@@ -161,11 +194,35 @@ interleaved samples at up to 16 bits. Existing `cats_jpeg.h` users keep the
 JPEG 2000 encoder declarations through that header.
 
 The decoder supports reversible 5/3 and irreversible 9/7, one quality layer,
-and a single precinct per component and resolution. It accepts LRCP and RLCP
+and a single precinct per component and resolution. It accepts LRCP, RLCP and RPCL
 packet ordering for these streams. The `cats_image` interface converts output
 to RGBA8. `cats-ffmpeg` reads JP2 and raw J2K and writes lossless JP2 or J2K
 from the output extension. `cats-ffprobe` identifies both as `jpeg2000`, and
 the GdkPixbuf adapter loads both and saves JP2.
+
+Use `cats_htj2k_encode` to write a raw HTJ2K codestream with explicit tile and
+code-block sizes. The same `cats_j2k_decode` entry point reads Part 1 and
+HTJ2K cleanup blocks.
+
+## OpenH264 and OpenJPH on Berry Linux
+
+The RPM supplies `libopenh264.so.8` and `libopenjph.so.0.25` for applications
+such as Fedora 44's libheif. The development RPM includes the matching headers,
+pkg-config files and the OpenJPH CMake package. Use `--without openh264` or
+`--without openjph` in rpmbuild to omit either provider.
+
+The OpenH264 2.6 adapter uses the CATS AVC decoder and H.264 encoder. It encodes
+progressive 8-bit I420 with a single spatial and temporal layer, IDR and
+P pictures, and CAVLC or CABAC according to the selected profile. Applications
+that need OpenH264's SVC modes, parser-only API, error concealment, encoder
+frame skipping or its full rate-control behavior require the upstream codec.
+
+The OpenJPH 0.25 adapter uses the CATS JPEG 2000 implementation, including
+native Part 15 HTJ2K cleanup blocks. It has no external codec dependency.
+The adapter exposes the codestream and memory I/O methods used by libheif.
+Its encoder accepts one to four equally sized, unsigned components with a
+shared bit depth and one quality layer. HT refinement passes and external
+packet headers are outside the supported decoding profile.
 
 ## LAME compatibility on Berry Linux
 
@@ -212,13 +269,17 @@ Include `<mpg123.h>` from the CATS headers and link with `-lmpg123` through the 
 
 ## GdkPixbuf compatibility on Berry Linux
 
-The optional GIO/GModule build provides `libgdk_pixbuf-2.0.so.0` and the `-lgdk_pixbuf-2.0` link name. The libraries and development headers install under `cats-libav/` alongside the FFmpeg compatibility libraries. Link applications with `-lgdk_pixbuf-2.0` and the flags from `pkg-config --cflags --libs gio-2.0`. To build without this library, use `make -C libs WITH_GDK_PIXBUF=0`.
+The optional GIO/GModule, Cairo and libxml2 build provides `libgdk_pixbuf-2.0.so.0` and the `-lgdk_pixbuf-2.0` link name. The libraries and development headers install under `cats-libav/` alongside the FFmpeg compatibility libraries. Link applications with `-lgdk_pixbuf-2.0` and the flags from `pkg-config --cflags --libs gio-2.0`. To build without this library, use `make -C libs WITH_GDK_PIXBUF=0`.
 
-Built-in JPEG and PNG still-image loaders expose embedded orientation and density options and base64-encoded ICC profiles. TIFF exposes IFD0 orientation and resolution. Loading at a requested size preserves these options for applications that apply orientation or manage color.
+The built-in loaders also read and write Windows ICO/CUR (PNG payloads and 1/4/8/24/32-bit DIB payloads with AND masks; the largest entry is loaded, saving writes one PNG-compressed entry of up to 256x256).
+
+The built-in SVG/SVGZ loader uses the standalone [cats_svg.h](include/cats_svg.h) renderer with Cairo and libxml2. It renders paths, geometric shapes, local references, linear and radial gradients, repeating fill and stroke patterns, vertex markers on paths, lines and polygons, clipping, luminance masks, `<style>` CSS (type, class, id and attribute selectors with descendant/child combinators), basic text (`text`, `tspan`, `textPath`, font family/size/weight and `text-anchor`) and filters (`feGaussianBlur`, `feOffset`, `feFlood`, `feColorMatrix`, `feMerge`, `feBlend`, `feComposite`, `feDropShadow`, `feComponentTransfer`) and base64-embedded PNG images. Other filter primitives and external images are outside the current renderer's coverage; a standard SVG loader supplied through the module cache can cover these documents.
+
+Built-in JPEG and PNG still-image loaders expose embedded orientation and density options and base64-encoded ICC profiles. TIFF exposes IFD0 orientation and resolution. JPEG XL exposes an embedded RGB profile when the decoded samples use that profile. Loading at a requested size preserves these options for applications that apply orientation or manage color.
 
 Scaling and compositing share the nearest, tile-coverage, bilinear and hyper interpolation paths. The filtered modes interpolate premultiplied color to avoid halos around transparent pixels. The sampling rounds intermediate values differently from the stock GdkPixbuf pixops implementation.
 
-The compatibility library provides GIF, APNG and lossless WebP animation playback and frame iteration, still images, GdkPixbufLoader signals and format discovery, and synchronous and asynchronous GIO stream operations. The built-in decoders buffer image data and publish pixels when the loader closes. External incremental loaders can publish updates as they receive chunks.
+The compatibility library provides GIF, APNG, JPEG XL and lossless WebP animation playback and frame iteration, still images, GdkPixbufLoader signals and format discovery, and synchronous and asynchronous GIO stream operations. The built-in decoders buffer image data and publish pixels when the loader closes. External incremental loaders can publish updates as they receive chunks.
 
 To add formats, use a standard `loaders.cache` generated by `gdk-pixbuf-query-loaders`. The library reads `$LIBDIR/gdk-pixbuf-2.0/2.10.0/loaders.cache` by default. Use `GDK_PIXBUF_MODULE_FILE` for a different cache or call `gdk_pixbuf_init_modules()` with the directory containing one. External modules use the GdkPixbuf 2.x loader vtable and must be marked thread-safe. Available external formats depend on the modules shipped on the target system.
 
@@ -230,15 +291,45 @@ env LD_LIBRARY_PATH="/usr/lib64/cats-libav${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 Built-in APNG playback supports subframes, blend and disposal. Built-in animated WebP supports VP8L replacement frames with no disposal. Formats and WebP modes beyond that support need an external loader that exposes animation frames. Compare the formats and image corpus used by your applications before substituting the library for the system GdkPixbuf package.
 
+The native JPEG XL function `cats_jxl_read_icc` extracts the original embedded
+profile from a codestream or container. The private libjxl ABI returns that
+profile through the original-profile query and through the data-profile query
+for non-XYB images. XYB decoding uses the existing sRGB output conversion.
+
+The JPEG XL compatibility API reports the encoded bit depths, channel count,
+and metadata and names for extra channels from the codestream. This includes
+alpha channels whose samples are all opaque. It decodes JPEG XL animations
+and reports frame durations, names and loop counts. GdkPixbuf uses the same
+decoder for frame iteration. The decoder composites cropped and blended Modular
+frames in the original color profile, as well as XYB Modular and VarDCT frames
+with an sRGB color encoding. These paths support RGB and grayscale with one
+optional alpha channel. Other XYB color encodings and multiple extra channels
+require the system decoder for compositing.
+
+On Berry Linux the runtime RPM replaces the distribution libjxl package.
+
 ## GStreamer file pipeline API
 
 The private `libgstreamer-1.0.so.0` supports a subset of the GStreamer 1.x API for
 applications that construct linear local-file pipelines. Use `gst_parse_launch()`
 or construct and link the elements directly. The library supports `filesrc`,
 `filesink`, `fakesink`, `identity`, `pngdec`/`pngenc`, `jpegdec`/`jpegenc`,
-`wavparse`/`wavenc`, and `flacdec`/`flacenc`. Entering PLAYING processes the
-file synchronously and posts EOS or ERROR on the bus. Bus polling and GLib
-main-loop watches are available.
+`wavparse`/`wavenc`, `flacdec`/`flacenc`, `bmpdec`/`bmpenc`, `gifdec`/`gifenc`, `tiffdec`/`tiffenc`,
+`webpdec`/`webpenc`, `pnmdec`/`pnmenc`, `tgadec`/`tgaenc`, `jp2kdecimage`/`jp2kenc`,
+`wavpackparse`/`wavpackenc`, `vorbisdec`/`vorbisenc`, `mpg123audiodec`/`lamemp3enc`, `faad`/`avenc_aac`,
+`alacdec`/`avenc_alac` and `ttadec`/`ttaenc` (each pair maps to the CATS codec of the same format). Entering PLAYING processes the
+file synchronously and posts EOS or ERROR on the bus.
+The file pipelines also accept `heifdec` for HEIC and
+`avdec_h264`, `avdec_h265`, `avdec_huffyuv`, `avdec_utvideo`, and `avdec_qtrle` for
+video. `avdec_h265` supports Annex-B streams and MP4 tracks containing
+only intra pictures with a fixed frame size and rate. Use `y4menc ! filesink` to write decoded video as YUV4MPEG2. The bus supports polling,
+GLib main-loop watches, and synchronous handlers. Messages can carry typed
+structures, including application messages and diagnostic details. Tag messages
+carry tag lists with typed values, including dates and timestamps. Image and
+attachment tags can carry samples with a byte buffer and typed caps. The bus
+also reports state changes and supports context, buffering, progress, TOC and
+property notifications. Berry Linux's `gst-launch-1.0` works with the supported
+file chains when run with the CATS library on its loader path.
 
 For development, use the `<gst/gst.h>` header from the `cats-libav` include
 directory and link against `-L/usr/lib64/cats-gstreamer -lgstreamer-1.0` with
@@ -311,8 +402,9 @@ make rpm      # also: make srpm
 | `cats-codec` | `cats-ffmpeg`, `cats-ffprobe`, `cats-ffplay`, shared CATS codecs, and private compatibility libraries |
 | `cats-codec-devel` | Single-header codecs, compatibility headers, static libraries and shared-library linker names |
 
-Install `cats-codec` alongside the Berry Linux multimedia packages. The runtime
-RPM includes the private compatibility libraries and the `cats-*` commands.
+The runtime RPM replaces the Berry Linux libraries declared in
+`cats-codec.spec`, including libjxl and GdkPixbuf. It also ships the
+`cats-*` commands and the libraries under the private subdirectories.
 Select the FFmpeg command names for a shell or script by putting
 `/usr/libexec/cats-codec` first in its `PATH`.
 

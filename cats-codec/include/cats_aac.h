@@ -2145,9 +2145,9 @@ static inline void cats_aac__stereo(cats_aac__decoder*d, cats_aac__dec_ch*l, cat
         }
     }
 }
-/* Direct inverse MDCT, using recurrence rather than a per-coefficient cos().
+/* Reference O(N^2) inverse MDCT, using recurrence rather than a per-coefficient cos().
  * The AAC normalization is 1/N with 2N output samples (encoder uses 2*MDCT). */
-static inline void cats_aac__imdct(const double*x, unsigned n, double*y)
+static inline void cats_aac__imdct_direct(const double*x, unsigned n, double*y)
 {
   const double pi = 3.14159265358979323846;
   for (unsigned j = 0; j < 2 * n; j++) {
@@ -2159,6 +2159,84 @@ static inline void cats_aac__imdct(const double*x, unsigned n, double*y)
       c = nc;
     }
     y[j] = sum / n;
+  }
+}
+/* Fast inverse MDCT: y[j] = 1/n * sum_k x[k] cos(pi/n (j + 1/2 + n/2)(k + 1/2)), j < 2n.
+ * Computed as a DCT-IV through an n/2-point complex FFT (O(n log n)), then unfolded using
+ * the kernel symmetries c(2n-1-m) = -c(m) and c(m+2n) = -c(m). Same result as
+ * cats_aac__imdct_direct to ~1e-12. Supports n = 128 and 1024; others fall back. */
+typedef struct {
+  int ready;
+  unsigned h;
+  double tw[1024];          /* exp(-i pi (k + 1/8) / n), k < n/2 */
+  double fr[512];           /* exp(-2 pi i j / h), j < h/2 */
+  unsigned short rev[512];  /* bit reversal of h points */
+} cats_aac__imdct_plan;
+static inline const cats_aac__imdct_plan*cats_aac__imdct_get(unsigned n)
+{
+  static cats_aac__imdct_plan plans[2];
+  cats_aac__imdct_plan*p = &plans[n == 1024];
+  if (!p->ready) {
+    const double pi = 3.14159265358979323846;
+    unsigned h = n / 2, bits = 0;
+    while ((1u << bits) < h)bits++;
+    for (unsigned k = 0; k < h; k++) {
+      double a = -pi * (k + 0.125) / n;
+      p->tw[2 * k] = cos(a);
+      p->tw[2 * k + 1] = sin(a);
+    }
+    for (unsigned j = 0; j < h / 2; j++) {
+      double a = -2.0 * pi * j / h;
+      p->fr[2 * j] = cos(a);
+      p->fr[2 * j + 1] = sin(a);
+    }
+    for (unsigned i = 0; i < h; i++) {
+      unsigned r = 0;
+      for (unsigned b = 0; b < bits; b++)if (i >> b & 1u)r |= 1u << (bits - 1 - b);
+      p->rev[i] = (unsigned short)r;
+    }
+    p->h = h;
+    p->ready = 1;
+  }
+  return p;
+}
+static inline void cats_aac__imdct(const double*x, unsigned n, double*y)
+{
+  if (n != 128 && n != 1024) {
+    cats_aac__imdct_direct(x, n, y);
+    return;
+  }
+  const cats_aac__imdct_plan*p = cats_aac__imdct_get(n);
+  const unsigned h = p->h;
+  double z[1024], t[1024];
+  for (unsigned k = 0; k < h; k++) {
+    double re = x[2 * k], im = x[n - 1 - 2 * k], c = p->tw[2 * k], s = p->tw[2 * k + 1];
+    unsigned r = p->rev[k];
+    z[2 * r] = re * c - im * s;
+    z[2 * r + 1] = re * s + im * c;
+  }
+  for (unsigned len = 2; len <= h; len <<= 1) {
+    unsigned half = len >> 1, step = h / len;
+    for (unsigned i = 0; i < h; i += len)
+      for (unsigned j = 0; j < half; j++) {
+        double wr = p->fr[2 * j * step], wi = p->fr[2 * j * step + 1];
+        double *a = z + 2 * (i + j), *b = z + 2 * (i + j + half);
+        double tr = b[0] * wr - b[1] * wi, ti = b[0] * wi + b[1] * wr;
+        b[0] = a[0] - tr; b[1] = a[1] - ti;
+        a[0] += tr; a[1] += ti;
+      }
+  }
+  for (unsigned m = 0; m < h; m++) {
+    double c = p->tw[2 * m], s = p->tw[2 * m + 1];
+    t[2 * m] = z[2 * m] * c - z[2 * m + 1] * s;
+    t[n - 1 - 2 * m] = -(z[2 * m] * s + z[2 * m + 1] * c);
+  }
+  const double inv = 1.0 / n;
+  unsigned half = n / 2;
+  for (unsigned j = 0; j < 2 * n; j++) {
+    unsigned m = j + half;
+    double v = m < n ? t[m] : m < 2 * n ? -t[2 * n - 1 - m] : -t[m - 2 * n];
+    y[j] = v * inv;
   }
 }
 static inline int cats_aac__synth(cats_aac__decoder*d, cats_aac__dec_ch*c, unsigned ch, float*out, unsigned channels)
@@ -3254,6 +3332,173 @@ static inline int cats_aac_decode_m4a(const uint8_t *file, size_t bytes, size_t 
 done: free(pcm);
   free(d);
   return rc;
+}
+/* ---- Streaming M4A/MP4 AAC decode ----
+ * Incremental decode of a local, non-fragmented MP4/M4A held in memory (typically mmap'ed): only the
+ * sample tables are parsed at open; access units are decoded on demand, so playback starts at once and
+ * memory stays O(1) in duration.
+ *   cats_m4s_audio *a = cats_m4s_audio_open(file, n);        // NULL if there is no AAC track
+ *   cats_m4s_audio_seek(a, frame);                           // trimmed PCM frame index
+ *   size_t got = cats_m4s_audio_read(a, floats, frames);     // interleaved float32, 0 at end
+ * The decoder state is private to the handle; use one thread per handle. */
+
+typedef struct {
+  const uint8_t *file;
+  cats_aac__decoder *d;
+  unsigned ch, rate;
+  uint32_t count;               /* access units */
+  uint64_t *off;                /* per-AU file offset */
+  uint32_t *sz;                 /* per-AU size */
+  uint64_t start, length;       /* trimmed window, in PCM frames of the untrimmed stream */
+  uint32_t next_au;
+  uint64_t cur;                 /* untrimmed frame index of buf[buf_i] */
+  uint64_t want;                /* drop frames below this (seek target) */
+  float *buf;
+  size_t buf_i, buf_n;          /* in frames */
+} cats_m4s_audio;
+
+static inline void cats_m4s_audio_close(cats_m4s_audio *a)
+{
+  if (!a) return;
+  free(a->off); free(a->sz); free(a->buf); free(a->d);
+  free(a);
+}
+
+/* Total trimmed length in PCM frames. */
+static inline uint64_t cats_m4s_audio_frames(const cats_m4s_audio *a) { return a->length; }
+
+static inline void cats_m4s_audio_seek(cats_m4s_audio *a, uint64_t frame)
+{
+  if (frame > a->length) frame = a->length;
+  uint64_t target = a->start + frame;
+  uint64_t au = target / 1024u;
+  /* two AUs of pre-roll rebuild the MDCT overlap state */
+  uint64_t pre = au >= 2 ? au - 2 : 0;
+  a->next_au = (uint32_t)(pre < a->count ? pre : a->count);
+  a->cur = (uint64_t)a->next_au * 1024u;
+  a->want = target;
+  a->buf_i = a->buf_n = 0;
+}
+
+/* Fill up to `frames` interleaved float frames. Returns frames written (0 at end or on error). */
+static inline size_t cats_m4s_audio_read(cats_m4s_audio *a, float *out, size_t frames)
+{
+  size_t done = 0;
+  uint64_t end = a->start + a->length;
+  while (done < frames) {
+    if (a->buf_i >= a->buf_n) {
+      if (a->next_au >= a->count || a->cur >= end) break;
+      uint32_t k = a->next_au++;
+      if (cats_aac__read_au(a->d, a->file + a->off[k], a->sz[k], a->buf)) break;
+      a->buf_i = 0;
+      a->buf_n = 1024;
+    }
+    /* drop pre-roll / priming */
+    while (a->buf_i < a->buf_n && a->cur < a->want) { a->buf_i++; a->cur++; }
+    size_t n = a->buf_n - a->buf_i;
+    if (n > frames - done) n = frames - done;
+    if (a->cur + n > end) n = a->cur >= end ? 0 : (size_t)(end - a->cur);
+    if (!n) { if (a->cur >= end) break; continue; }
+    memcpy(out + done * a->ch, a->buf + a->buf_i * a->ch, n * a->ch * sizeof(float));
+    a->buf_i += n; a->cur += n; done += n;
+  }
+  return done;
+}
+
+static inline cats_m4s_audio *cats_m4s_audio_open(const uint8_t *file, size_t bytes)
+{
+  if (!file || bytes < 8) return NULL;
+  cats_aac__mp4_span f = {file, bytes}, moov = {NULL, 0}, mdat[64], track, tab, asc, sz, sc, co, ts, mvhd;
+  unsigned nd = 0, media_rate = 0, movie_rate = 0, wide = 0;
+  size_t at = 0;
+  while (at < bytes) {
+    cats_aac__mp4_span b;
+    const uint8_t *tag;
+    if (cats_aac__mp4_next(f, &at, &b, &tag)) return NULL;
+    if (!memcmp(tag, "moov", 4)) { if (moov.p) return NULL; moov = b; }
+    else if (!memcmp(tag, "mdat", 4)) { if (nd >= 64) return NULL; mdat[nd++] = b; }
+    else if (!memcmp(tag, "moof", 4)) return NULL;
+  }
+  if (!moov.p || !nd || !cats_aac__mp4_find(moov, "mvex", &track) || cats_aac__mp4_find(moov, "mvhd", &mvhd) ||
+      cats_aac__mp4_timescale(mvhd, &movie_rate) || cats_aac__mp4_track(moov, &track, &tab, &asc, &media_rate) ||
+      cats_aac__mp4_find(tab, "stsz", &sz) || cats_aac__mp4_find(tab, "stsc", &sc) || cats_aac__mp4_find(tab, "stts", &ts))
+    return NULL;
+  if (cats_aac__mp4_find(tab, "stco", &co)) {
+    if (cats_aac__mp4_find(tab, "co64", &co)) return NULL;
+    wide = 1;
+  }
+  if (sz.n < 12 || sc.n < 8 || co.n < 8 || ts.n < 8 || cats_aac__mp4_u32(sz.p) || cats_aac__mp4_u32(sc.p) ||
+      cats_aac__mp4_u32(co.p) || cats_aac__mp4_u32(ts.p))
+    return NULL;
+  unsigned fixed = cats_aac__mp4_u32(sz.p + 4), count = cats_aac__mp4_u32(sz.p + 8), runs = cats_aac__mp4_u32(sc.p + 4),
+           chunks = cats_aac__mp4_u32(co.p + 4), times = cats_aac__mp4_u32(ts.p + 4), unit = wide ? 8 : 4;
+  if (!count || !runs || !chunks || !times || count > bytes || runs > (sc.n - 8) / 12 || chunks > (co.n - 8) / unit ||
+      times > (ts.n - 8) / 8 || (!fixed && count > (sz.n - 12) / 4) || fixed > 8191)
+    return NULL;
+  uint64_t media = 0, nt = 0;
+  for (unsigned i = 0; i < times; i++) {
+    const uint8_t *p = ts.p + 8 + (size_t)i * 8;
+    unsigned n = cats_aac__mp4_u32(p), delta = cats_aac__mp4_u32(p + 4);
+    if (!n || n > count - nt || !delta || delta > 2048 || (delta != 1024 && (i != times - 1 || n != 1))) return NULL;
+    nt += n;
+    media += (uint64_t)n * delta;
+  }
+  if (nt != count) return NULL;
+  for (unsigned i = 0; i < runs; i++) {
+    const uint8_t *p = sc.p + 8 + (size_t)i * 12;
+    unsigned c = cats_aac__mp4_u32(p);
+    if (!c || c > chunks || (!i && c != 1) || (i && c <= cats_aac__mp4_u32(p - 12)) || !cats_aac__mp4_u32(p + 4) ||
+        cats_aac__mp4_u32(p + 8) != 1)
+      return NULL;
+  }
+  cats_m4s_audio *a = (cats_m4s_audio *)calloc(1, sizeof *a);
+  if (!a) return NULL;
+  a->file = file;
+  a->d = (cats_aac__decoder *)malloc(sizeof *a->d);
+  a->off = (uint64_t *)malloc((size_t)count * sizeof *a->off);
+  a->sz = (uint32_t *)malloc((size_t)count * sizeof *a->sz);
+  if (!a->d || !a->off || !a->sz) goto fail;
+  if (cats_aac__asc_init(a->d, asc.p, asc.n) || a->d->stats.sample_rate != media_rate) goto fail;
+  a->ch = a->d->layout.ch;
+  a->rate = media_rate;
+  a->count = count;
+  if (!a->ch || a->ch > 8) goto fail;
+  a->buf = (float *)malloc((size_t)1024 * a->ch * sizeof(float));
+  if (!a->buf) goto fail;
+  {
+    uint64_t all = (uint64_t)count * 1024u, st = 0, len = all;
+    if (cats_aac__mp4_edit(track, movie_rate, media_rate, media, &st, &len)) { st = 0; len = all; }
+    if (len > all - st) len = all - st;
+    a->start = st;
+    a->length = len;
+  }
+  unsigned run = 0, k = 0;
+  for (unsigned j = 0; j < chunks; j++) {
+    while (run + 1 < runs && cats_aac__mp4_u32(sc.p + 8 + (size_t)(run + 1) * 12) == j + 1) run++;
+    unsigned n = cats_aac__mp4_u32(sc.p + 12 + (size_t)run * 12);
+    uint64_t off = wide ? cats_aac__mp4_u64(co.p + 8 + (size_t)j * unit) : cats_aac__mp4_u32(co.p + 8 + (size_t)j * unit);
+    if (n > count - k || off >= bytes) goto fail;
+    unsigned m = 0;
+    for (; m < nd; m++) {
+      size_t lo = (size_t)(mdat[m].p - file);
+      if (off >= lo && off - lo < mdat[m].n) break;
+    }
+    if (m == nd) goto fail;
+    size_t end = (size_t)(mdat[m].p - file) + mdat[m].n;
+    for (unsigned i = 0; i < n; i++, k++) {
+      unsigned z = fixed ? fixed : cats_aac__mp4_u32(sz.p + 12 + (size_t)k * 4);
+      if (!z || z > 8191 || off > end || z > end - off) goto fail;
+      a->off[k] = off;
+      a->sz[k] = z;
+      off += z;
+    }
+  }
+  if (k != count || !a->length) goto fail;
+  cats_m4s_audio_seek(a, 0);
+  return a;
+fail:
+  cats_m4s_audio_close(a);
+  return NULL;
 }
 /* v1414: ISO/IEC 14496-3 LOAS AudioSyncStream carrying LATM AudioMuxElement.
  * Version 0, one program/layer/subframe, frameLengthType 0, no otherData

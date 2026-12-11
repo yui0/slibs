@@ -40,6 +40,7 @@ static CatsCodec CODECS[] = {
   IMG(gif, AV_CODEC_ID_GIF, "GIF", "gif"),
   IMG(bmp, AV_CODEC_ID_BMP, "BMP", "bmp"),
   IMG(tga, AV_CODEC_ID_TARGA, "Truevision Targa", "tga"),
+  IMG(dng, AV_CODEC_ID_DNG, "Digital Negative", "dng"),
   IMG(tiff, AV_CODEC_ID_TIFF, "TIFF", "tif,tiff"),
   IMG(pnm, AV_CODEC_ID_PPM, "PNM (PPM/PGM)", "ppm,pnm,pgm"),
   IMG(qoi, AV_CODEC_ID_QOI, "QOI", "qoi"),
@@ -61,11 +62,15 @@ static CatsCodec CODECS[] = {
   AUD(qoa, AV_CODEC_ID_QOA, "QOA", "qoa"),
   {{"h264", "H.264 / AVC", AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_H264, AV_CODEC_CAP_DELAY},
    "h264", NULL, NULL, NULL, NULL, 1, 0},
+  {{"av1", "AV1", AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_AV1, AV_CODEC_CAP_DELAY},
+   "av1,obu", NULL, NULL, NULL, NULL, 1, 0},
   IMG(jpeg2000, AV_CODEC_ID_JPEG2000, "JPEG 2000", "jp2,j2k,j2c,jpc"),
+  IMG(hevc, AV_CODEC_ID_HEVC, "H.265 / HEVC intra", "hevc,h265"),
+  IMG(heic, AV_CODEC_ID_HEIC, "HEVC Image File", "heic,heif"),
 };
 #define NCODEC ((int)(sizeof CODECS / sizeof CODECS[0]))
-static const char *const NAMES[] = {"png", "mjpeg", "gif", "bmp", "targa", "tiff", "ppm", "qoi", "webp", "jpegxl", "dds",
-                                    "pcm_s16le", "pcm_s16be", "flac", "alac", "wavpack", "tta", "aac", "ac3", "eac3", "wmav2", "mp3", "vorbis", "qoa", "h264", "jpeg2000"
+static const char *const NAMES[] = {"png", "mjpeg", "gif", "bmp", "targa", "dng", "tiff", "ppm", "qoi", "webp", "jpegxl", "dds",
+                                    "pcm_s16le", "pcm_s16be", "flac", "alac", "wavpack", "tta", "aac", "ac3", "eac3", "wmav2", "mp3", "vorbis", "qoa", "h264", "av1", "jpeg2000", "hevc", "heic"
                                    };
 /* one AVCodec object per direction, like ffmpeg: find_decoder and find_encoder return different objects */
 typedef struct {
@@ -184,12 +189,13 @@ typedef struct {
   int enc, eof;
   /* decoder: result waiting for receive_frame */
   int have_img, have_aud;
-  int64_t audio_pts;
+  int64_t audio_pts, hevc_pts;
   cats_image img;
   cats_audio aud;
   cats_video video;
   CatsAvcPacketDecoder *avc;
   struct cats_aac_decoder *aac;
+  struct cats_av1_decoder *av1;
   PictureStamp *pictures;
   size_t picture_count, picture_capacity, picture_index;
   /* encoder: packet waiting for receive_packet, collected audio */
@@ -226,6 +232,8 @@ static void state_reset(State *s)
   cats_packet_avc_reset(s->avc);
   cats_packet_aac_close(s->aac);
   s->aac = NULL;
+  cats_packet_av1_close(s->av1);
+  s->av1 = NULL;
   s->picture_count = s->picture_index = 0;
   free(s->pkt);
   s->pkt = NULL;
@@ -466,24 +474,24 @@ static int send_aac_access_unit(AVCodecContext *x, State *s, const AVPacket *pkt
   return 0;
 }
 
-static int compare_picture_stamp(const void *p, const void *q)
+/* Stamps of the packets inside the decoder, ascending by pts: pictures leave the decoder in display
+ * order, so the oldest stamp belongs to the next picture. */
+static int add_avc_stamp(State *s, const AVPacket *pkt)
 {
-  const PictureStamp *a = p, *b = q;
-  if (a->pts != b->pts)
-    return a->pts < b->pts ? -1 : 1;
-  return a->order < b->order ? -1 : a->order > b->order;
-}
-
-static int drain_avc_gop(AVCodecContext *x, State *s)
-{
-  int ret = cats_packet_avc_decode(s->avc, s->picture_count, &s->video);
-  if (ret)
-    return map_err(ret);
-  qsort(s->pictures, s->picture_count, sizeof(*s->pictures), compare_picture_stamp);
-  s->picture_index = 0;
-  x->width = (int)s->video.width;
-  x->height = (int)s->video.height;
-  x->pix_fmt = AV_PIX_FMT_RGBA;
+  if (s->picture_count == s->picture_capacity) {
+    size_t capacity = s->picture_capacity ? s->picture_capacity * 2 : 64;
+    PictureStamp *pictures = av_realloc(s->pictures, capacity * sizeof(*pictures));
+    if (!pictures)
+      return AVERROR(ENOMEM);
+    s->pictures = pictures;
+    s->picture_capacity = capacity;
+  }
+  size_t at = s->picture_count;
+  while (at && s->pictures[at - 1].pts > pkt->pts)
+    at--;
+  memmove(s->pictures + at + 1, s->pictures + at, (s->picture_count - at) * sizeof(*s->pictures));
+  s->pictures[at] = (PictureStamp){pkt->pts, 0, !!(pkt->flags & AV_PKT_FLAG_KEY)};
+  s->picture_count++;
   return 0;
 }
 
@@ -494,48 +502,57 @@ static int send_avc_access_unit(AVCodecContext *x, State *s, const AVPacket *pkt
     if (ret)
       return map_err(ret);
   }
-  if (s->picture_count && (pkt->flags & AV_PKT_FLAG_KEY)) {
-    int ret = drain_avc_gop(x, s);
-    /* The next key packet belongs to a new GOP; retry after receiving output. */
-    return ret < 0 ? ret : AVERROR(EAGAIN);
-  }
-  if (s->picture_count >= 8192)
-    return AVERROR(EFBIG);
-  if (s->picture_count == s->picture_capacity) {
-    size_t capacity = s->picture_capacity ? s->picture_capacity * 2 : 32;
-    PictureStamp *pictures = av_realloc(s->pictures, capacity * sizeof(*pictures));
-    if (!pictures)
-      return AVERROR(ENOMEM);
-    s->pictures = pictures;
-    s->picture_capacity = capacity;
-  }
-  int ret = cats_packet_avc_push(s->avc, pkt->data, (size_t)pkt->size, !s->picture_count);
-  if (ret)
+  if (cats_packet_avc_pending(s->avc) > 32)
+    return AVERROR(EAGAIN);
+  int ret = cats_packet_avc_send(s->avc, pkt->data, (size_t)pkt->size);
+  /* A damaged slice still leaves a picture behind; only stop on resource errors. */
+  if (ret == CATS_ERR_NOMEM || ret == CATS_ERR_UNSUPPORTED)
     return map_err(ret);
-  s->pictures[s->picture_count] = (PictureStamp){pkt->pts, (unsigned)s->picture_count,
-                                                 !!(pkt->flags & AV_PKT_FLAG_KEY)};
-  s->picture_count++;
+  ret = add_avc_stamp(s, pkt);
+  if (ret < 0)
+    return ret;
+  unsigned w, h;
+  cats_packet_avc_dimensions(s->avc, &w, &h);
+  if (w) {
+    x->width = (int)w;
+    x->height = (int)h;
+    x->pix_fmt = AV_PIX_FMT_RGBA;
+  }
   return 0;
 }
 
 static int receive_avc_frame(State *s, AVFrame *f)
 {
+  unsigned w, h;
   int ret;
-  PictureStamp stamp = s->pictures[s->picture_index];
-  size_t row = (size_t)s->video.width * 4;
+  cats_packet_avc_dimensions(s->avc, &w, &h);
   av_frame_unref(f);
   f->format = AV_PIX_FMT_RGBA;
-  f->width = (int)s->video.width;
-  f->height = (int)s->video.height;
-  f->pts = stamp.pts;
-  f->key_frame = stamp.key;
+  f->width = (int)w;
+  f->height = (int)h;
   ret = av_frame_get_buffer(f, 0);
   if (ret < 0)
     return ret;
-  memcpy(f->data[0], s->video.rgba + s->picture_index * row * f->height, row * f->height);
-  if (++s->picture_index == s->picture_count) {
-    cats_video_free(&s->video);
-    s->picture_count = s->picture_index = 0;
+  if ((size_t)f->linesize[0] == (size_t)w * 4) {
+    ret = cats_packet_avc_take(s->avc, f->data[0], &w, &h);
+  } else {
+    uint8_t *tmp = malloc((size_t)w * h * 4);
+    if (!tmp)
+      return AVERROR(ENOMEM);
+    ret = cats_packet_avc_take(s->avc, tmp, &w, &h);
+    for (unsigned y = 0; !ret && y < h; y++)
+      memcpy(f->data[0] + (size_t)y * f->linesize[0], tmp + (size_t)y * w * 4, (size_t)w * 4);
+    free(tmp);
+  }
+  if (ret)
+    return map_err(ret);
+  if (s->picture_count) {
+    PictureStamp stamp = s->pictures[0];
+    memmove(s->pictures, s->pictures + 1, --s->picture_count * sizeof(*s->pictures));
+    f->pts = stamp.pts;
+    f->key_frame = stamp.key;
+  } else {
+    f->pts = AV_NOPTS_VALUE;
   }
   return 0;
 }
@@ -549,13 +566,13 @@ int avcodec_send_packet(AVCodecContext *x, const AVPacket *pkt)
   }
   if (s->eof)
     return AVERROR_EOF;
-  if (s->video.rgba || (pkt && (s->have_img || s->have_aud)))
+  if (pkt && (s->have_img || s->have_aud))
     return AVERROR(EAGAIN);
   if (!pkt) {
-    if (s->avc && s->picture_count) {
-      rc = drain_avc_gop(x, s);
-      if (rc < 0)
-        return rc;
+    if (s->avc) {
+      rc = cats_packet_avc_flush(s->avc);
+      if (rc == CATS_ERR_NOMEM || rc == CATS_ERR_UNSUPPORTED)
+        return map_err(rc);
     }
     s->eof = 1;
     return 0;
@@ -567,10 +584,30 @@ int avcodec_send_packet(AVCodecContext *x, const AVPacket *pkt)
     return receive_raw_pcm(s, x, pkt);
   if (x->codec_id == AV_CODEC_ID_H264)
     return x->extradata_size > 0 ? send_avc_access_unit(x, s, pkt) : AVERROR_PATCHWELCOME;
+  if (x->codec_id == AV_CODEC_ID_AV1) {
+    if (!s->av1) {
+      rc = cats_packet_av1_open(&s->av1, x->extradata, x->extradata_size > 0 ? (size_t)x->extradata_size : 0);
+      if (rc) return map_err(rc);
+    }
+    rc = cats_packet_av1_decode(s->av1, pkt->data, (size_t)pkt->size, &s->img);
+    if (rc == 1) return 0;
+    if (rc == CATS_OK) {
+      s->have_img = 1;
+      x->width = (int)s->img.width;
+      x->height = (int)s->img.height;
+      x->pix_fmt = AV_PIX_FMT_RGBA;
+    }
+    return map_err(rc);
+  }
   if (x->codec_id == AV_CODEC_ID_AAC && x->extradata_size > 0)
     return send_aac_access_unit(x, s, pkt);
   if (s->c->idec) {
-    rc = s->c->idec(pkt->data, (size_t)pkt->size, &s->img);
+    if (x->codec_id == AV_CODEC_ID_HEVC && x->extradata_size > 0)
+      rc = cats_packet_hevc_decode(x->extradata, (size_t)x->extradata_size, pkt->data, (size_t)pkt->size, &s->img);
+    else
+      rc = s->c->idec(pkt->data, (size_t)pkt->size, &s->img);
+    if (!rc && x->codec_id == AV_CODEC_ID_HEVC)
+      s->hevc_pts = pkt->pts;
     if (rc == CATS_OK) {
       s->have_img = 1;
       x->width = (int)s->img.width;
@@ -596,7 +633,7 @@ int avcodec_receive_frame(AVCodecContext *x, AVFrame *f)
   if (!x || !f || !(s = (State *)x->priv_data) || s->enc) {
     return AVERROR(EINVAL);
   }
-  if (s->video.rgba)
+  if (s->avc && cats_packet_avc_pending(s->avc))
     return receive_avc_frame(s, f);
   if (s->have_img) {
     av_frame_unref(f);
@@ -608,7 +645,7 @@ int avcodec_receive_frame(AVCodecContext *x, AVFrame *f)
       return rc;
     }
     memcpy(f->data[0], s->img.rgba, (size_t)f->linesize[0] * f->height);
-    f->pts = 0;
+    f->pts = x->codec_id == AV_CODEC_ID_HEVC ? s->hevc_pts : 0;
     f->key_frame = 1;
     cats_image_free(&s->img);
     s->have_img = 0;
@@ -862,6 +899,11 @@ int avcodec_probe_data(const uint8_t *data, size_t size, const char *filename, A
     if (!c->can_dec || (!c->idec && !c->adec)) {
       continue;
     }
+    if (c->pub.id == AV_CODEC_ID_HEVC && (size < 4 || data[0] || data[1] ||
+        (data[2] != 1 && (data[2] || data[3] != 1))))
+      continue;
+    if (c->pub.id == AV_CODEC_ID_HEIC && (size < 12 || memcmp(data + 4, "ftyp", 4)))
+      continue;
     if (!strcmp(c->pub.name, "targa") && !ext_match(c, filename)) {
       continue;   /* TGA has no magic number */
     }

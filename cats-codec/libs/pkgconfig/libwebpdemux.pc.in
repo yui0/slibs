@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: libwebpdemux
+Description: WebP demux and animation decoder (CATS)
+Version: 1.6.0
+Libs: -L${libdir} -lwebpdemux
+Cflags: -I${includedir}
+Requires: libwebp

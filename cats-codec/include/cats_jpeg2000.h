@@ -231,6 +231,8 @@ static inline unsigned cats_j2k__mag(int32_t x)
 {
   return (unsigned)(x < 0 ? -x : x);
 }
+#include "cats_htj2k.h"
+
 static inline void cats_j2k__sig(cats_j2k__mq*m, uint8_t*s, unsigned st, unsigned o, int32_t val, unsigned mask)
 {
   unsigned bit = (cats_j2k__mag(val)&mask) != 0;
@@ -318,54 +320,70 @@ static inline int32_t cats_j2k__floor(int32_t x, unsigned s)
   int32_t d = (int32_t)(1u << s);
   return x >= 0 ? x / d : -1 - (-1 - x) / d;
 }
-static inline void cats_j2k__dwt1(int32_t*p, unsigned stride, unsigned n, int32_t*tmp)
+static inline void cats_j2k__dwt1(int32_t *p, unsigned stride, unsigned n, unsigned phase, int32_t *tmp)
 {
-  if (n < 2)return;
-  unsigned lo = (n + 1) / 2, hi = n / 2;
-  for (unsigned i = 0; i < hi; i++) {
-    unsigned j = 2 * i + 1;
-    int32_t l = p[(size_t)(j - 1) * stride], r = p[(size_t)(j + 1 < n ? j + 1 : j - 1) * stride];
-    tmp[lo + i] = p[(size_t)j * stride] - cats_j2k__floor(l + r, 1);
+  if (n < 2) {
+    if (n && phase) *p *= 2;
+    return;
   }
-  for (unsigned i = 0; i < lo; i++) {
-    int32_t l = tmp[lo + (i ? i - 1 : 0)], r = tmp[lo + (i < hi ? i : hi - 1)];
-    tmp[i] = p[(size_t)2 * i * stride] + cats_j2k__floor(l + r + 2, 2);
+  unsigned lo = (n + 1 - phase) / 2;
+  for (unsigned i = 1 - phase; i < n; i += 2) {
+    unsigned l = i ? i - 1 : 1, r = i + 1 < n ? i + 1 : i - 1;
+    tmp[lo + i / 2] = p[(size_t)i * stride] -
+                       cats_j2k__floor(p[(size_t)l * stride] + p[(size_t)r * stride], 1);
   }
-  for (unsigned i = 0; i < n; i++)p[(size_t)i * stride] = tmp[i];
+  for (unsigned i = phase; i < n; i += 2) {
+    unsigned l = (i ? i - 1 : 1) / 2, r = (i + 1 < n ? i + 1 : i - 1) / 2;
+    tmp[i / 2] = p[(size_t)i * stride] + cats_j2k__floor(tmp[lo + l] + tmp[lo + r] + 2, 2);
+  }
+  for (unsigned i = 0; i < n; i++) p[(size_t)i * stride] = tmp[i];
 }
-static inline void cats_j2k__dwt(int32_t*p, unsigned w, unsigned h, unsigned levels, int32_t*tmp)
+static inline void cats_j2k__dwt(int32_t *p, unsigned w, unsigned h, unsigned levels,
+                                 unsigned tx, unsigned ty, int32_t *tmp)
 {
   unsigned xw = w, yh = h;
-  for (unsigned l = 0; l < levels; l++) {
-    for (unsigned x = 0; x < xw; x++)cats_j2k__dwt1(p + x, w, yh, tmp);
-    for (unsigned y = 0; y < yh; y++)cats_j2k__dwt1(p + (size_t)y * w, 1, xw, tmp);
-    xw = (xw + 1) / 2;
-    yh = (yh + 1) / 2;
+  for (unsigned l = 0; l < levels && xw && yh; l++) {
+    unsigned px = tx & 1u, py = ty & 1u;
+    for (unsigned x = 0; x < xw; x++) cats_j2k__dwt1(p + x, w, yh, py, tmp);
+    for (unsigned y = 0; y < yh; y++) cats_j2k__dwt1(p + (size_t)y * w, 1, xw, px, tmp);
+    xw = (xw + 1 - px) / 2;
+    yh = (yh + 1 - py) / 2;
+    tx = (tx + 1) / 2;
+    ty = (ty + 1) / 2;
   }
 }
-/* Annex F.4.8.2, four lifting steps with symmetric boundaries. For
- * even-origin tiles, the first sample is a low-pass coefficient. */
-static inline void cats_j2k__dwt97_1(double*p, unsigned stride, unsigned n, double*tmp)
+/* Annex F.4.8.2, four lifting steps with symmetric boundaries. */
+static inline void cats_j2k__dwt97_1(double *p, unsigned stride, unsigned n, unsigned phase, double *tmp)
 {
   static const double lift[4] = {-1.586134342059924, -0.052980118572961, 0.882911075530934, 0.443506852043971};
   const double k = 1.230174104914001;
-  if (n < 2)return;
-  for (unsigned z = 0; z < 4; z++)for (unsigned i = (z & 1) ? 0 : 1; i < n; i += 2) {
-      unsigned l = i ? i - 1 : 1, r = i + 1 < n ? i + 1 : i - 1;
-      p[(size_t)i * stride] += lift[z] * (p[(size_t)l * stride] + p[(size_t)r * stride]);
-    }
-  unsigned lo = (n + 1) / 2;
-  for (unsigned i = 0; i < n; i++)tmp[(i & 1) ? lo + i / 2 : i / 2] = p[(size_t)i * stride] * ((i & 1) ? k : 1.0 / k);
-  for (unsigned i = 0; i < n; i++)p[(size_t)i * stride] = tmp[i];
+  if (n < 2) {
+    if (n && phase) *p *= 2;
+    return;
+  }
+  for (unsigned z = 0; z < 4; z++) for (unsigned i = phase ^ (1u - (z & 1u)); i < n; i += 2) {
+    unsigned l = i ? i - 1 : 1, r = i + 1 < n ? i + 1 : i - 1;
+    p[(size_t)i * stride] += lift[z] * (p[(size_t)l * stride] + p[(size_t)r * stride]);
+  }
+  unsigned lo = (n + 1 - phase) / 2;
+  for (unsigned i = 0; i < n; i++) {
+    unsigned high = (i & 1u) != phase;
+    tmp[(high ? lo : 0) + i / 2] = p[(size_t)i * stride] * (high ? k : 1.0 / k);
+  }
+  for (unsigned i = 0; i < n; i++) p[(size_t)i * stride] = tmp[i];
 }
-static inline void cats_j2k__dwt97(double*p, unsigned w, unsigned h, unsigned levels, double*tmp)
+static inline void cats_j2k__dwt97(double *p, unsigned w, unsigned h, unsigned levels,
+                                   unsigned tx, unsigned ty, double *tmp)
 {
   unsigned xw = w, yh = h;
-  for (unsigned l = 0; l < levels; l++) {
-    for (unsigned x = 0; x < xw; x++)cats_j2k__dwt97_1(p + x, w, yh, tmp);
-    for (unsigned y = 0; y < yh; y++)cats_j2k__dwt97_1(p + (size_t)y * w, 1, xw, tmp);
-    xw = (xw + 1) / 2;
-    yh = (yh + 1) / 2;
+  for (unsigned l = 0; l < levels && xw && yh; l++) {
+    unsigned px = tx & 1u, py = ty & 1u;
+    for (unsigned x = 0; x < xw; x++) cats_j2k__dwt97_1(p + x, w, yh, py, tmp);
+    for (unsigned y = 0; y < yh; y++) cats_j2k__dwt97_1(p + (size_t)y * w, 1, xw, px, tmp);
+    xw = (xw + 1 - px) / 2;
+    yh = (yh + 1 - py) / 2;
+    tx = (tx + 1) / 2;
+    ty = (ty + 1) / 2;
   }
 }
 /* Q8 step in source sample units, converted to the normative 11-bit
@@ -409,28 +427,42 @@ static inline void cats_j2k__ph_end(cats_j2k__ph*p)
 /* Tile <=1024; a subband has at most 16x16 blocks. Tag trees store
  * minimum leaf value, and shared lower bound already signalled. */
 typedef struct {
-  unsigned w[5], h[5], off[5], levels;
-  uint8_t val[341], low[341], known[341];
+  unsigned w[16], h[16], off[16], levels;
+  uint8_t *val, *low, *known;
 } cats_j2k__tree;
-static inline void cats_j2k__tree_init(cats_j2k__tree*t, unsigned w, unsigned h, const uint8_t*v)
+
+static inline int cats_j2k__tree_init(cats_j2k__tree *t, unsigned w, unsigned h)
 {
-  memset(t, 0, sizeof(*t));
-  t->w[0] = w;
-  t->h[0] = h;
-  t->levels = 1;
-  memcpy(t->val, v, w * h);
-  while (w > 1 || h > 1) {
-    unsigned k = t->levels++, nw = (w + 1) / 2, nh = (h + 1) / 2, off = t->off[k - 1] + w * h;
-    t->off[k] = off;
-    t->w[k] = nw;
-    t->h[k] = nh;
-    memset(t->val + off, 255, nw * nh);
-    for (unsigned y = 0; y < h; y++)for (unsigned x = 0; x < w; x++) {
-        uint8_t a = t->val[t->off[k - 1] + y * w + x],*b = t->val + off + (y / 2) * nw + x / 2;
-        if (a < *b) * b = a;
-      }
-    w = nw;
-    h = nh;
+  memset(t, 0, sizeof *t);
+  unsigned count = 0;
+  for (;;) {
+    unsigned k = t->levels++;
+    t->off[k] = count;
+    t->w[k] = w;
+    t->h[k] = h;
+    count += w * h;
+    if (w == 1 && h == 1) break;
+    w = (w + 1) / 2;
+    h = (h + 1) / 2;
+  }
+  t->val = (uint8_t *)calloc(count, 3);
+  if (!t->val) return -1;
+  t->low = t->val + count;
+  t->known = t->low + count;
+  return 0;
+}
+
+static inline void cats_j2k__tree_minimum(cats_j2k__tree *t)
+{
+  for (unsigned k = 1; k < t->levels; k++) {
+    unsigned nw = t->w[k], nh = t->h[k];
+    unsigned w = t->w[k - 1], h = t->h[k - 1];
+    uint8_t *parent = t->val + t->off[k], *child = t->val + t->off[k - 1];
+    memset(parent, 255, nw * nh);
+    for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++) {
+      uint8_t *minimum = parent + y / 2 * nw + x / 2;
+      if (child[y * w + x] < *minimum) *minimum = child[y * w + x];
+    }
   }
 }
 static inline void cats_j2k__tree_emit(cats_j2k__tree*t, cats_j2k__ph*p, unsigned x, unsigned y, unsigned lim)
@@ -464,26 +496,43 @@ static inline void cats_j2k__passes(cats_j2k__ph*p, unsigned n)
 /* One packet per component and resolution in each tile (one layer, LRCP,
  * default single precinct). A band owns all its 64x64 codeblocks. */
 typedef struct {
-  unsigned w, h, x, y, orient, mb, bw, bh;
+  unsigned w, h, x, y, orient, mb, bw, bh, phase_x, phase_y;
   cats_j2k__block*blocks;
 } cats_j2k__band;
-static inline int cats_j2k__packet(cats_j2k__buf*out, const int32_t*plane, unsigned pitch, cats_j2k__band*band, unsigned nb, unsigned discard, cats_j2k_stats*stats)
+static inline int cats_j2k__packet(cats_j2k__buf*out, const int32_t*plane, unsigned pitch, cats_j2k__band*band, unsigned nb, unsigned discard, cats_j2k_stats*stats, unsigned ht, unsigned bw, unsigned bh)
 {
   cats_j2k__ph ph = {out, 0, 8};
   int rc = -1, any = 0;
   for (unsigned j = 0; j < nb; j++) {
     cats_j2k__band*a = band + j;
-    a->bw = (a->w + 63) / 64;
-    a->bh = (a->h + 63) / 64;
+    a->bw = a->w ? (a->w + a->phase_x + bw - 1) / bw : 0;
+    a->bh = a->h ? (a->h + a->phase_y + bh - 1) / bh : 0;
     if (!a->bw || !a->bh)continue;
+    if ((size_t)a->bw * a->bh > 262144) goto end;
     a->blocks = (cats_j2k__block*)calloc((size_t)a->bw * a->bh, sizeof(*a->blocks));
     if (!a->blocks)goto end;
     for (unsigned y = 0; y < a->bh; y++)for (unsigned x = 0; x < a->bw; x++) {
         cats_j2k__block*b = a->blocks + y * a->bw + x;
-        unsigned w = a->w - 64 * x, h = a->h - 64 * y;
-        if (w > 64)w = 64;
-        if (h > 64)h = 64;
-        if (cats_j2k__block_encode(b, plane + (size_t)(a->y + 64 * y) * pitch + a->x + 64 * x, pitch, w, h, a->orient, discard) || b->planes > a->mb)goto end;
+        unsigned start_x = x ? bw * x - a->phase_x : 0;
+        unsigned start_y = y ? bh * y - a->phase_y : 0;
+        unsigned end_x = bw * (x + 1) - a->phase_x;
+        unsigned end_y = bh * (y + 1) - a->phase_y;
+        if (end_x > a->w) end_x = a->w;
+        if (end_y > a->h) end_y = a->h;
+        unsigned w = end_x - start_x, h = end_y - start_y;
+        const int32_t *samples = plane + (size_t)(a->y + start_y) * pitch + a->x + start_x;
+        if (ht) {
+          unsigned nonempty = 0;
+          for (unsigned r = 0; r < h && !nonempty; r++)
+            for (unsigned c = 0; c < w; c++)
+              nonempty |= cats_j2k__mag(samples[(size_t)r * pitch + c]) >> discard;
+          if (nonempty) {
+            if (discard >= a->mb || cats_ht_encode(&b->data, samples, pitch, w, h, discard, a->mb - discard)) goto end;
+            b->planes = 1 + discard;
+            b->passes = 1;
+          }
+        } else if (cats_j2k__block_encode(b, samples, pitch, w, h, a->orient, discard) ||
+                   b->planes > a->mb) goto end;
         stats->codeblocks++;
         if (b->planes) {
           any = 1;
@@ -498,23 +547,31 @@ static inline int cats_j2k__packet(cats_j2k__buf*out, const int32_t*plane, unsig
       cats_j2k__band*a = band + j;
       unsigned n = a->bw * a->bh;
       if (!n)continue;
-      uint8_t inc[256], zero[256];
-      cats_j2k__tree it, zt;
+      cats_j2k__tree it = {0}, zt = {0};
+      if (cats_j2k__tree_init(&it, a->bw, a->bh) || cats_j2k__tree_init(&zt, a->bw, a->bh)) {
+        free(it.val);
+        free(zt.val);
+        goto end;
+      }
       for (unsigned k = 0; k < n; k++) {
         cats_j2k__block*b = a->blocks + k;
-        inc[k] = b->planes ? 0 : 1;
-        zero[k] = (uint8_t)(a->mb - b->planes);
+        it.val[k] = b->planes ? 0 : 1;
+        zt.val[k] = (uint8_t)(a->mb - b->planes);
       }
-      cats_j2k__tree_init(&it, a->bw, a->bh, inc);
-      cats_j2k__tree_init(&zt, a->bw, a->bh, zero);
+      cats_j2k__tree_minimum(&it);
+      cats_j2k__tree_minimum(&zt);
       for (unsigned y = 0; y < a->bh; y++)for (unsigned x = 0; x < a->bw; x++) {
           unsigned k = y * a->bw + x;
           cats_j2k__block*b = a->blocks + k;
           cats_j2k__tree_emit(&it, &ph, x, y, 1);
           if (!b->planes)continue;
-          cats_j2k__tree_emit(&zt, &ph, x, y, zero[k] + 1);
+          cats_j2k__tree_emit(&zt, &ph, x, y, zt.val[k] + 1);
           cats_j2k__passes(&ph, b->passes);
-          if (!b->data.n || b->data.n > UINT32_MAX)goto end;
+          if (!b->data.n || b->data.n > UINT32_MAX) {
+            free(it.val);
+            free(zt.val);
+            goto end;
+          }
           unsigned lenbits = 3 + cats_j2k__log2(b->passes), need = cats_j2k__log2((unsigned)b->data.n) +1;
           while (lenbits < need) {
             cats_j2k__ph_bit(&ph, 1);
@@ -523,6 +580,8 @@ static inline int cats_j2k__packet(cats_j2k__buf*out, const int32_t*plane, unsig
           cats_j2k__ph_bit(&ph, 0);
           cats_j2k__ph_bits(&ph, (unsigned)b->data.n, lenbits);
         }
+      free(it.val);
+      free(zt.val);
     }
   cats_j2k__ph_end(&ph);
   if (any)for (unsigned j = 0; j < nb; j++) {
@@ -547,14 +606,22 @@ static inline size_t cats_j2k_image_samples(const cats_j2k_config*c)
   if ((size_t)c->width > SIZE_MAX / c->height / c->channels / sizeof(uint16_t))return 0;
   return (size_t)c->width * c->height * c->channels;
 }
-static inline int cats_j2k__tile(cats_j2k__buf*out, const uint16_t*src, const cats_j2k_config*c, unsigned tx, unsigned ty, unsigned ti, cats_j2k_stats*stats)
+typedef struct {
+  unsigned tile_width, tile_height, block_width, block_height;
+  unsigned progression, color_transform;
+} cats_htj2k_options;
+
+static inline int cats_j2k__tile(cats_j2k__buf*out, const uint16_t*src, const cats_j2k_config*c, unsigned tx, unsigned ty, unsigned ti, cats_j2k_stats*stats, const cats_htj2k_options *ht)
 {
   unsigned w = c->width - tx, h = c->height - ty, depth = c->bits, levels = c->levels;
-  if (w > c->tile_size)w = c->tile_size;
-  if (h > c->tile_size)h = c->tile_size;
+  unsigned tw = ht ? ht->tile_width : c->tile_size, th = ht ? ht->tile_height : c->tile_size;
+  if (w > tw) w = tw;
+  if (h > th) h = th;
+  unsigned span = w > h ? w : h;
+  unsigned mct = ht ? ht->color_transform : c->channels >= 3;
   size_t n = (size_t)w * h, off = out->n;
   int32_t*planes = (int32_t*)malloc(n * c->channels * sizeof(*planes));
-  int32_t*tmp = (int32_t*)malloc(c->tile_size * sizeof(*tmp));
+  int32_t*tmp = (int32_t*)malloc(span * sizeof(*tmp));
   int rc = -1;
   double *fp = NULL,*ft = NULL;
   int32_t bias = (int32_t)(1u << (depth - 1));
@@ -562,9 +629,8 @@ static inline int cats_j2k__tile(cats_j2k__buf*out, const uint16_t*src, const ca
   for (unsigned y = 0; y < h; y++)for (unsigned x = 0; x < w; x++) {
       const uint16_t*p = src + ((size_t)(ty + y) * c->width + tx + x) * c->channels;
       size_t i = (size_t)y * w + x;
-      if (c->channels <= 2) {
-        planes[i] = (int32_t)p[0] - bias;
-        if (c->channels == 2)planes[n + i] = (int32_t)p[1] - bias;
+      if (!mct) {
+        for (unsigned k = 0; k < c->channels; k++) planes[k * n + i] = (int32_t)p[k] - bias;
       } else {
         int32_t r = p[0], g = p[1], b = p[2];
         planes[i] = (r + 2 * g + b) / 4 - bias;
@@ -575,14 +641,13 @@ static inline int cats_j2k__tile(cats_j2k__buf*out, const uint16_t*src, const ca
     }
   if (c->qstep_q8) {
     fp = (double*)malloc(n * c->channels * sizeof(*fp));
-    ft = (double*)malloc(c->tile_size * sizeof(*ft));
+    ft = (double*)malloc(span * sizeof(*ft));
     if (!fp || !ft)goto end;
     for (unsigned y = 0; y < h; y++)for (unsigned x = 0; x < w; x++) {
         const uint16_t*p = src + ((size_t)(ty + y) * c->width + tx + x) * c->channels;
         size_t i = (size_t)y * w + x;
-        if (c->channels <= 2) {
-          fp[i] = (double)p[0] - bias;
-          if (c->channels == 2)fp[n + i] = (double)p[1] - bias;
+        if (!mct) {
+          for (unsigned k = 0; k < c->channels; k++) fp[k * n + i] = (double)p[k] - bias;
         } else {
           double r = (double)p[0] - bias, g = (double)p[1] - bias, b = (double)p[2] - bias;
           fp[i] = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -593,14 +658,14 @@ static inline int cats_j2k__tile(cats_j2k__buf*out, const uint16_t*src, const ca
       }
     double step = cats_j2k__qstep(c->qstep_q8);
     for (unsigned k = 0; k < c->channels; k++) {
-      cats_j2k__dwt97(fp + k * n, w, h, levels, ft);
+      cats_j2k__dwt97(fp + k * n, w, h, levels, ht ? tx : 0, ht ? ty : 0, ft);
       for (size_t i = 0; i < n; i++) {
         double v = fp[k * n + i] / step;
         if (!(v >= -2147483647.0 && v <= 2147483647.0))goto end;
         planes[k * n + i] = (int32_t)v;
       }
     }
-  } else for (unsigned k = 0; k < c->channels; k++)cats_j2k__dwt(planes + k * n, w, h, levels, tmp);
+  } else for (unsigned k = 0; k < c->channels; k++)cats_j2k__dwt(planes + k * n, w, h, levels, ht ? tx : 0, ht ? ty : 0, tmp);
   cats_j2k__put(out, 0xff90, 2);
   cats_j2k__put(out, 10, 2);
   cats_j2k__put(out, ti, 2);
@@ -608,16 +673,21 @@ static inline int cats_j2k__tile(cats_j2k__buf*out, const uint16_t*src, const ca
   cats_j2k__put(out, 0, 1);
   cats_j2k__put(out, 1, 1);
   cats_j2k__put(out, 0xff93, 2);
-  unsigned ws[6], hs[6];
+  unsigned ws[6], hs[6], xs[6], ys[6];
   ws[0] = w;
   hs[0] = h;
+  xs[0] = ht ? tx : 0;
+  ys[0] = ht ? ty : 0;
   for (unsigned l = 1; l <= levels; l++) {
-    ws[l] = (ws[l - 1] + 1) / 2;
-    hs[l] = (hs[l - 1] + 1) / 2;
+    ws[l] = (ws[l - 1] + 1 - (xs[l - 1] & 1u)) / 2;
+    hs[l] = (hs[l - 1] + 1 - (ys[l - 1] & 1u)) / 2;
+    xs[l] = (xs[l - 1] + 1) / 2;
+    ys[l] = (ys[l - 1] + 1) / 2;
   }
   /* QCD + per-chroma QCC, four guard bits for bounded 5/3 coefficient growth. */
   for (unsigned res = 0; res <= levels; res++)for (unsigned k = 0; k < c->channels; k++) {
-      unsigned d = levels - res, mb = (c->qstep_q8 ? cats_j2k__qe(c) : depth + (c->channels >= 3 && k > 0 && k < 3)) + 3;
+      unsigned d = levels - res, mb = (c->qstep_q8 ? cats_j2k__qe(c) : depth + (mct && k > 0 && k < 3)) + 3;
+      if (ht && (!ws[d] || !hs[d])) continue;
       cats_j2k__band b[3];
       memset(b, 0, sizeof(b));
       unsigned nb = res ? 3 : 1;
@@ -644,7 +714,13 @@ static inline int cats_j2k__tile(cats_j2k__buf*out, const uint16_t*src, const ca
         b[2].orient = 3;
         b[2].mb = mb + 2;
       }
-      if (cats_j2k__packet(out, planes + k * n, w, b, nb, c->discard, stats))goto end;
+      if (ht) for (unsigned j = 0; j < nb; j++) {
+        unsigned x = !res ? xs[d] : (b[j].orient & 1) ? xs[d] / 2 : xs[d + 1];
+        unsigned y = !res ? ys[d] : (b[j].orient & 2) ? ys[d] / 2 : ys[d + 1];
+        b[j].phase_x = x & (ht->block_width - 1);
+        b[j].phase_y = y & (ht->block_height - 1);
+      }
+      if (cats_j2k__packet(out, planes + k * n, w, b, nb, c->discard, stats, ht != NULL, ht ? ht->block_width : 64, ht ? ht->block_height : 64))goto end;
     }
   if (out->bad || out->n - off > UINT32_MAX)goto end;
   cats_j2k__patch(out, off + 6, (uint32_t)(out->n - off));
@@ -684,10 +760,19 @@ static inline void cats_j2k__quant(cats_j2k__buf*b, const cats_j2k_config*c, uns
   }
 }
 /* Returns malloc-owned codestream; output and stats unchanged on error. */
-static inline int cats_j2k_encode(const uint16_t*src, size_t samples, const cats_j2k_config*c, uint8_t**output, size_t*bytes, cats_j2k_stats*stats)
+static inline int cats_j2k__encode(const uint16_t*src, size_t samples, const cats_j2k_config*c, uint8_t**output, size_t*bytes, cats_j2k_stats*stats, const cats_htj2k_options *ht)
 {
   size_t n = cats_j2k_image_samples(c);
   if (!n || n != samples || !src || !output || !bytes)return -1;
+  unsigned tw = ht ? ht->tile_width : c->tile_size, th = ht ? ht->tile_height : c->tile_size;
+  unsigned mct = ht ? ht->color_transform : c->channels >= 3;
+  if (ht) {
+    unsigned bw = ht->block_width, bh = ht->block_height;
+    if (!tw || !th || tw > 16384 || th > 16384 ||
+        bw < 4 || bh < 4 || bw > 64 || bh > 64 || (bw & (bw - 1)) || (bh & (bh - 1)) ||
+        ht->progression > 2 || mct > 1 || (mct && c->channels < 3) ||
+        (uint64_t)((c->width + tw - 1) / tw) * ((c->height + th - 1) / th) > 65535) return -1;
+  }
   unsigned max = (1u << c->bits) -1;
   for (size_t i = 0; i < n; i++)if (src[i] > max)return -1;
   cats_j2k__buf b = {NULL, 0, 0, 0};
@@ -695,13 +780,13 @@ static inline int cats_j2k_encode(const uint16_t*src, size_t samples, const cats
   cats_j2k__put(&b, 0xff4f, 2);
   cats_j2k__put(&b, 0xff51, 2);
   cats_j2k__put(&b, 38 + 3 * c->channels, 2);
-  cats_j2k__put(&b, 0, 2);
+  cats_j2k__put(&b, ht ? 0x4000 : 0, 2);
   cats_j2k__put(&b, c->width, 4);
   cats_j2k__put(&b, c->height, 4);
   cats_j2k__put(&b, 0, 4);
   cats_j2k__put(&b, 0, 4);
-  cats_j2k__put(&b, c->tile_size, 4);
-  cats_j2k__put(&b, c->tile_size, 4);
+  cats_j2k__put(&b, tw, 4);
+  cats_j2k__put(&b, th, 4);
   cats_j2k__put(&b, 0, 4);
   cats_j2k__put(&b, 0, 4);
   cats_j2k__put(&b, c->channels, 2);
@@ -710,21 +795,29 @@ static inline int cats_j2k_encode(const uint16_t*src, size_t samples, const cats
     cats_j2k__put(&b, 1, 1);
     cats_j2k__put(&b, 1, 1);
   }
+  if (ht) {
+    unsigned max_bits = (c->qstep_q8 ? cats_j2k__qe(c) : c->bits + mct) + 3 + (c->levels ? 2 : 0);
+    unsigned bp = max_bits <= 8 ? 0 : max_bits < 28 ? max_bits - 8 : 13 + (max_bits >> 2);
+    cats_j2k__put(&b, 0xff50, 2);
+    cats_j2k__put(&b, 8, 2);
+    cats_j2k__put(&b, 0x00020000, 4);
+    cats_j2k__put(&b, (c->qstep_q8 ? 32 : 0) | bp, 2);
+  }
   cats_j2k__put(&b, 0xff52, 2);
   cats_j2k__put(&b, 12, 2);
   cats_j2k__put(&b, 0, 1);
-  cats_j2k__put(&b, 0, 1);
+  cats_j2k__put(&b, ht ? ht->progression : 0, 1);
   cats_j2k__put(&b, 1, 2);
-  cats_j2k__put(&b, c->channels >= 3, 1);
+  cats_j2k__put(&b, mct, 1);
   cats_j2k__put(&b, c->levels, 1);
-  cats_j2k__put(&b, 4, 1);
-  cats_j2k__put(&b, 4, 1);
-  cats_j2k__put(&b, 0, 1);
+  cats_j2k__put(&b, ht ? cats_j2k__log2(ht->block_width) - 2 : 4, 1);
+  cats_j2k__put(&b, ht ? cats_j2k__log2(ht->block_height) - 2 : 4, 1);
+  cats_j2k__put(&b, ht ? 0x40 : 0, 1);
   cats_j2k__put(&b, c->qstep_q8 ? 0 : 1, 1);
   cats_j2k__quant(&b, c, 0);
-  if (!c->qstep_q8 && c->channels >= 3)for (unsigned k = 1; k < 3; k++)cats_j2k__quant(&b, c, k);
+  if (!c->qstep_q8 && mct)for (unsigned k = 1; k < 3; k++)cats_j2k__quant(&b, c, k);
   unsigned ti = 0;
-  for (unsigned y = 0; y < c->height; y += c->tile_size)for (unsigned x = 0; x < c->width; x += c->tile_size)if (cats_j2k__tile(&b, src, c, x, y, ti++, &st)) {
+  for (unsigned y = 0; y < c->height; y += th)for (unsigned x = 0; x < c->width; x += tw)if (cats_j2k__tile(&b, src, c, x, y, ti++, &st, ht)) {
         free(b.p);
         return -2;
       }
@@ -738,6 +831,19 @@ static inline int cats_j2k_encode(const uint16_t*src, size_t samples, const cats
   *bytes = b.n;
   if (stats) * stats = st;
   return 0;
+}
+static inline int cats_j2k_encode(const uint16_t *src, size_t samples, const cats_j2k_config *c,
+                                   uint8_t **output, size_t *bytes, cats_j2k_stats *stats)
+{
+  return cats_j2k__encode(src, samples, c, output, bytes, stats, NULL);
+}
+
+static inline int cats_htj2k_encode(const uint16_t *src, size_t samples, const cats_j2k_config *c,
+                                     const cats_htj2k_options *options, uint8_t **output,
+                                     size_t *bytes, cats_j2k_stats *stats)
+{
+  if (!options) return -1;
+  return cats_j2k__encode(src, samples, c, output, bytes, stats, options);
 }
 /* JP2 signature, File Type, JP2 Header (IHDR, enumerated color), Codestream. */
 static inline int cats_j2k_encode_jp2(const uint16_t*src, size_t samples, const cats_j2k_config*c, uint8_t**output, size_t*bytes, cats_j2k_stats*stats)
@@ -1097,7 +1203,7 @@ typedef struct {
 
 static inline int cats_j2k__read_packet_header(cats_j2k__packet_reader *r,
                                                cats_j2k__read_packet_band *b,
-                                               unsigned block_x, unsigned block_y)
+                                               unsigned block_x, unsigned block_y, unsigned ht)
 {
   if (b->band.x0 == b->band.x1 || b->band.y0 == b->band.y1) return 0;
   b->bx = b->band.x0 >> block_x;
@@ -1125,7 +1231,8 @@ static inline int cats_j2k__read_packet_header(cats_j2k__packet_reader *r,
         if (++length_bits > 31) goto done;
       }
       block->bytes = cats_j2k__packet_bits(r, length_bits);
-      if (r->bad || !block->bytes || block->passes > 3 * block->planes - 2) goto done;
+      if (r->bad || !block->bytes) goto done;
+      if (ht ? block->passes != 1 || block->bytes < 2 : block->passes > 3 * block->planes - 2) goto done;
     }
   }
   if (!r->bad) ret = 0;
@@ -1151,7 +1258,7 @@ static inline int cats_j2k__read_packet(const uint8_t **data, const uint8_t *end
   if (!r.bad && present) {
     for (unsigned i = 0; i < count; i++) {
       part[i].band = bands[i];
-      ret = cats_j2k__read_packet_header(&r, &part[i], block_x, block_y);
+      ret = cats_j2k__read_packet_header(&r, &part[i], block_x, block_y, style & 64);
       if (ret) goto done;
     }
   }
@@ -1178,10 +1285,13 @@ static inline int cats_j2k__read_packet(const uint8_t **data, const uint8_t *end
         if (x1 > b->band.x1) x1 = b->band.x1;
         if (y1 > b->band.y1) y1 = b->band.y1;
         size_t at = (size_t)(b->band.offset_y + y0 - b->band.y0) * pitch + b->band.offset_x + x0 - b->band.x0;
-        if (block->bytes > (size_t)(end - r.p) ||
-            cats_j2k__block_decode(r.p, block->bytes, block->planes, block->passes, style,
-                                   b->band.orient, plane + at, precision ? precision + at : NULL,
-                                   pitch, x1 - x0, y1 - y0)) goto done;
+        if (block->bytes > (size_t)(end - r.p)) goto done;
+        uint8_t *levels = precision ? precision + at : NULL;
+        int rc = style & 64 ?
+          cats_ht_decode(r.p, block->bytes, plane + at, levels, pitch, x1 - x0, y1 - y0, block->planes - 1) :
+          cats_j2k__block_decode(r.p, block->bytes, block->planes, block->passes, style,
+                                 b->band.orient, plane + at, levels, pitch, x1 - x0, y1 - y0);
+        if (rc) goto done;
         r.p += block->bytes;
       }
     }
@@ -1212,8 +1322,8 @@ typedef struct {
 
 static inline int cats_j2k__read_coding(cats_j2k__coding *c, const uint8_t *p, size_t bytes)
 {
-  if (bytes < 10 || (p[0] & ~7u) || p[1] > 1 || cats_j2k__be16(p + 2) != 1 ||
-      p[4] > 1 || p[5] > 15 || p[6] > 4 || p[7] > 4 || (p[8] & ~34u) || p[9] > 1 ||
+  if (bytes < 10 || (p[0] & ~7u) || p[1] > 2 || cats_j2k__be16(p + 2) != 1 ||
+      p[4] > 1 || p[5] > 15 || p[6] > 4 || p[7] > 4 || (p[8] & ~98u) || p[9] > 1 ||
       bytes != 10 + ((p[0] & 1) ? 1u + p[5] : 0)) return -1;
   c->flags = p[0];
   c->progression = p[1];
@@ -1376,6 +1486,9 @@ static inline int cats_j2k__read_tile(const uint8_t *data, const uint8_t *end,
   double *real = mode->transform ? NULL : (double*)calloc(count * q->channels, sizeof(*real));
   double *line = mode->transform ? NULL : (double*)malloc(span * sizeof(*line));
   uint8_t *precision = mode->transform ? NULL : (uint8_t*)calloc(count * q->channels, 1);
+  uint32_t limit = (1u << q->depth[0]) - 1;
+  int64_t bias = INT64_C(1) << (q->depth[0] - 1);
+  unsigned pitch = q->x1 - q->x0;
   int ret = -2;
   if (!plane || !tmp || (!mode->transform && (!real || !line || !precision))) goto done;
   ret = -1;
@@ -1445,9 +1558,6 @@ static inline int cats_j2k__read_tile(const uint8_t *data, const uint8_t *end,
     if (real) cats_j2k__idwt97(real + ch * count, area, mode->levels, line);
     else if (cats_j2k__idwt(plane + ch * count, area, mode->levels, tmp)) goto done;
   }
-  uint32_t limit = (1u << q->depth[0]) - 1;
-  int64_t bias = INT64_C(1) << (q->depth[0] - 1);
-  unsigned pitch = q->x1 - q->x0;
   for (unsigned y = 0; y < height; y++) {
     for (unsigned x = 0; x < width; x++) {
       size_t i = (size_t)y * width + x;
@@ -1509,8 +1619,9 @@ static inline int cats_j2k__segment(cats_j2k__picture *q, unsigned marker, const
     case 0xff5f: /* POC */
     case 0xff60: /* PPM */
     case 0xff61: /* PPT */
-    case 0xff50: /* CAP */
       return -1;
+    case 0xff50: /* CAP */
+      return !tile && bytes == 6 && cats_j2k__be32(p) == 0x00020000 ? 0 : -1;
     default:
       return 0;
   }

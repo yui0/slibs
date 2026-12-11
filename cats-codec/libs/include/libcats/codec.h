@@ -26,6 +26,22 @@ extern "C" {
 #include "codecs.def"
 #undef CATS_CODEC
 
+/* Constant-rate, intra HEVC from the first HEVC track in an MP4 file. */
+int cats_shared_hevc_mov_decode(const uint8_t *src, size_t n, cats_video *out);
+
+/* Animated AVIF (avis): all frames as one contiguous RGBA8 block of count*width*height*4 bytes plus a per-frame
+ * delay in milliseconds. Release both with cats_free. */
+int cats_shared_avif_anim_decode(const uint8_t *src, size_t n, unsigned *width, unsigned *height, unsigned *count,
+                                 uint8_t **rgba, unsigned **delay_ms);
+
+/* Animated JPEG XL: the callback receives an owned-by-decoder image, a millisecond delay and the loop count.
+ * The image is valid until the callback returns. Still images return CATS_ERR_FORMAT. */
+int cats_shared_jxl_anim_decode(const uint8_t *src, size_t n,
+                                 int (*frame)(void *, const cats_image *, unsigned, unsigned), void *user);
+
+/* Returns the embedded profile for the original sample encoding. Free it with cats_free. */
+int cats_shared_jxl_read_icc(const uint8_t *src, size_t n, uint8_t **icc, size_t *icc_size, int *xyb);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: vpx
+Description: WebM Project VPx codec implementation (CATS)
+Version: 1.15.0
+Libs: -L${libdir} -lvpx
+Libs.private: -lm
+Cflags: -I${includedir}

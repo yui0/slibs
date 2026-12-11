@@ -1,0 +1,6 @@
+GdkPixbuf-2.0.gir is the introspection description of the gdk-pixbuf 2.x API
+(data file; it carries gdk-pixbuf's own LGPL-2.1-or-later terms, it is not
+linked into or compiled with the MPL-2.0 code).  The RPM compiles it with
+g-ir-compiler into GdkPixbuf-2.0.typelib so that PyGObject, gjs, etc. keep
+working on top of the cats libgdk_pixbuf-2.0.so.0 (all 109 C symbols it names
+are exported there).

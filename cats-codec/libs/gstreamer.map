@@ -8,6 +8,11 @@
  * SPDX-License-Identifier: MPL-2.0
  */
 {
-  global: gst_*; _gst_message_type; _gst_mini_object_type;
+  global:
+    gst_*;
+    _gst_message_type; _gst_mini_object_type; _gst_structure_type;
+    _gst_date_time_type; _gst_tag_list_type; _gst_value_list_type;
+    _gst_buffer_type; _gst_memory_type; _gst_caps_type; _gst_sample_type;
+    _gst_context_type; _gst_toc_type; _gst_event_type;
   local: *;
 };

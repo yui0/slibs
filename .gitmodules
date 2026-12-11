@@ -1,0 +1,6 @@
+[submodule "cats-codec/luna-ui"]
+	path = cats-codec/luna-ui
+	url = https://github.com/Berry-OS/luna-ui.git
+[submodule "cats-codec/third_party/luna-ui"]
+	path = cats-codec/third_party/luna-ui
+	url = https://github.com/Berry-OS/luna-ui.git

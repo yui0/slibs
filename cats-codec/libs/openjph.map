@@ -1,0 +1,10 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+{
+  global:
+    _ZN4ojph*;
+    _ZNK4ojph*;
+    _ZTIN4ojph*;
+    _ZTSN4ojph*;
+    _ZTVN4ojph*;
+  local: *;
+};

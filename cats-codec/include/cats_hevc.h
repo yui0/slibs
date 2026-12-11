@@ -12260,15 +12260,7 @@ static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t
 #ifndef CATS_HEVC_API_V1
 #define CATS_HEVC_API_V1
 
-static inline int cats_hevc_video_decode(const uint8_t *src, size_t n, cats_video *out)
-{
-  (void)src;
-  (void)n;
-  if (out) {
-    memset(out, 0, sizeof *out);
-  }
-  return CATS_ERR_UNSUPPORTED;
-}
+static inline int cats_hevc_video_decode(const uint8_t *src, size_t n, cats_video *out);
 
 static inline int cats_hevc_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
@@ -12281,3 +12273,2116 @@ static inline int cats_hevc_video_encode(const cats_video *in, const cats_option
 #endif /* CATS_HEVC_API_V1 */
 
 /* ==== cats common API (end) ==== */
+
+#ifndef CATS_HEVC_DECODER_V1
+#define CATS_HEVC_DECODER_V1
+/* ==== HEVC decoder (begin) ====
+ * Intra pictures of Main, Main 10, Main Still Picture and the 4:0:0 / 4:2:2 / 4:4:4 Range Extensions
+ * profiles (the coding used by HEIC stills). P/B slices are rejected with CATS_HEVC_DEC_UNSUPPORTED.
+ * ITU-T H.265 clauses 7, 8.4, 8.6, 8.7 and 9.3. */
+#define CATS_HEVC_DEC_OK 0
+#define CATS_HEVC_DEC_ERROR (-1)
+#define CATS_HEVC_DEC_UNSUPPORTED (-2)
+#define CATS_HEVC_DEC_NOMEM (-3)
+
+typedef struct { const uint8_t *p; size_t n, pos; int err; } chd_br;
+
+static inline unsigned chd_u(chd_br *b, unsigned n)
+{
+  unsigned v = 0;
+  while (n--) {
+    size_t byte = b->pos >> 3;
+    if (byte >= b->n) { b->err = 1; return 0; }
+    v = (v << 1) | ((b->p[byte] >> (7 - (b->pos & 7))) & 1u);
+    b->pos++;
+  }
+  return v;
+}
+static inline unsigned chd_ue(chd_br *b)
+{
+  unsigned z = 0, v;
+  while (!chd_u(b, 1)) { if (b->err || ++z >= 32) { b->err = 1; return 0; } }
+  if (!z) return 0;
+  v = chd_u(b, z);
+  return ((1u << z) - 1) + v;
+}
+static inline int chd_se(chd_br *b)
+{
+  unsigned k = chd_ue(b);
+  return (k & 1) ? (int)((k + 1) >> 1) : -(int)(k >> 1);
+}
+static inline unsigned chd_ceil_log2(unsigned v) { unsigned n = 0; while ((1u << n) < v) n++; return n; }
+
+typedef struct {
+  unsigned n_neg, n_pos;
+  int dpoc_s0[16], dpoc_s1[16];
+  unsigned used_s0[16], used_s1[16];
+} chd_rps;
+
+typedef struct {
+  int valid;
+  unsigned id, chroma_format_idc, separate_colour_plane, ChromaArrayType, width, height;
+  unsigned crop_l, crop_r, crop_t, crop_b;
+  unsigned bd_y, bd_c, log2_max_poc_lsb;
+  unsigned log2_min_cb, log2_ctb, log2_min_tb, log2_max_tb, max_th_depth_inter, max_th_depth_intra;
+  unsigned scaling_list_enabled, sps_scaling_list_present, amp, sao, pcm, pcm_bd_y, pcm_bd_c, log2_min_pcm, log2_max_pcm, pcm_lf_disabled;
+  unsigned num_st_rps, long_term_present, num_lt_sps, temporal_mvp, strong_intra;
+  chd_rps st_rps[65];
+  unsigned ts_rotation, ts_context, implicit_rdpcm, explicit_rdpcm, extended_precision, intra_smoothing_disabled;
+  unsigned high_precision_offsets, persistent_rice, cabac_bypass_alignment;
+  unsigned vui_full_range, vui_matrix, vui_colour_present;
+  unsigned vui_time_scale;
+  uint64_t vui_frame_ticks;
+  uint8_t sl[4][6][64]; uint8_t sl_dc[2][6]; /* scaling lists: [sizeId][matrixId][coef], dc for 16x16 and 32x32 */
+} chd_sps;
+
+typedef struct {
+  int valid;
+  unsigned id, sps_id, dependent_slices, output_flag_present, num_extra_bits, sign_hiding, cabac_init_present;
+  int init_qp;
+  unsigned constrained_intra, transform_skip, cu_qp_delta, diff_cu_qp_delta_depth;
+  int cb_qp_offset, cr_qp_offset;
+  unsigned slice_chroma_qp_offsets_present, weighted_pred, weighted_bipred, transquant_bypass;
+  unsigned tiles, wpp, num_tile_cols, num_tile_rows, uniform_spacing;
+  unsigned col_w[64], row_h[64];
+  unsigned lf_across_tiles, lf_across_slices, deblocking_control, deblocking_override, deblocking_disabled;
+  int beta_offset_div2, tc_offset_div2;
+  unsigned scaling_list_present, lists_modification, log2_parallel_merge, slice_header_ext;
+  unsigned log2_max_ts_size, cross_component_pred, chroma_qp_offset_list, diff_cu_chroma_qp_offset_depth, chroma_qp_offset_list_len;
+  int cb_qp_offset_list[6], cr_qp_offset_list[6];
+  unsigned log2_sao_offset_scale_luma, log2_sao_offset_scale_chroma;
+  uint8_t sl[4][6][64]; uint8_t sl_dc[2][6];
+} chd_pps;
+
+/* Remove emulation prevention bytes; returns the RBSP length. */
+static size_t chd_unescape(const uint8_t *src, size_t n, uint8_t *dst)
+{
+  size_t i, o = 0;
+  unsigned zeros = 0;
+  for (i = 0; i < n; i++) {
+    if (zeros >= 2 && src[i] == 3) { zeros = 0; continue; }
+    dst[o++] = src[i];
+    zeros = src[i] == 0 ? zeros + 1 : 0;
+  }
+  return o;
+}
+
+static void chd_profile_tier_level(chd_br *b, unsigned max_sub_layers_minus1)
+{
+  unsigned i, sp[8], sl[8];
+  chd_u(b, 8); chd_u(b, 32); chd_u(b, 32); chd_u(b, 16); /* profile space..flags (8+32+4+43+1 bits) */
+  chd_u(b, 8); /* general_level_idc */
+  for (i = 0; i < max_sub_layers_minus1; i++) { sp[i] = chd_u(b, 1); sl[i] = chd_u(b, 1); }
+  if (max_sub_layers_minus1 > 0) for (i = max_sub_layers_minus1; i < 8; i++) chd_u(b, 2);
+  for (i = 0; i < max_sub_layers_minus1; i++) {
+    if (sp[i]) { chd_u(b, 32); chd_u(b, 32); chd_u(b, 24); }
+    if (sl[i]) chd_u(b, 8);
+  }
+}
+
+static void chd_sub_layer_hrd(chd_br *b, unsigned cpb_cnt, unsigned sub_pic)
+{
+  unsigned i;
+  for (i = 0; i < cpb_cnt; i++) {
+    chd_ue(b); chd_ue(b);
+    if (sub_pic) { chd_ue(b); chd_ue(b); }
+    chd_u(b, 1);
+  }
+}
+
+static void chd_hrd(chd_br *b, unsigned common, unsigned max_sub_layers_minus1)
+{
+  unsigned nal = 0, vcl = 0, sub_pic = 0, i;
+  if (common) {
+    nal = chd_u(b, 1); vcl = chd_u(b, 1);
+    if (nal || vcl) {
+      sub_pic = chd_u(b, 1);
+      if (sub_pic) { chd_u(b, 8); chd_u(b, 5); chd_u(b, 1); chd_u(b, 5); }
+      chd_u(b, 4); chd_u(b, 4);
+      if (sub_pic) chd_u(b, 4);
+      chd_u(b, 5); chd_u(b, 5); chd_u(b, 5);
+    }
+  }
+  for (i = 0; i <= max_sub_layers_minus1 && !b->err; i++) {
+    unsigned fixed_general = chd_u(b, 1), fixed_cvs = 1, low_delay = 0, cpb_cnt = 1;
+    if (!fixed_general) fixed_cvs = chd_u(b, 1);
+    if (fixed_cvs) chd_ue(b); else low_delay = chd_u(b, 1);
+    if (!low_delay) cpb_cnt = chd_ue(b) + 1;
+    if (cpb_cnt > 32) { b->err = 1; return; }
+    if (nal) chd_sub_layer_hrd(b, cpb_cnt, sub_pic);
+    if (vcl) chd_sub_layer_hrd(b, cpb_cnt, sub_pic);
+  }
+}
+
+static void chd_vui(chd_br *b, chd_sps *s, unsigned max_sub_layers_minus1)
+{
+  if (chd_u(b, 1)) { if (chd_u(b, 8) == 255) { chd_u(b, 16); chd_u(b, 16); } }
+  if (chd_u(b, 1)) chd_u(b, 1);
+  if (chd_u(b, 1)) {
+    chd_u(b, 3); s->vui_full_range = chd_u(b, 1);
+    if (chd_u(b, 1)) { chd_u(b, 8); chd_u(b, 8); s->vui_matrix = chd_u(b, 8); s->vui_colour_present = 1; }
+  }
+  if (chd_u(b, 1)) { chd_ue(b); chd_ue(b); }
+  chd_u(b, 1); chd_u(b, 1); chd_u(b, 1);
+  if (chd_u(b, 1)) { chd_ue(b); chd_ue(b); chd_ue(b); chd_ue(b); }
+  if (chd_u(b, 1)) {
+    s->vui_frame_ticks = chd_u(b, 32);
+    s->vui_time_scale = chd_u(b, 32);
+    if (chd_u(b, 1)) s->vui_frame_ticks *= 1 + (uint64_t)chd_ue(b);
+    if (chd_u(b, 1)) chd_hrd(b, 1, max_sub_layers_minus1);
+  }
+  if (chd_u(b, 1)) { chd_u(b, 1); chd_u(b, 1); chd_u(b, 1); chd_ue(b); chd_ue(b); chd_ue(b); chd_ue(b); chd_ue(b); }
+}
+
+/* st_ref_pic_set(idx), 7.3.7 / 7.4.8 */
+static int chd_st_rps(chd_br *b, chd_rps *sets, unsigned idx, unsigned num_sets)
+{
+  chd_rps *r = &sets[idx];
+  unsigned inter = idx != 0 ? chd_u(b, 1) : 0, i;
+  memset(r, 0, sizeof *r);
+  if (inter) {
+    unsigned delta_idx = 1, sign, abs_d, used[33], use_delta[33];
+    int delta_rps, ref_i;
+    const chd_rps *ref;
+    unsigned nref, j;
+    if (idx == num_sets) delta_idx = chd_ue(b) + 1;
+    if (!delta_idx || delta_idx > idx) return -1;
+    ref_i = (int)(idx - delta_idx); ref = &sets[ref_i];
+    sign = chd_u(b, 1); abs_d = chd_ue(b) + 1;
+    if (!abs_d || abs_d > 32768) return -1;
+    delta_rps = (int)(1 - 2 * (int)sign) * (int)abs_d;
+    nref = ref->n_neg + ref->n_pos;
+    for (j = 0; j <= nref; j++) {
+      used[j] = chd_u(b, 1); use_delta[j] = 1;
+      if (!used[j]) use_delta[j] = chd_u(b, 1);
+    }
+    if (b->err) return -1;
+    /* derive (7-61, 7-62) */
+    i = 0;
+    for (j = ref->n_pos; j-- > 0;) {
+      int dpoc = ref->dpoc_s1[j] + delta_rps;
+      if (dpoc < 0 && use_delta[ref->n_neg + j] && i < 16) { r->dpoc_s0[i] = dpoc; r->used_s0[i++] = used[ref->n_neg + j]; }
+    }
+    if (delta_rps < 0 && use_delta[nref] && i < 16) { r->dpoc_s0[i] = delta_rps; r->used_s0[i++] = used[nref]; }
+    for (j = 0; j < ref->n_neg; j++) {
+      int dpoc = ref->dpoc_s0[j] + delta_rps;
+      if (dpoc < 0 && use_delta[j] && i < 16) { r->dpoc_s0[i] = dpoc; r->used_s0[i++] = used[j]; }
+    }
+    r->n_neg = i; i = 0;
+    for (j = ref->n_neg; j-- > 0;) {
+      int dpoc = ref->dpoc_s0[j] + delta_rps;
+      if (dpoc > 0 && use_delta[j] && i < 16) { r->dpoc_s1[i] = dpoc; r->used_s1[i++] = used[j]; }
+    }
+    if (delta_rps > 0 && use_delta[nref] && i < 16) { r->dpoc_s1[i] = delta_rps; r->used_s1[i++] = used[nref]; }
+    for (j = 0; j < ref->n_pos; j++) {
+      int dpoc = ref->dpoc_s1[j] + delta_rps;
+      if (dpoc > 0 && use_delta[ref->n_neg + j] && i < 16) { r->dpoc_s1[i] = dpoc; r->used_s1[i++] = used[ref->n_neg + j]; }
+    }
+    r->n_pos = i;
+  } else {
+    int prev = 0;
+    r->n_neg = chd_ue(b); r->n_pos = chd_ue(b);
+    if (r->n_neg > 16 || r->n_pos > 16) return -1;
+    for (i = 0; i < r->n_neg; i++) {
+      unsigned delta = chd_ue(b);
+      if (delta >= 32768) return -1;
+      prev -= (int)delta + 1;
+      r->dpoc_s0[i] = prev; r->used_s0[i] = chd_u(b, 1);
+    }
+    prev = 0;
+    for (i = 0; i < r->n_pos; i++) {
+      unsigned delta = chd_ue(b);
+      if (delta >= 32768) return -1;
+      prev += (int)delta + 1;
+      r->dpoc_s1[i] = prev; r->used_s1[i] = chd_u(b, 1);
+    }
+  }
+  return b->err ? -1 : 0;
+}
+
+/* scaling_list_data(): lists are stored as coefficient values in diagonal scan order */
+static const uint8_t chd_sl_default_intra[64] = {
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18, 17, 18, 18, 17, 18, 21, 19, 20, 21, 20, 19, 21, 24, 22, 22, 24,
+  24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35, 35, 31, 29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115
+};
+static const uint8_t chd_sl_default_inter[64] = {
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 20, 20, 20, 20, 20, 20, 20, 24, 24, 24, 24,
+  24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28, 28, 28, 28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91
+};
+
+static void chd_sl_set_default(uint8_t sl[4][6][64], uint8_t dc[2][6])
+{
+  unsigned s, m, i;
+  for (s = 0; s < 4; s++)
+    for (m = 0; m < 6; m++)
+      for (i = 0; i < 64; i++) sl[s][m][i] = s == 0 ? 16 : (m < 3 ? chd_sl_default_intra[i] : chd_sl_default_inter[i]);
+  for (s = 0; s < 2; s++) for (m = 0; m < 6; m++) dc[s][m] = 16;
+}
+
+static int chd_scaling_list_data(chd_br *b, uint8_t sl[4][6][64], uint8_t dc[2][6])
+{
+  unsigned size_id, matrix_id;
+  for (size_id = 0; size_id < 4; size_id++)
+    for (matrix_id = 0; matrix_id < 6; matrix_id += (size_id == 3) ? 3 : 1) {
+      unsigned n = size_id == 0 ? 16 : 64, i;
+      if (!chd_u(b, 1)) {
+        unsigned delta = chd_ue(b);
+        if (size_id == 3) delta *= 3;
+        if (delta > matrix_id) return -1;
+        if (delta == 0) {
+          for (i = 0; i < 64; i++) sl[size_id][matrix_id][i] = size_id == 0 ? 16 : (matrix_id < 3 ? chd_sl_default_intra[i] : chd_sl_default_inter[i]);
+          if (size_id > 1) dc[size_id - 2][matrix_id] = 16;
+        } else {
+          memcpy(sl[size_id][matrix_id], sl[size_id][matrix_id - delta], 64);
+          if (size_id > 1) dc[size_id - 2][matrix_id] = dc[size_id - 2][matrix_id - delta];
+        }
+      } else {
+        int next = 8;
+        if (size_id > 1) { next = chd_se(b) + 8; dc[size_id - 2][matrix_id] = (uint8_t)next; }
+        for (i = 0; i < n; i++) { next = (next + chd_se(b) + 256) & 255; sl[size_id][matrix_id][i] = (uint8_t)next; }
+      }
+      if (b->err) return -1;
+    }
+  /* 32x32 chroma matrices (RExt 4:4:4) are copies of the 16x16 ones, 7.3.4 */
+  for (matrix_id = 1; matrix_id < 6; matrix_id++)
+    if (matrix_id % 3) { memcpy(sl[3][matrix_id], sl[2][matrix_id], 64); dc[1][matrix_id] = dc[0][matrix_id]; }
+  return 0;
+}
+
+static int chd_parse_sps(const uint8_t *rbsp, size_t n, chd_sps *s)
+{
+  chd_br b = {rbsp, n, 0, 0};
+  unsigned max_sub, i, sub_info;
+  memset(s, 0, sizeof *s);
+  chd_u(&b, 4); max_sub = chd_u(&b, 3); chd_u(&b, 1);
+  chd_profile_tier_level(&b, max_sub);
+  s->id = chd_ue(&b);
+  s->chroma_format_idc = chd_ue(&b);
+  if (s->chroma_format_idc > 3) return -1;
+  if (s->chroma_format_idc == 3) s->separate_colour_plane = chd_u(&b, 1);
+  s->ChromaArrayType = s->separate_colour_plane ? 0 : s->chroma_format_idc;
+  s->width = chd_ue(&b); s->height = chd_ue(&b);
+  if (!s->width || !s->height || s->width > 16384 || s->height > 16384 ||
+      (uint64_t)s->width * s->height > (UINT64_C(1) << 26)) return -1;
+  if (chd_u(&b, 1)) {
+    unsigned subw = (s->chroma_format_idc == 1 || s->chroma_format_idc == 2) ? 2 : 1, subh = s->chroma_format_idc == 1 ? 2 : 1;
+    unsigned l = chd_ue(&b), r = chd_ue(&b), t = chd_ue(&b), bottom = chd_ue(&b);
+    if (l > s->width / subw || r > s->width / subw || t > s->height / subh || bottom > s->height / subh) return -1;
+    s->crop_l = l * subw; s->crop_r = r * subw; s->crop_t = t * subh; s->crop_b = bottom * subh;
+  }
+  if (s->crop_l >= s->width || s->crop_r >= s->width - s->crop_l ||
+      s->crop_t >= s->height || s->crop_b >= s->height - s->crop_t) return -1;
+  s->bd_y = chd_ue(&b) + 8; s->bd_c = chd_ue(&b) + 8;
+  s->log2_max_poc_lsb = chd_ue(&b) + 4;
+  if (s->log2_max_poc_lsb < 4 || s->log2_max_poc_lsb > 16) return -1;
+  sub_info = chd_u(&b, 1);
+  for (i = sub_info ? 0 : max_sub; i <= max_sub; i++) { chd_ue(&b); chd_ue(&b); chd_ue(&b); }
+  s->log2_min_cb = chd_ue(&b) + 3; s->log2_ctb = s->log2_min_cb + chd_ue(&b);
+  s->log2_min_tb = chd_ue(&b) + 2; s->log2_max_tb = s->log2_min_tb + chd_ue(&b);
+  if (s->log2_min_cb < 3 || s->log2_min_cb > s->log2_ctb || s->log2_ctb > 6 ||
+      s->log2_min_tb < 2 || s->log2_max_tb < s->log2_min_tb || s->log2_max_tb > 5 ||
+      s->bd_y < 8 || s->bd_c < 8) return -1;
+  s->max_th_depth_inter = chd_ue(&b); s->max_th_depth_intra = chd_ue(&b);
+  chd_sl_set_default(s->sl, s->sl_dc);
+  s->scaling_list_enabled = chd_u(&b, 1);
+  if (s->scaling_list_enabled) {
+    s->sps_scaling_list_present = chd_u(&b, 1);
+    if (s->sps_scaling_list_present && chd_scaling_list_data(&b, s->sl, s->sl_dc)) return -1;
+  }
+  s->amp = chd_u(&b, 1); s->sao = chd_u(&b, 1);
+  s->pcm = chd_u(&b, 1);
+  if (s->pcm) {
+    s->pcm_bd_y = chd_u(&b, 4) + 1; s->pcm_bd_c = chd_u(&b, 4) + 1;
+    s->log2_min_pcm = chd_ue(&b) + 3; s->log2_max_pcm = s->log2_min_pcm + chd_ue(&b);
+    s->pcm_lf_disabled = chd_u(&b, 1);
+  }
+  s->num_st_rps = chd_ue(&b);
+  if (s->num_st_rps > 64) return -1;
+  for (i = 0; i < s->num_st_rps; i++) if (chd_st_rps(&b, s->st_rps, i, s->num_st_rps)) return -1;
+  s->long_term_present = chd_u(&b, 1);
+  if (s->long_term_present) {
+    s->num_lt_sps = chd_ue(&b);
+    if (s->num_lt_sps > 32) return -1;
+    for (i = 0; i < s->num_lt_sps; i++) { chd_u(&b, s->log2_max_poc_lsb); chd_u(&b, 1); }
+  }
+  s->temporal_mvp = chd_u(&b, 1); s->strong_intra = chd_u(&b, 1);
+  if (chd_u(&b, 1)) chd_vui(&b, s, max_sub);
+  if (chd_u(&b, 1)) {
+    unsigned range = chd_u(&b, 1);
+    chd_u(&b, 7);
+    if (range) {
+      s->ts_rotation = chd_u(&b, 1); s->ts_context = chd_u(&b, 1); s->implicit_rdpcm = chd_u(&b, 1); s->explicit_rdpcm = chd_u(&b, 1);
+      s->extended_precision = chd_u(&b, 1); s->intra_smoothing_disabled = chd_u(&b, 1); s->high_precision_offsets = chd_u(&b, 1);
+      s->persistent_rice = chd_u(&b, 1); s->cabac_bypass_alignment = chd_u(&b, 1);
+    }
+  }
+  if (b.err) return -1;
+  if (s->log2_ctb < 4 || s->log2_ctb > 6 || s->log2_max_tb > 5 || s->log2_min_tb >= s->log2_min_cb || s->bd_y > 16 || s->bd_c > 16 ||
+      !s->width || !s->height || s->width > 16384 || s->height > 16384) return -1;
+  s->valid = 1;
+  return 0;
+}
+
+static int chd_parse_pps(const uint8_t *rbsp, size_t n, const chd_sps *spss, chd_pps *p)
+{
+  chd_br b = {rbsp, n, 0, 0};
+  unsigned i;
+  memset(p, 0, sizeof *p);
+  p->id = chd_ue(&b); p->sps_id = chd_ue(&b);
+  if (p->id > 63 || p->sps_id > 15) return -1;
+  p->dependent_slices = chd_u(&b, 1); p->output_flag_present = chd_u(&b, 1); p->num_extra_bits = chd_u(&b, 3);
+  p->sign_hiding = chd_u(&b, 1); p->cabac_init_present = chd_u(&b, 1);
+  chd_ue(&b); chd_ue(&b);
+  p->init_qp = chd_se(&b);
+  if (p->init_qp < -50 || p->init_qp > 25) return -1;
+  p->init_qp += 26;
+  p->constrained_intra = chd_u(&b, 1); p->transform_skip = chd_u(&b, 1);
+  p->cu_qp_delta = chd_u(&b, 1);
+  if (p->cu_qp_delta) p->diff_cu_qp_delta_depth = chd_ue(&b);
+  p->cb_qp_offset = chd_se(&b); p->cr_qp_offset = chd_se(&b);
+  p->slice_chroma_qp_offsets_present = chd_u(&b, 1);
+  p->weighted_pred = chd_u(&b, 1); p->weighted_bipred = chd_u(&b, 1);
+  p->transquant_bypass = chd_u(&b, 1);
+  p->tiles = chd_u(&b, 1); p->wpp = chd_u(&b, 1);
+  p->num_tile_cols = p->num_tile_rows = 1; p->uniform_spacing = 1; p->lf_across_tiles = 1;
+  if (p->tiles) {
+    p->num_tile_cols = chd_ue(&b) + 1; p->num_tile_rows = chd_ue(&b) + 1;
+    if (p->num_tile_cols > 64 || p->num_tile_rows > 64) return -1;
+    p->uniform_spacing = chd_u(&b, 1);
+    if (!p->uniform_spacing) {
+      for (i = 0; i + 1 < p->num_tile_cols; i++) p->col_w[i] = chd_ue(&b) + 1;
+      for (i = 0; i + 1 < p->num_tile_rows; i++) p->row_h[i] = chd_ue(&b) + 1;
+    }
+    p->lf_across_tiles = chd_u(&b, 1);
+  }
+  p->lf_across_slices = chd_u(&b, 1);
+  p->deblocking_control = chd_u(&b, 1);
+  if (p->deblocking_control) {
+    p->deblocking_override = chd_u(&b, 1); p->deblocking_disabled = chd_u(&b, 1);
+    if (!p->deblocking_disabled) { p->beta_offset_div2 = chd_se(&b); p->tc_offset_div2 = chd_se(&b); }
+  }
+  p->scaling_list_present = chd_u(&b, 1);
+  if (p->scaling_list_present) {
+    chd_sl_set_default(p->sl, p->sl_dc);
+    if (chd_scaling_list_data(&b, p->sl, p->sl_dc)) return -1;
+  }
+  p->lists_modification = chd_u(&b, 1); p->log2_parallel_merge = chd_ue(&b) + 2; p->slice_header_ext = chd_u(&b, 1);
+  p->log2_max_ts_size = 2;
+  if (chd_u(&b, 1)) {
+    unsigned range = chd_u(&b, 1);
+    chd_u(&b, 7);
+    if (range) {
+      if (p->transform_skip) p->log2_max_ts_size = chd_ue(&b) + 2;
+      p->cross_component_pred = chd_u(&b, 1);
+      p->chroma_qp_offset_list = chd_u(&b, 1);
+      if (p->chroma_qp_offset_list) {
+        p->diff_cu_chroma_qp_offset_depth = chd_ue(&b); p->chroma_qp_offset_list_len = chd_ue(&b) + 1;
+        if (p->chroma_qp_offset_list_len > 6) return -1;
+        for (i = 0; i < p->chroma_qp_offset_list_len; i++) { p->cb_qp_offset_list[i] = chd_se(&b); p->cr_qp_offset_list[i] = chd_se(&b); }
+      }
+      p->log2_sao_offset_scale_luma = chd_ue(&b); p->log2_sao_offset_scale_chroma = chd_ue(&b);
+    }
+  }
+  (void)spss;
+  if (p->cb_qp_offset < -12 || p->cb_qp_offset > 12 || p->cr_qp_offset < -12 || p->cr_qp_offset > 12 ||
+      p->beta_offset_div2 < -6 || p->beta_offset_div2 > 6 || p->tc_offset_div2 < -6 || p->tc_offset_div2 > 6 ||
+      p->log2_sao_offset_scale_luma > 6 || p->log2_sao_offset_scale_chroma > 6) return -1;
+  if (b.err) return -1;
+  p->valid = 1;
+  return 0;
+}
+
+typedef struct {
+  int valid, first_in_pic, dependent, type, pic_output, sao_luma, sao_chroma, qp_delta;
+  unsigned pps_id, address, nal_type;
+  int cb_off, cr_off, cu_chroma_qp_offset_enabled;
+  int deblock_disabled, beta_div2, tc_div2, lf_across_slices;
+  size_t data_pos; /* byte offset of slice data inside the unescaped NAL */
+  unsigned num_entry;
+} chd_slice;
+
+static int chd_parse_slice_header(chd_br *b, unsigned nal_type, const chd_sps *spss, const chd_pps *ppss,
+                                  const chd_slice *prev, chd_slice *s, const chd_sps **sps_out, const chd_pps **pps_out)
+{
+  const chd_pps *pps;
+  const chd_sps *sps;
+  unsigned i, ctbs;
+  memset(s, 0, sizeof *s);
+  s->nal_type = nal_type;
+  s->first_in_pic = chd_u(b, 1);
+  if (nal_type >= 16 && nal_type <= 23) chd_u(b, 1);
+  s->pps_id = chd_ue(b);
+  if (s->pps_id > 63 || !ppss[s->pps_id].valid) return -1;
+  pps = &ppss[s->pps_id];
+  if (!spss[pps->sps_id].valid) return -1;
+  sps = &spss[pps->sps_id];
+  ctbs = ((sps->width + (1u << sps->log2_ctb) - 1) >> sps->log2_ctb) * ((sps->height + (1u << sps->log2_ctb) - 1) >> sps->log2_ctb);
+  if (!s->first_in_pic) {
+    if (pps->dependent_slices) s->dependent = chd_u(b, 1);
+    s->address = chd_u(b, chd_ceil_log2(ctbs));
+    if (s->address >= ctbs) return -1;
+  }
+  if (s->dependent) {
+    unsigned a = s->address, f = s->first_in_pic, n = nal_type, id = s->pps_id;
+    if (!prev || !prev->valid) return -1;
+    *s = *prev;
+    s->address = a; s->first_in_pic = f; s->nal_type = n; s->pps_id = id; s->dependent = 1;
+  } else {
+    for (i = 0; i < pps->num_extra_bits; i++) chd_u(b, 1);
+    s->type = chd_ue(b);
+    if (s->type != 2) return CATS_HEVC_DEC_UNSUPPORTED;
+    s->pic_output = 1;
+    if (pps->output_flag_present) s->pic_output = chd_u(b, 1);
+    if (sps->separate_colour_plane) chd_u(b, 2);
+    if (nal_type != 19 && nal_type != 20) {
+      chd_u(b, sps->log2_max_poc_lsb);
+      if (!chd_u(b, 1)) { chd_rps tmp[1]; if (chd_st_rps(b, tmp, 0, 0)) return -1; }
+      else if (sps->num_st_rps > 1) chd_u(b, chd_ceil_log2(sps->num_st_rps));
+      if (sps->long_term_present) return CATS_HEVC_DEC_UNSUPPORTED;
+      if (sps->temporal_mvp) chd_u(b, 1);
+    }
+    if (sps->sao) { s->sao_luma = chd_u(b, 1); if (sps->ChromaArrayType) s->sao_chroma = chd_u(b, 1); }
+    s->qp_delta = chd_se(b);
+    if (pps->slice_chroma_qp_offsets_present) { s->cb_off = chd_se(b); s->cr_off = chd_se(b); }
+    if (pps->chroma_qp_offset_list) s->cu_chroma_qp_offset_enabled = chd_u(b, 1);
+    {
+      unsigned override = 0;
+      s->deblock_disabled = pps->deblocking_disabled; s->beta_div2 = pps->beta_offset_div2; s->tc_div2 = pps->tc_offset_div2;
+      if (pps->deblocking_override) override = chd_u(b, 1);
+      if (override) {
+        s->deblock_disabled = chd_u(b, 1);
+        if (!s->deblock_disabled) { s->beta_div2 = chd_se(b); s->tc_div2 = chd_se(b); }
+      }
+    }
+    s->lf_across_slices = pps->lf_across_slices;
+    if (pps->lf_across_slices && (s->sao_luma || s->sao_chroma || !s->deblock_disabled)) s->lf_across_slices = chd_u(b, 1);
+  }
+  if (pps->tiles || pps->wpp) {
+    s->num_entry = chd_ue(b);
+    if (s->num_entry) {
+      unsigned len = chd_ue(b) + 1;
+      if (len > 32 || s->num_entry > 1u << 20) return -1;
+      for (i = 0; i < s->num_entry; i++) chd_u(b, len);
+    }
+  }
+  if (pps->slice_header_ext) { unsigned n = chd_ue(b); while (n-- && !b->err) chd_u(b, 8); }
+  chd_u(b, 1);
+  while (b->pos & 7) chd_u(b, 1);
+  if (b->err || s->qp_delta < -128 || s->qp_delta > 128 ||
+      pps->init_qp + s->qp_delta < -6 * ((int)sps->bd_y - 8) || pps->init_qp + s->qp_delta > 51 ||
+      s->cb_off < -12 || s->cb_off > 12 || s->cr_off < -12 || s->cr_off > 12 ||
+      s->beta_div2 < -6 || s->beta_div2 > 6 || s->tc_div2 < -6 || s->tc_div2 > 6) return -1;
+  s->data_pos = b->pos >> 3;
+  s->valid = 1;
+  *sps_out = sps; *pps_out = pps;
+  return 0;
+}
+
+/* ---- CABAC ---- */
+enum {
+  CHD_C_SAO_MERGE = 0, CHD_C_SAO_TYPE = 1, CHD_C_SPLIT = 2, CHD_C_TQB = 5, CHD_C_PART = 6, CHD_C_PREV_INTRA = 7,
+  CHD_C_CHROMA_MODE = 8, CHD_C_QPD = 9, CHD_C_TSPLIT = 11, CHD_C_CBF_Y = 14, CHD_C_CBF_C = 16, CHD_C_TS = 21,
+  CHD_C_LAST_X = 23, CHD_C_LAST_Y = 41, CHD_C_CSBF = 59, CHD_C_SIG = 63, CHD_C_G1 = 107, CHD_C_G2 = 131,
+  CHD_C_CQP_FLAG = 137, CHD_C_CQP_IDX = 138, CHD_C_RES_SCALE = 139, CHD_C_RES_SIGN = 147, CHD_C_COUNT = 149
+};
+
+static const uint8_t chd_ctx_init_i[CHD_C_COUNT] = {
+  153, 200, 139, 141, 157, 154, 184, 184, 63, 154, 154, 224, 167, 122, 111, 141, 94, 138, 182, 154, 154, 139, 139,
+  110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63,
+  110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63,
+  91, 171, 134, 141,
+  111, 111, 125, 110, 110, 94, 124, 108, 124, 107, 125, 141, 179, 153, 125, 107, 125, 141, 179, 153, 125, 107, 125, 141, 179, 153, 125,
+  140, 139, 182, 182, 152, 136, 152, 136, 153, 136, 139, 111, 136, 139, 111, 141, 111,
+  140, 92, 137, 138, 140, 152, 138, 139, 153, 74, 149, 92, 139, 107, 122, 152, 140, 179, 166, 182, 140, 227, 122, 197,
+  138, 153, 136, 167, 152, 152,
+  154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154
+};
+
+typedef struct {
+  const uint8_t *p; size_t n, pos; /* pos in bytes */
+  unsigned range, offset;
+  int bits_left; unsigned cur;
+  uint8_t st[CHD_C_COUNT]; /* (state<<1)|mps */
+  uint8_t stat_coeff[4];
+  int err;
+} chd_cabac;
+
+static inline unsigned chd_cabac_bit(chd_cabac *c)
+{
+  if (c->bits_left == 0) {
+    if (c->pos >= c->n) { c->err = 1; c->cur = 0; }
+    else c->cur = c->p[c->pos];
+    c->pos++;
+    c->bits_left = 8;
+  }
+  c->bits_left--;
+  return (c->cur >> c->bits_left) & 1u;
+}
+
+static void chd_cabac_start(chd_cabac *c, const uint8_t *p, size_t n, size_t pos)
+{
+  int i;
+  c->p = p; c->n = n; c->pos = pos; c->bits_left = 0; c->cur = 0; c->range = 510; c->offset = 0; c->err = 0;
+  for (i = 0; i < 9; i++) c->offset = (c->offset << 1) | chd_cabac_bit(c);
+}
+
+static void chd_cabac_init_ctx(chd_cabac *c, int slice_qp)
+{
+  int i, qp = slice_qp < 0 ? 0 : slice_qp > 51 ? 51 : slice_qp;
+  for (i = 0; i < CHD_C_COUNT; i++) {
+    int iv = chd_ctx_init_i[i], m = (iv >> 4) * 5 - 45, n = ((iv & 15) << 3) - 16;
+    int pre = ((m * qp) >> 4) + n;
+    if (pre < 1) pre = 1;
+    if (pre > 126) pre = 126;
+    c->st[i] = (uint8_t)(pre <= 63 ? (63 - pre) << 1 : (((pre - 64) << 1) | 1));
+  }
+  memset(c->stat_coeff, 0, sizeof c->stat_coeff);
+}
+
+static inline unsigned chd_dec(chd_cabac *c, int ctx)
+{
+  unsigned s = c->st[ctx] >> 1, mps = c->st[ctx] & 1, lps = cats_hevc__lps[s][(c->range >> 6) & 3], bin;
+  c->range -= lps;
+  if (c->offset >= c->range) {
+    bin = !mps; c->offset -= c->range; c->range = lps;
+    if (s == 0) mps = 1 - mps;
+    s = cats_hevc__next_lps[s];
+  } else {
+    bin = mps;
+    if (s < 62) s++;
+  }
+  c->st[ctx] = (uint8_t)((s << 1) | mps);
+  while (c->range < 256) { c->range <<= 1; c->offset = (c->offset << 1) | chd_cabac_bit(c); }
+  return bin;
+}
+
+static inline unsigned chd_bypass(chd_cabac *c)
+{
+  c->offset = (c->offset << 1) | chd_cabac_bit(c);
+  if (c->offset >= c->range) { c->offset -= c->range; return 1; }
+  return 0;
+}
+
+static inline unsigned chd_bypass_n(chd_cabac *c, unsigned n)
+{
+  unsigned v = 0;
+  while (n--) v = (v << 1) | chd_bypass(c);
+  return v;
+}
+
+static inline unsigned chd_terminate(chd_cabac *c)
+{
+  c->range -= 2;
+  if (c->offset >= c->range) return 1;
+  while (c->range < 256) { c->range <<= 1; c->offset = (c->offset << 1) | chd_cabac_bit(c); }
+  return 0;
+}
+
+/* After a terminating bin equal to 1 the arithmetic decoder has already consumed the final '1' bit of the flush;
+ * only the zero alignment bits remain. */
+static void chd_cabac_finish(chd_cabac *c)
+{
+  c->bits_left = 0;
+}
+
+
+typedef struct { uint8_t type, cls; int16_t off[4]; } chd_sao;
+
+/* ---- decoder state ---- */
+typedef struct {
+  const chd_sps *sps; const chd_pps *pps; chd_slice sl;
+  chd_cabac cb;
+  uint16_t *pl[3]; unsigned pw[3], ph[3], stride[3]; /* plane geometry */
+  unsigned ctb, ctbs_w, ctbs_h, minw, minh; /* minw/minh: 4x4 unit grid */
+  unsigned subw, subh; /* chroma subsampling shifts */
+  uint16_t *cus;        /* slice index + 1 of the CU covering each 4x4 unit */
+  uint16_t *done_slice; /* [minw*minh] slice index + 1 once reconstructed */
+  uint8_t *ipm;          /* luma intra mode per 4x4 */
+  uint8_t *ctdepth;      /* coding quadtree depth per 4x4 */
+  int8_t *qp;            /* QpY per 4x4 */
+  uint8_t *flags;        /* bit0 TU edge left, bit1 TU edge top, bit2 CU edge left, bit3 CU edge top, bit4 bypass/pcm-nofilter */
+  uint16_t *ctb_slice;   /* per CTB: slice index (increasing) for deblock/SAO parameters */
+  chd_sao *sao;         /* per CTB * 3 */
+  chd_slice *slices; unsigned nslices, slices_cap, cur_slice, slice_addr_rs, ctb_addr;
+  int slice_qp, qg_pred;
+  /* per-CU / per-TU state */
+  int qp_y, qp_prev, cu_qp_delta_val, is_cu_qp_delta_coded, is_cu_chroma_qp_offset_coded, cu_qp_off_cb, cu_qp_off_cr;
+  int cu_transquant_bypass, qg_x, qg_y, cu_pcm;
+  unsigned qg_log2;
+  uint8_t cur_ipm[4], cur_chroma_mode[4]; int cur_part_nxn;
+  int32_t coef[32 * 32]; int32_t res[32 * 32]; int32_t tmp[32 * 32];
+  uint16_t ref[2][3 * 64 + 8];
+  chd_cabac saved_cb, wpp_cb; int have_saved;
+  uint8_t scan_tab[3][4][64][2]; /* scan, log2 size, coefficient, coordinate */
+  int err;
+} chd_ctx;
+
+static void chd_init_tables(chd_ctx *d)
+{
+  unsigned lg, i, x, y;
+  for (lg = 0; lg < 4; lg++) {
+    unsigned blk = 1u << lg, n = 0;
+    int xx = 0, yy = 0;
+    while (n < blk * blk) {
+      while (yy >= 0) {
+        if ((unsigned)xx < blk && (unsigned)yy < blk) { d->scan_tab[0][lg][n][0] = (uint8_t)xx; d->scan_tab[0][lg][n][1] = (uint8_t)yy; n++; }
+        yy--; xx++;
+      }
+      yy = xx; xx = 0;
+    }
+    for (i = 0; i < blk * blk; i++) {
+      x = i % blk; y = i / blk;
+      d->scan_tab[1][lg][i][0] = (uint8_t)x; d->scan_tab[1][lg][i][1] = (uint8_t)y;
+      d->scan_tab[2][lg][i][0] = (uint8_t)y; d->scan_tab[2][lg][i][1] = (uint8_t)x;
+    }
+  }
+}
+
+/* ---- transforms ---- */
+static const uint8_t chd_dct_u[32] = {64, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75, 73, 70, 67,
+                                      64, 61, 57, 54, 50, 46, 43, 38, 36, 31, 25, 22, 18, 13, 9, 4};
+static inline int chd_dct_m(unsigned k, unsigned n)
+{
+  unsigned m = (((2 * n + 1) * k) & 127);
+  int sign = 1;
+  if (m > 64) m = 128 - m;
+  if (m > 32) { sign = -1; m = 64 - m; }
+  return sign * (int)chd_dct_u[m];
+}
+static const int8_t chd_dst_m[4][4] = {{29, 55, 74, 84}, {74, 74, 0, -74}, {84, -29, -74, 55}, {55, -84, 74, -29}};
+
+static inline int32_t chd_clip16(int64_t v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : (int32_t)v; }
+
+/* inverse 2-D transform of c (n x n, row-major [y*n+x]) into r */
+static void chd_inv_transform(const int32_t *c, int32_t *r, int32_t *tmp, unsigned log2, int dst, unsigned bit_depth)
+{
+  unsigned n = 1u << log2, x, y, j, step = 32u >> log2;
+  int shift2 = 20 - (int)bit_depth;
+  for (x = 0; x < n; x++) {
+    unsigned last = 0;
+    for (j = 0; j < n; j++) if (c[j * n + x]) last = j + 1;
+    for (y = 0; y < n; y++) {
+      int64_t s = 0;
+      for (j = 0; j < last; j++) s += (int64_t)(dst ? chd_dst_m[j][y] : chd_dct_m(j * step, y)) * c[j * n + x];
+      tmp[y * n + x] = chd_clip16((s + 64) >> 7);
+    }
+  }
+  for (y = 0; y < n; y++) {
+    for (x = 0; x < n; x++) {
+      int64_t s = 0;
+      for (j = 0; j < n; j++) s += (int64_t)(dst ? chd_dst_m[j][x] : chd_dct_m(j * step, x)) * tmp[y * n + j];
+      r[y * n + x] = (int32_t)((s + ((int64_t)1 << (shift2 - 1))) >> shift2);
+    }
+  }
+}
+
+static const uint8_t chd_level_scale[6] = {40, 45, 51, 57, 64, 72};
+static const uint8_t chd_ctx_idx_map[16] = {0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8};
+
+/* coefficient (x,y) scaling factor m for the block */
+static inline unsigned chd_scale_m(const chd_ctx *d, unsigned log2, unsigned matrix_id, unsigned x, unsigned y)
+{
+  const uint8_t (*sl)[6][64] = d->pps->scaling_list_present ? d->pps->sl : d->sps->sl;
+  const uint8_t (*dc)[6] = d->pps->scaling_list_present ? d->pps->sl_dc : d->sps->sl_dc;
+  unsigned size_id = log2 - 2, i, bx, by, ratio;
+  if (size_id == 0) {
+    for (i = 0; i < 16; i++) if (d->scan_tab[0][2][i][0] == x && d->scan_tab[0][2][i][1] == y) return sl[0][matrix_id][i];
+    return 16;
+  }
+  ratio = size_id == 1 ? 1 : (size_id == 2 ? 2 : 4);
+  if (size_id >= 2 && x == 0 && y == 0) return dc[size_id - 2][matrix_id];
+  bx = x / ratio; by = y / ratio;
+  for (i = 0; i < 64; i++) if (d->scan_tab[0][3][i][0] == bx && d->scan_tab[0][3][i][1] == by) return sl[size_id][matrix_id][i];
+  return 16;
+}
+
+/* residual_coding(): parses one transform block and writes residual samples into d->res (n x n). */
+static void chd_residual(chd_ctx *d, unsigned log2, unsigned cidx, unsigned pred_mode, int qp)
+{
+  chd_cabac *c = &d->cb;
+  const chd_sps *sps = d->sps;
+  const chd_pps *pps = d->pps;
+  unsigned n = 1u << log2, bd = cidx ? sps->bd_c : sps->bd_y;
+  unsigned ts = 0, scan_idx = 0, k;
+  int last_x, last_y;
+  unsigned ctx_off, ctx_shift, cmax;
+  unsigned last_sub, last_pos, sub_w = n >> 2;
+  uint8_t csbf[8][8];
+  int bypass = d->cu_transquant_bypass;
+  int rdpcm_implicit = 0, sign_hidden_allowed;
+  unsigned greater1_ctx = 1, nsub;
+  int32_t *coef = d->coef;
+
+  memset(coef, 0, sizeof(int32_t) * n * n);
+  memset(csbf, 0, sizeof csbf);
+  if (pps->transform_skip && !bypass && log2 <= pps->log2_max_ts_size) ts = chd_dec(c, CHD_C_TS + (cidx ? 1 : 0));
+  if (log2 == 2 || (log2 == 3 && cidx == 0) || (log2 == 3 && sps->ChromaArrayType == 3)) {
+    if (pred_mode >= 6 && pred_mode <= 14) scan_idx = 2;
+    else if (pred_mode >= 22 && pred_mode <= 30) scan_idx = 1;
+  }
+  /* last significant coefficient position */
+  if (cidx == 0) { ctx_off = 3 * (log2 - 2) + ((log2 - 1) >> 2); ctx_shift = (log2 + 1) >> 2; }
+  else { ctx_off = 15; ctx_shift = log2 - 2; }
+  cmax = (log2 << 1) - 1;
+  for (last_x = 0; (unsigned)last_x < cmax && chd_dec(c, CHD_C_LAST_X + ctx_off + (last_x >> ctx_shift)); last_x++) {}
+  for (last_y = 0; (unsigned)last_y < cmax && chd_dec(c, CHD_C_LAST_Y + ctx_off + (last_y >> ctx_shift)); last_y++) {}
+  if (last_x > 3) { int nb = (last_x >> 1) - 1; last_x = (1 << nb) * (2 + (last_x & 1)) + (int)chd_bypass_n(c, nb); }
+  if (last_y > 3) { int nb = (last_y >> 1) - 1; last_y = (1 << nb) * (2 + (last_y & 1)) + (int)chd_bypass_n(c, nb); }
+  if (scan_idx == 2) { int t = last_x; last_x = last_y; last_y = t; }
+  if ((unsigned)last_x >= n || (unsigned)last_y >= n) { d->err = 1; return; }
+  /* find last sub-block and position inside */
+  {
+    unsigned lg_sub = log2 - 2;
+    unsigned sx = (unsigned)last_x >> 2, sy = (unsigned)last_y >> 2, px = last_x & 3, py = last_y & 3;
+    nsub = 1u << (2 * lg_sub);
+    for (last_sub = 0; last_sub < nsub; last_sub++)
+      if (d->scan_tab[scan_idx][lg_sub][last_sub][0] == sx && d->scan_tab[scan_idx][lg_sub][last_sub][1] == sy) break;
+    for (last_pos = 0; last_pos < 16; last_pos++)
+      if (d->scan_tab[scan_idx][2][last_pos][0] == px && d->scan_tab[scan_idx][2][last_pos][1] == py) break;
+  }
+  rdpcm_implicit = sps->implicit_rdpcm && (ts || bypass) && (pred_mode == 10 || pred_mode == 26);
+  sign_hidden_allowed = pps->sign_hiding && !bypass && !rdpcm_implicit;
+  {
+    unsigned sb_type = (cidx == 0 ? 2 : 0) + ((ts || bypass) ? 1 : 0);
+    int ts_ctx = sps->ts_context && (ts || bypass);
+    int sub;
+    for (sub = (int)last_sub; sub >= 0; sub--) {
+      unsigned xs = d->scan_tab[scan_idx][log2 - 2][sub][0], ys = d->scan_tab[scan_idx][log2 - 2][sub][1];
+      unsigned coded = 1, infer_dc = 0, nsig = 0, prev_csbf, first_pos = 16, last_sig = 0;
+      int n_start;
+      uint8_t sig_pos[16];
+      unsigned abs_lvl[16], g1[16];
+      int sgn_hidden;
+      prev_csbf = 0;
+      if (xs + 1 < sub_w) prev_csbf |= csbf[ys][xs + 1];
+      if (ys + 1 < sub_w) prev_csbf |= (unsigned)csbf[ys + 1][xs] << 1;
+      if ((unsigned)sub < last_sub && sub > 0) {
+        unsigned inc = (prev_csbf & 1 || prev_csbf >> 1) ? 1 : 0;
+        coded = chd_dec(c, CHD_C_CSBF + inc + (cidx ? 2 : 0));
+        infer_dc = 1;
+      }
+      csbf[ys][xs] = (uint8_t)coded;
+      if (!coded) continue;
+      n_start = (unsigned)sub == last_sub ? (int)last_pos - 1 : 15;
+      if ((unsigned)sub == last_sub) { sig_pos[nsig++] = (uint8_t)last_pos; }
+      for (k = (unsigned)n_start + 1; k-- > 0;) {
+        unsigned px = d->scan_tab[scan_idx][2][k][0], py = d->scan_tab[scan_idx][2][k][1];
+        unsigned xc = (xs << 2) + px, yc = (ys << 2) + py, sig;
+        if (k > 0 || !infer_dc) {
+          unsigned sig_ctx;
+          if (ts_ctx) sig_ctx = cidx == 0 ? 42 : 16;
+          else if (log2 == 2) sig_ctx = chd_ctx_idx_map[(yc << 2) + xc];
+          else if (xc + yc == 0) sig_ctx = 0;
+          else {
+            if (prev_csbf == 0) sig_ctx = (px + py == 0) ? 2 : (px + py < 3) ? 1 : 0;
+            else if (prev_csbf == 1) sig_ctx = py == 0 ? 2 : py == 1 ? 1 : 0;
+            else if (prev_csbf == 2) sig_ctx = px == 0 ? 2 : px == 1 ? 1 : 0;
+            else sig_ctx = 2;
+            if (cidx == 0) {
+              if (xs + ys > 0) sig_ctx += 3;
+              sig_ctx += log2 == 3 ? (scan_idx == 0 ? 9 : 15) : 21;
+            } else sig_ctx += log2 == 3 ? 9 : 12;
+          }
+          sig = chd_dec(c, CHD_C_SIG + (cidx == 0 ? sig_ctx : 27 + sig_ctx));
+          if (sig) infer_dc = 0;
+        } else sig = 1; /* inferred DC of a coded sub-block */
+        if (sig) sig_pos[nsig++] = (uint8_t)k;
+      }
+      if (!nsig) continue;
+      /* greater1 / greater2 */
+      {
+        unsigned ctx_set = (sub > 0 && cidx == 0) ? 2 : 0, m, first_g1 = 99, n8 = nsig < 8 ? nsig : 8;
+        if ((unsigned)sub != last_sub && greater1_ctx == 0) ctx_set++;
+        greater1_ctx = 1;
+        for (m = 0; m < nsig; m++) g1[m] = 0;
+        for (m = 0; m < n8; m++) {
+          g1[m] = chd_dec(c, CHD_C_G1 + (ctx_set << 2) + greater1_ctx + (cidx ? 16 : 0));
+          if (g1[m]) { greater1_ctx = 0; if (first_g1 == 99) first_g1 = m; }
+          else if (greater1_ctx > 0 && greater1_ctx < 3) greater1_ctx++;
+        }
+        for (m = 0; m < nsig; m++) abs_lvl[m] = 1 + g1[m];
+        if (first_g1 != 99) abs_lvl[first_g1] += chd_dec(c, CHD_C_G2 + ctx_set + (cidx ? 4 : 0));
+        last_sig = sig_pos[0]; first_pos = sig_pos[nsig - 1];
+        sgn_hidden = sign_hidden_allowed && (last_sig - first_pos > 3);
+        {
+          unsigned nsgn = nsig - (sgn_hidden ? 1 : 0), sgn_bits, rice = 0, first_rem = 1, sum = 0;
+          int32_t lvl[16];
+          sgn_bits = nsgn ? chd_bypass_n(c, nsgn) << (32 - nsgn) : 0;
+          if (sps->persistent_rice) rice = c->stat_coeff[sb_type] >> 2;
+          for (m = 0; m < nsig; m++) {
+            unsigned base = abs_lvl[m], thr = m < 8 ? (m == first_g1 ? 3 : 2) : 1;
+            if (base == thr) {
+              unsigned prefix = 0, rem;
+              if (rice > 15) { d->err = 1; return; }
+              while (prefix < 32 && chd_bypass(c)) prefix++;
+              if (prefix <= 3) rem = (prefix << rice) + chd_bypass_n(c, rice);
+              else {
+                unsigned nb = prefix - 3 + rice;
+                if (nb > 31) { d->err = 1; return; }
+                rem = (((1u << (prefix - 3)) + 3 - 1) << rice) + chd_bypass_n(c, nb);
+              }
+              if (rem > 32768) { d->err = 1; return; }
+              base += rem;
+              if (sps->persistent_rice && first_rem) {
+                unsigned sc = c->stat_coeff[sb_type];
+                if (rem >= (3u << (sc >> 2))) c->stat_coeff[sb_type]++;
+                else if (2 * rem < (1u << (sc >> 2)) && sc > 0) c->stat_coeff[sb_type]--;
+              }
+              first_rem = 0;
+              if (base > 3 * (1u << rice)) { rice++; if (!sps->persistent_rice && rice > 4) rice = 4; }
+            }
+            lvl[m] = (int32_t)base;
+            sum += base;
+          }
+          for (m = 0; m < nsig; m++) {
+            int neg;
+            if (m < nsgn) { neg = (int)((sgn_bits >> (31 - m)) & 1); }
+            else neg = (sum & 1);
+            if (neg) lvl[m] = -lvl[m];
+            {
+              unsigned px = d->scan_tab[scan_idx][2][sig_pos[m]][0], py = d->scan_tab[scan_idx][2][sig_pos[m]][1];
+              unsigned xc = (xs << 2) + px, yc = (ys << 2) + py;
+              int64_t v = lvl[m];
+              if (v < -32768) v = -32768;
+              if (v > 32767) v = 32767;
+              coef[yc * n + xc] = (int32_t)v;
+            }
+          }
+        }
+      }
+    }
+  }
+  /* dequantisation */
+  if (!bypass) {
+    int bd_shift = (int)bd + (int)log2 - 5;
+    unsigned x, y, matrix_id = cidx; /* intra */
+    int use_flat = !sps->scaling_list_enabled || (ts && n > 4);
+    int qper = qp / 6, qrem = qp % 6;
+    for (y = 0; y < n; y++)
+      for (x = 0; x < n; x++) {
+        int32_t v = coef[y * n + x];
+        int64_t t;
+        if (!v) continue;
+        t = (int64_t)v * (use_flat ? 16 : (int)chd_scale_m(d, log2, matrix_id, x, y)) * chd_level_scale[qrem];
+        t = t * ((int64_t)1 << qper) + ((int64_t)1 << (bd_shift - 1));
+        t >>= bd_shift;
+        coef[y * n + x] = chd_clip16(t);
+      }
+  }
+  /* residual */
+  if (bypass) {
+    memcpy(d->res, coef, sizeof(int32_t) * n * n);
+  } else if (ts) {
+    unsigned x, y; int bd_shift = 20 - (int)bd, ts_shift = 5 + (int)log2;
+    for (y = 0; y < n; y++)
+      for (x = 0; x < n; x++)
+        d->res[y * n + x] = (int32_t)(((int64_t)coef[y * n + x] * (1LL << ts_shift) + (1LL << (bd_shift - 1))) >> bd_shift);
+  } else {
+    chd_inv_transform(coef, d->res, d->tmp, log2, cidx == 0 && log2 == 2, bd);
+  }
+  if (rdpcm_implicit) {
+    unsigned x, y;
+    if (pred_mode == 10) { for (y = 0; y < n; y++) for (x = 1; x < n; x++) d->res[y * n + x] += d->res[y * n + x - 1]; }
+    else { for (y = 1; y < n; y++) for (x = 0; x < n; x++) d->res[y * n + x] += d->res[(y - 1) * n + x]; }
+  }
+  (void)ts;
+}
+
+/* ---- intra prediction ---- */
+static const int8_t chd_ang[35] = {0, 0, 32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32};
+static const int16_t chd_inv_ang[35] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910, -1638, -4096, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+static const uint8_t chd_mode422[35] = {0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 11, 13, 15, 16, 18, 19, 20, 21, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 28, 29, 29, 30, 31};
+
+static inline int chd_avail(const chd_ctx *d, int xl, int yl)
+{
+  if (xl < 0 || yl < 0 || (unsigned)xl >= d->pw[0] || (unsigned)yl >= d->ph[0]) return 0;
+  return d->done_slice[(unsigned)(yl >> 2) * d->minw + (unsigned)(xl >> 2)] == d->cur_slice + 1;
+}
+
+static inline int32_t chd_clip_pix(int32_t v, unsigned bd) { int32_t m = (1 << bd) - 1; return v < 0 ? 0 : v > m ? m : v; }
+
+/* predicts an nxn block of component cidx at component position (x0,y0) directly into the picture */
+static void chd_intra_pred(chd_ctx *d, unsigned cidx, int x0, int y0, unsigned log2, unsigned mode)
+{
+  const chd_sps *sps = d->sps;
+  unsigned n = 1u << log2, bd = cidx ? sps->bd_c : sps->bd_y, sw = cidx ? d->subw : 0, sh = cidx ? d->subh : 0;
+  unsigned stride = d->stride[cidx], i, x, y, total = 4 * n + 1;
+  uint16_t *pl = d->pl[cidx];
+  int32_t lin[4 * 32 + 1], flt[4 * 32 + 1];
+  uint8_t av[4 * 32 + 1];
+  unsigned ux = 4u >> sw, uy = 4u >> sh;
+  int any = 0;
+  int32_t *p = lin;
+  /* gather: lin[0..2n-1] left column bottom->top, lin[2n] corner, lin[2n+1..4n] top row */
+  for (i = 0; i < 2 * n; i += uy) {
+    int yy = y0 + (int)(2 * n - 1 - i) - (int)(uy - 1);
+    int ok = chd_avail(d, (x0 - 1) * (1 << sw), yy * (1 << sh));
+    unsigned j;
+    for (j = 0; j < uy; j++) {
+      unsigned idx = i + j; /* idx counts from the bottom: sample row = y0 + 2n-1-idx */
+      av[idx] = (uint8_t)ok;
+      if (ok) p[idx] = pl[(unsigned)(y0 + (int)(2 * n - 1 - idx)) * stride + (unsigned)(x0 - 1)];
+    }
+    any |= ok;
+  }
+  av[2 * n] = (uint8_t)chd_avail(d, (x0 - 1) * (1 << sw), (y0 - 1) * (1 << sh));
+  if (av[2 * n]) { p[2 * n] = pl[(unsigned)(y0 - 1) * stride + (unsigned)(x0 - 1)]; any = 1; }
+  for (i = 0; i < 2 * n; i += ux) {
+    int ok = chd_avail(d, (x0 + (int)i) << sw, (y0 - 1) * (1 << sh));
+    unsigned j;
+    for (j = 0; j < ux; j++) {
+      av[2 * n + 1 + i + j] = (uint8_t)ok;
+      if (ok) p[2 * n + 1 + i + j] = pl[(unsigned)(y0 - 1) * stride + (unsigned)(x0 + (int)(i + j))];
+    }
+    any |= ok;
+  }
+  if (!any) { for (i = 0; i < total; i++) p[i] = 1 << (bd - 1); }
+  else {
+    if (!av[0]) {
+      for (i = 1; i < total; i++) if (av[i]) { p[0] = p[i]; break; }
+    }
+    for (i = 1; i < total; i++) if (!av[i]) p[i] = p[i - 1];
+  }
+  /* filtering of neighbouring samples */
+  if ((cidx == 0 || sps->ChromaArrayType == 3) && !sps->intra_smoothing_disabled && mode != 1 && n != 4) {
+    int mind = (int)(mode > 26 ? mode - 26 : 26 - mode), m2 = (int)(mode > 10 ? mode - 10 : 10 - mode);
+    int thr = n == 8 ? 7 : n == 16 ? 1 : 0;
+    if (m2 < mind) mind = m2;
+    if (mind > thr) {
+      int strong = 0;
+      if (sps->strong_intra && cidx == 0 && n == 32) {
+        int c = lin[2 * n], l = lin[0], t = lin[4 * n], lim = 1 << (bd - 5);
+        {
+          int pl_mid = lin[2 * n - 32], pt_mid = lin[2 * n + 32];
+          int a = c + l - 2 * pl_mid, b = c + t - 2 * pt_mid;
+          strong = (a < 0 ? -a : a) < lim && (b < 0 ? -b : b) < lim;
+        }
+      }
+      if (strong) {
+        int c = lin[2 * n], l = lin[0], t = lin[4 * n];
+        flt[2 * n] = c; flt[0] = l; flt[4 * n] = t;
+        for (i = 0; i < 63; i++) {
+          flt[2 * n - 1 - i] = ((63 - (int)i) * c + ((int)i + 1) * l + 32) >> 6;
+          flt[2 * n + 1 + i] = ((63 - (int)i) * c + ((int)i + 1) * t + 32) >> 6;
+        }
+      } else {
+        flt[0] = lin[0]; flt[total - 1] = lin[total - 1];
+        for (i = 1; i + 1 < total; i++) flt[i] = (lin[i - 1] + 2 * lin[i] + lin[i + 1] + 2) >> 2;
+      }
+      memcpy(lin, flt, sizeof(int32_t) * total);
+    }
+  }
+#define CHD_L(yy) lin[2 * n - 1 - (yy)] /* p[-1][yy], yy >= -1 */
+#define CHD_T(xx) lin[2 * n + 1 + (xx)] /* p[xx][-1], xx >= -1 */
+  {
+    uint16_t *dst = pl + (unsigned)y0 * stride + (unsigned)x0;
+    int edge = cidx == 0 && n < 32;
+    if (mode == 0) {
+      for (y = 0; y < n; y++)
+        for (x = 0; x < n; x++)
+          dst[y * stride + x] = (uint16_t)(((n - 1 - x) * CHD_L((int)y) + (x + 1) * CHD_T((int)n) + (n - 1 - y) * CHD_T((int)x) + (y + 1) * CHD_L((int)n) + n) >> (log2 + 1));
+    } else if (mode == 1) {
+      int dc = (int)n;
+      for (i = 0; i < n; i++) dc += CHD_T((int)i) + CHD_L((int)i);
+      dc >>= (log2 + 1);
+      for (y = 0; y < n; y++) for (x = 0; x < n; x++) dst[y * stride + x] = (uint16_t)dc;
+      if (edge) {
+        dst[0] = (uint16_t)((CHD_L(0) + 2 * dc + CHD_T(0) + 2) >> 2);
+        for (x = 1; x < n; x++) dst[x] = (uint16_t)((CHD_T((int)x) + 3 * dc + 2) >> 2);
+        for (y = 1; y < n; y++) dst[y * stride] = (uint16_t)((CHD_L((int)y) + 3 * dc + 2) >> 2);
+      }
+    } else {
+      int ang = chd_ang[mode], ref_buf[3 * 32 + 2], *ref = ref_buf + 32;
+      int no_edge = sps->implicit_rdpcm && d->cu_transquant_bypass;
+      if (mode >= 18) {
+        for (x = 0; x <= n; x++) ref[x] = CHD_T((int)x - 1);
+        if (ang < 0) {
+          int last = ((int)n * ang) >> 5;
+          if (last < -1) for (int xx = last; xx <= -1; xx++) ref[xx] = CHD_L(-1 + ((xx * chd_inv_ang[mode] + 128) >> 8));
+        } else for (x = n + 1; x <= 2 * n; x++) ref[x] = CHD_T((int)x - 1);
+        for (y = 0; y < n; y++) {
+          int idx = (((int)y + 1) * ang) >> 5, fact = (((int)y + 1) * ang) & 31;
+          for (x = 0; x < n; x++) {
+            int v = fact ? ((32 - fact) * ref[(int)x + idx + 1] + fact * ref[(int)x + idx + 2] + 16) >> 5 : ref[(int)x + idx + 1];
+            dst[y * stride + x] = (uint16_t)v;
+          }
+        }
+        if (mode == 26 && edge && !no_edge)
+          for (y = 0; y < n; y++) dst[y * stride] = (uint16_t)chd_clip_pix(CHD_T(0) + ((CHD_L((int)y) - CHD_L(-1)) >> 1), bd);
+      } else {
+        for (x = 0; x <= n; x++) ref[x] = CHD_L((int)x - 1);
+        if (ang < 0) {
+          int last = ((int)n * ang) >> 5;
+          if (last < -1) for (int xx = last; xx <= -1; xx++) ref[xx] = CHD_T(-1 + ((xx * chd_inv_ang[mode] + 128) >> 8));
+        } else for (x = n + 1; x <= 2 * n; x++) ref[x] = CHD_L((int)x - 1);
+        for (x = 0; x < n; x++) {
+          int idx = (((int)x + 1) * ang) >> 5, fact = (((int)x + 1) * ang) & 31;
+          for (y = 0; y < n; y++) {
+            int v = fact ? ((32 - fact) * ref[(int)y + idx + 1] + fact * ref[(int)y + idx + 2] + 16) >> 5 : ref[(int)y + idx + 1];
+            dst[y * stride + x] = (uint16_t)v;
+          }
+        }
+        if (mode == 10 && edge && !no_edge)
+          for (x = 0; x < n; x++) dst[x] = (uint16_t)chd_clip_pix(CHD_L(0) + ((CHD_T((int)x) - CHD_T(-1)) >> 1), bd);
+      }
+    }
+  }
+#undef CHD_L
+#undef CHD_T
+}
+
+static void chd_add_residual(chd_ctx *d, unsigned cidx, int x0, int y0, unsigned log2)
+{
+  unsigned n = 1u << log2, x, y, stride = d->stride[cidx], bd = cidx ? d->sps->bd_c : d->sps->bd_y;
+  uint16_t *dst = d->pl[cidx] + (unsigned)y0 * stride + (unsigned)x0;
+  for (y = 0; y < n; y++)
+    for (x = 0; x < n; x++) dst[y * stride + x] = (uint16_t)chd_clip_pix((int32_t)dst[y * stride + x] + d->res[y * n + x], bd);
+}
+
+/* ---- coding tree ---- */
+static const uint8_t chd_qpc_tab[14] = {29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37};
+
+static inline int chd_chroma_qp(const chd_ctx *d, unsigned cidx)
+{
+  const chd_sps *sps = d->sps;
+  int off = cidx == 1 ? d->pps->cb_qp_offset + d->sl.cb_off + d->cu_qp_off_cb : d->pps->cr_qp_offset + d->sl.cr_off + d->cu_qp_off_cr;
+  int bdoff = 6 * ((int)sps->bd_c - 8), qpi = d->qp_y + off, qpc;
+  if (qpi < -bdoff) qpi = -bdoff;
+  if (qpi > 57) qpi = 57;
+  if (sps->ChromaArrayType == 1) qpc = qpi < 30 ? qpi : qpi >= 44 ? qpi - 6 : chd_qpc_tab[qpi - 30];
+  else qpc = qpi < 51 ? qpi : 51;
+  return qpc + bdoff;
+}
+
+static inline int chd_cu_avail(const chd_ctx *d, int xl, int yl)
+{
+  if (xl < 0 || yl < 0 || (unsigned)xl >= d->pw[0] || (unsigned)yl >= d->ph[0]) return 0;
+  return d->cus[(unsigned)(yl >> 2) * d->minw + (unsigned)(xl >> 2)] == d->cur_slice + 1;
+}
+
+static void chd_set_map8(uint8_t *m, const chd_ctx *d, int x0, int y0, unsigned size, uint8_t v)
+{
+  unsigned x, y, x1 = ((unsigned)x0 + size) >> 2, y1 = ((unsigned)y0 + size) >> 2;
+  for (y = (unsigned)y0 >> 2; y < y1 && y < d->minh; y++)
+    for (x = (unsigned)x0 >> 2; x < x1 && x < d->minw; x++) m[y * d->minw + x] = v;
+}
+
+static void chd_mark_done(chd_ctx *d, int x0, int y0, unsigned size)
+{
+  unsigned x, y, x1 = ((unsigned)x0 + size) >> 2, y1 = ((unsigned)y0 + size) >> 2;
+  for (y = (unsigned)y0 >> 2; y < y1 && y < d->minh; y++)
+    for (x = (unsigned)x0 >> 2; x < x1 && x < d->minw; x++) d->done_slice[y * d->minw + x] = (uint16_t)(d->cur_slice + 1);
+}
+
+static void chd_mark_tu_edges(chd_ctx *d, int x0, int y0, unsigned size)
+{
+  unsigned i, n = size >> 2;
+  for (i = 0; i < n; i++) {
+    if ((unsigned)(y0 >> 2) + i < d->minh) d->flags[((unsigned)(y0 >> 2) + i) * d->minw + (unsigned)(x0 >> 2)] |= 1;
+    if ((unsigned)(x0 >> 2) + i < d->minw) d->flags[(unsigned)(y0 >> 2) * d->minw + (unsigned)(x0 >> 2) + i] |= 2;
+  }
+}
+
+static void chd_decode_cu_qp_delta(chd_ctx *d)
+{
+  chd_cabac *c = &d->cb;
+  unsigned v = 0;
+  int qpbd = 6 * ((int)d->sps->bd_y - 8);
+  if (chd_dec(c, CHD_C_QPD)) {
+    v = 1;
+    while (v < 5 && chd_dec(c, CHD_C_QPD + 1)) v++;
+    if (v == 5) {
+      unsigned k = 0;
+      while (k < 6 && chd_bypass(c)) { v += 1u << k; k++; }
+      if (k >= 6) { d->err = 1; return; }
+      v += chd_bypass_n(c, k);
+    }
+  }
+  d->is_cu_qp_delta_coded = 1;
+  d->cu_qp_delta_val = (int)v;
+  if (v && chd_bypass(c)) d->cu_qp_delta_val = -(int)v;
+  d->qp_y = ((d->qg_pred + d->cu_qp_delta_val + 52 + 2 * qpbd) % (52 + qpbd)) - qpbd;
+}
+
+static void chd_decode_cu_chroma_qp_offset(chd_ctx *d)
+{
+  chd_cabac *c = &d->cb;
+  const chd_pps *pps = d->pps;
+  if (chd_dec(c, CHD_C_CQP_FLAG)) {
+    unsigned idx = 0;
+    if (pps->chroma_qp_offset_list_len > 1) while (idx + 1 < pps->chroma_qp_offset_list_len && chd_dec(c, CHD_C_CQP_IDX)) idx++;
+    d->cu_qp_off_cb = pps->cb_qp_offset_list[idx]; d->cu_qp_off_cr = pps->cr_qp_offset_list[idx];
+  } else d->cu_qp_off_cb = d->cu_qp_off_cr = 0;
+  d->is_cu_chroma_qp_offset_coded = 1;
+}
+
+static void chd_recon_block(chd_ctx *d, unsigned cidx, int x0, int y0, unsigned log2, unsigned mode, int coded)
+{
+  chd_intra_pred(d, cidx, x0, y0, log2, mode);
+  if (coded) {
+    int qp = cidx == 0 ? d->qp_y + 6 * ((int)d->sps->bd_y - 8) : chd_chroma_qp(d, cidx);
+    chd_residual(d, log2, cidx, mode, qp);
+    if (d->err) return;
+    chd_add_residual(d, cidx, x0, y0, log2);
+  }
+}
+
+static void chd_transform_unit(chd_ctx *d, int x0, int y0, int xb, int yb, unsigned log2, unsigned blk, int cbf_l, const uint8_t cb[2], const uint8_t cr[2],
+                               int xcu, int ycu, unsigned log2cu)
+{
+  const chd_sps *sps = d->sps;
+  unsigned cat = sps->ChromaArrayType, i;
+  int cbf_c = 0;
+  if (cat) cbf_c = cb[0] || cb[1] || cr[0] || cr[1];
+  if (cbf_l || cbf_c) {
+    if (d->pps->cu_qp_delta && !d->is_cu_qp_delta_coded) chd_decode_cu_qp_delta(d);
+    if (d->sl.cu_chroma_qp_offset_enabled && cbf_c && !d->cu_transquant_bypass && !d->is_cu_chroma_qp_offset_coded) chd_decode_cu_chroma_qp_offset(d);
+    if (d->err) return;
+  }
+  {
+    unsigned lmode = d->ipm[(unsigned)(y0 >> 2) * d->minw + (unsigned)(x0 >> 2)];
+    chd_recon_block(d, 0, x0, y0, log2, lmode, cbf_l);
+    if (d->err) return;
+    chd_mark_done(d, x0, y0, 1u << log2);
+    chd_mark_tu_edges(d, x0, y0, 1u << log2);
+  }
+  if (!cat) return;
+  if (log2 > 2 || cat == 3) {
+    unsigned log2c = cat == 3 ? log2 : log2 - 1, nc = 1u << log2c, t, nt = cat == 2 ? 2 : 1, c;
+    unsigned part = 0;
+    if (d->cur_part_nxn && cat == 3) {
+      unsigned half = 1u << (log2cu - 1);
+      part = (unsigned)((y0 - ycu) >= (int)half) * 2 + (unsigned)((x0 - xcu) >= (int)half);
+    }
+    for (c = 1; c <= 2; c++) {
+      const uint8_t *cf = c == 1 ? cb : cr;
+      for (t = 0; t < nt; t++) {
+        unsigned m = d->cur_chroma_mode[cat == 3 ? part : 0];
+        chd_recon_block(d, c, x0 >> d->subw, (y0 >> d->subh) + (int)(t * nc), log2c, m, cf[t]);
+        if (d->err) return;
+      }
+    }
+  } else if (blk == 3) {
+    unsigned t, nt = cat == 2 ? 2 : 1, c;
+    for (c = 1; c <= 2; c++) {
+      const uint8_t *cf = c == 1 ? cb : cr;
+      for (t = 0; t < nt; t++) {
+        chd_recon_block(d, c, xb >> d->subw, (yb >> d->subh) + (int)(t * 4), 2, d->cur_chroma_mode[0], cf[t]);
+        if (d->err) return;
+      }
+    }
+  }
+  (void)i;
+}
+
+static void chd_transform_tree(chd_ctx *d, int x0, int y0, int xb, int yb, unsigned log2, unsigned depth, unsigned blk,
+                               const uint8_t pcb[2], const uint8_t pcr[2], int intra_split, unsigned max_depth,
+                               int xcu, int ycu, unsigned log2cu)
+{
+  chd_cabac *c = &d->cb;
+  const chd_sps *sps = d->sps;
+  unsigned cat = sps->ChromaArrayType, split;
+  uint8_t cb[2] = {0, 0}, cr[2] = {0, 0};
+  if (log2 <= sps->log2_max_tb && log2 > sps->log2_min_tb && depth < max_depth && !(intra_split && depth == 0))
+    split = chd_dec(c, CHD_C_TSPLIT + 5 - log2);
+  else split = (log2 > sps->log2_max_tb) || (intra_split && depth == 0);
+  if ((log2 > 2 && cat) || cat == 3) {
+    unsigned k;
+    for (k = 0; k < 2; k++) {
+      uint8_t *cf = k ? cr : cb;
+      const uint8_t *pf = k ? pcr : pcb;
+      if (depth == 0 || pf[0]) {
+        cf[0] = (uint8_t)chd_dec(c, CHD_C_CBF_C + depth);
+        if (cat == 2 && (!split || log2 == 3)) cf[1] = (uint8_t)chd_dec(c, CHD_C_CBF_C + depth);
+      }
+    }
+  } else if (log2 == 2 && cat) {
+    cb[0] = pcb[0]; cb[1] = pcb[1]; cr[0] = pcr[0]; cr[1] = pcr[1];
+  }
+  if (split) {
+    unsigned h = 1u << (log2 - 1), i;
+    for (i = 0; i < 4; i++)
+      chd_transform_tree(d, x0 + (int)((i & 1) * h), y0 + (int)((i >> 1) * h), x0, y0, log2 - 1, depth + 1, i, cb, cr, intra_split, max_depth, xcu, ycu, log2cu);
+  } else {
+    int cbf_l = (int)chd_dec(c, CHD_C_CBF_Y + (depth == 0 ? 1 : 0));
+    chd_transform_unit(d, x0, y0, xb, yb, log2, blk, cbf_l, cb, cr, xcu, ycu, log2cu);
+  }
+}
+
+static unsigned chd_chroma_mode_from(unsigned idc, unsigned luma, const chd_sps *sps)
+{
+  unsigned m;
+  switch (idc) { case 0: m = 0; break; case 1: m = 26; break; case 2: m = 10; break; case 3: m = 1; break; default: m = luma; }
+  if (idc < 4 && m == luma) m = 34;
+  if (sps->ChromaArrayType == 2) m = chd_mode422[m];
+  return m;
+}
+
+static void chd_pcm_samples(chd_ctx *d, int x0, int y0, unsigned log2)
+{
+  chd_cabac *c = &d->cb;
+  const chd_sps *sps = d->sps;
+  chd_br b;
+  unsigned cidx, ncomp = sps->ChromaArrayType ? 3 : 1;
+  chd_cabac_finish(c);
+  b.p = c->p; b.n = c->n; b.pos = c->pos * 8; b.err = 0;
+  for (cidx = 0; cidx < ncomp; cidx++) {
+    unsigned w = (1u << log2) >> (cidx ? d->subw : 0), h = (1u << log2) >> (cidx ? d->subh : 0), x, y;
+    unsigned pbd = cidx ? sps->pcm_bd_c : sps->pcm_bd_y, bd = cidx ? sps->bd_c : sps->bd_y;
+    uint16_t *dst = d->pl[cidx] + (unsigned)(y0 >> (cidx ? d->subh : 0)) * d->stride[cidx] + (unsigned)(x0 >> (cidx ? d->subw : 0));
+    for (y = 0; y < h; y++)
+      for (x = 0; x < w; x++) dst[y * d->stride[cidx] + x] = (uint16_t)(chd_u(&b, pbd) << (bd - pbd));
+  }
+  if (b.err) { d->err = 1; return; }
+  chd_cabac_start(c, c->p, c->n, (b.pos + 7) >> 3);
+}
+
+static void chd_coding_unit(chd_ctx *d, int x0, int y0, unsigned log2, unsigned depth)
+{
+  chd_cabac *c = &d->cb;
+  const chd_sps *sps = d->sps;
+  unsigned n = 1u << log2, i, nparts = 1, part_nxn = 0, pcm = 0;
+  unsigned prev_flag[4], mpm_idx[4], rem[4], chroma_idc[4], cat = sps->ChromaArrayType;
+  d->cu_transquant_bypass = 0;
+  if (d->pps->transquant_bypass) d->cu_transquant_bypass = (int)chd_dec(c, CHD_C_TQB);
+  if (log2 == sps->log2_min_cb) { part_nxn = !chd_dec(c, CHD_C_PART); if (part_nxn && log2 <= sps->log2_min_tb) { d->err = 1; return; } }
+  d->cur_part_nxn = (int)part_nxn;
+  d->qp_y = (d->qg_pred + d->cu_qp_delta_val + 52 + 2 * 6 * ((int)sps->bd_y - 8)) % (52 + 6 * ((int)sps->bd_y - 8)) - 6 * ((int)sps->bd_y - 8);
+  chd_set_map8((uint8_t *)d->ctdepth, d, x0, y0, n, (uint8_t)depth);
+  {
+    unsigned x, y;
+    for (y = (unsigned)y0 >> 2; y < ((unsigned)y0 + n) >> 2; y++) for (x = (unsigned)x0 >> 2; x < ((unsigned)x0 + n) >> 2; x++) d->cus[y * d->minw + x] = (uint16_t)(d->cur_slice + 1);
+  }
+  chd_mark_tu_edges(d, x0, y0, n);
+  if (!part_nxn && sps->pcm && log2 >= sps->log2_min_pcm && log2 <= sps->log2_max_pcm) pcm = chd_terminate(c);
+  if (pcm) {
+    chd_set_map8(d->ipm, d, x0, y0, n, 1);
+    chd_pcm_samples(d, x0, y0, log2);
+    chd_mark_done(d, x0, y0, n);
+    if (sps->pcm_lf_disabled) {
+      unsigned x, y;
+      for (y = (unsigned)y0 >> 2; y < ((unsigned)y0 + n) >> 2; y++) for (x = (unsigned)x0 >> 2; x < ((unsigned)x0 + n) >> 2; x++) d->flags[y * d->minw + x] |= 16;
+    }
+  } else {
+    unsigned half = n >> 1;
+    nparts = part_nxn ? 4 : 1;
+    for (i = 0; i < nparts; i++) prev_flag[i] = chd_dec(c, CHD_C_PREV_INTRA);
+    for (i = 0; i < nparts; i++) {
+      if (prev_flag[i]) { mpm_idx[i] = chd_bypass(c) ? (chd_bypass(c) ? 2u : 1u) : 0u; rem[i] = 0; }
+      else { mpm_idx[i] = 0; rem[i] = chd_bypass_n(c, 5); }
+      /* derive the luma mode now: later parts depend on earlier ones */
+      {
+        int px = x0 + (int)((i & 1) * half), py = y0 + (int)((i >> 1) * half);
+        unsigned ca = 1, cb2 = 1, cand[3], mode, sz = part_nxn ? half : n;
+        if (px > 0 && chd_cu_avail(d, px - 1, py)) ca = d->ipm[(unsigned)(py >> 2) * d->minw + (unsigned)((px - 1) >> 2)];
+        if (py > 0 && (py & ((1 << sps->log2_ctb) - 1)) != 0 && chd_cu_avail(d, px, py - 1)) cb2 = d->ipm[(unsigned)((py - 1) >> 2) * d->minw + (unsigned)(px >> 2)];
+        if (ca == cb2) {
+          if (ca < 2) { cand[0] = 0; cand[1] = 1; cand[2] = 26; }
+          else { cand[0] = ca; cand[1] = 2 + ((ca + 29) % 32); cand[2] = 2 + ((ca - 2 + 1) % 32); }
+        } else {
+          cand[0] = ca; cand[1] = cb2;
+          if (ca != 0 && cb2 != 0) cand[2] = 0; else if (ca != 1 && cb2 != 1) cand[2] = 1; else cand[2] = 26;
+        }
+        if (prev_flag[i]) mode = cand[mpm_idx[i]];
+        else {
+          unsigned t;
+          if (cand[0] > cand[1]) { t = cand[0]; cand[0] = cand[1]; cand[1] = t; }
+          if (cand[0] > cand[2]) { t = cand[0]; cand[0] = cand[2]; cand[2] = t; }
+          if (cand[1] > cand[2]) { t = cand[1]; cand[1] = cand[2]; cand[2] = t; }
+          mode = rem[i];
+          for (t = 0; t < 3; t++) if (mode >= cand[t]) mode++;
+        }
+        chd_set_map8(d->ipm, d, px, py, sz, (uint8_t)mode);
+        d->cur_ipm[i] = (uint8_t)mode;
+      }
+    }
+    if (cat) {
+      unsigned nc = (cat == 3 && part_nxn) ? 4 : 1;
+      for (i = 0; i < nc; i++) {
+        chroma_idc[i] = chd_dec(c, CHD_C_CHROMA_MODE) ? chd_bypass_n(c, 2) : 4;
+        d->cur_chroma_mode[i] = (uint8_t)chd_chroma_mode_from(chroma_idc[i], d->cur_ipm[i], sps);
+      }
+    }
+    {
+      unsigned max_depth = sps->max_th_depth_intra + (part_nxn ? 1u : 0u);
+      static const uint8_t z[2] = {0, 0};
+      chd_transform_tree(d, x0, y0, x0, y0, log2, 0, 0, z, z, (int)part_nxn, max_depth, x0, y0, log2);
+    }
+  }
+  if (d->err) return;
+  /* final QP of the CU */
+  chd_set_map8((uint8_t *)d->qp, d, x0, y0, n, (uint8_t)(int8_t)d->qp_y);
+  d->qp_prev = d->qp_y;
+  if (d->cu_transquant_bypass) {
+    unsigned x, y;
+    for (y = (unsigned)y0 >> 2; y < ((unsigned)y0 + n) >> 2; y++) for (x = (unsigned)x0 >> 2; x < ((unsigned)x0 + n) >> 2; x++) d->flags[y * d->minw + x] |= 16;
+  }
+}
+
+static void chd_sao_syntax(chd_ctx *d, unsigned rx, unsigned ry)
+{
+  chd_cabac *c = &d->cb;
+  const chd_sps *sps = d->sps;
+  unsigned ctb = ry * d->ctbs_w + rx, cidx, k, merge_left = 0, merge_up = 0, ncomp = sps->ChromaArrayType ? 3 : 1;
+  chd_sao *s = d->sao + ctb * 3;
+  memset(s, 0, 3 * sizeof *s);
+  if (rx > 0 && d->ctb_slice[ctb - 1] == d->cur_slice + 1) merge_left = chd_dec(c, CHD_C_SAO_MERGE);
+  if (ry > 0 && !merge_left && d->ctb_slice[ctb - d->ctbs_w] == d->cur_slice + 1) merge_up = chd_dec(c, CHD_C_SAO_MERGE);
+  if (merge_left) { memcpy(s, d->sao + (ctb - 1) * 3, 3 * sizeof *s); return; }
+  if (merge_up) { memcpy(s, d->sao + (ctb - d->ctbs_w) * 3, 3 * sizeof *s); return; }
+  for (cidx = 0; cidx < ncomp; cidx++) {
+    unsigned bd = cidx ? sps->bd_c : sps->bd_y, cmax = (1u << ((bd < 10 ? bd : 10) - 5)) - 1;
+    int scale = (int)(cidx ? d->pps->log2_sao_offset_scale_chroma : d->pps->log2_sao_offset_scale_luma);
+    if (!((d->sl.sao_luma && cidx == 0) || (d->sl.sao_chroma && cidx > 0))) continue;
+    if (cidx == 2) { s[2].type = s[1].type; s[2].cls = s[1].cls; }
+    else {
+      s[cidx].type = 0;
+      if (chd_dec(c, CHD_C_SAO_TYPE)) s[cidx].type = chd_bypass(c) ? 2 : 1;
+    }
+    if (!s[cidx].type) continue;
+    {
+      int off[4];
+      for (k = 0; k < 4; k++) { unsigned v = 0; while (v < cmax && chd_bypass(c)) v++; off[k] = (int)v; }
+      if (s[cidx].type == 1) {
+        for (k = 0; k < 4; k++) if (off[k] && chd_bypass(c)) off[k] = -off[k];
+        s[cidx].cls = (uint8_t)chd_bypass_n(c, 5);
+      } else {
+        off[2] = -off[2]; off[3] = -off[3];
+        if (cidx < 2) s[cidx].cls = (uint8_t)chd_bypass_n(c, 2);
+      }
+      for (k = 0; k < 4; k++) s[cidx].off[k] = (int16_t)(off[k] * (1 << scale));
+    }
+  }
+}
+
+static void chd_coding_quadtree(chd_ctx *d, int x0, int y0, unsigned log2, unsigned depth)
+{
+  chd_cabac *c = &d->cb;
+  const chd_sps *sps = d->sps;
+  unsigned n = 1u << log2, split;
+  if ((unsigned)x0 + n <= d->pw[0] && (unsigned)y0 + n <= d->ph[0] && log2 > sps->log2_min_cb) {
+    unsigned inc = 0;
+    if (chd_cu_avail(d, x0 - 1, y0) && d->ctdepth[(unsigned)(y0 >> 2) * d->minw + (unsigned)((x0 - 1) >> 2)] > depth) inc++;
+    if (chd_cu_avail(d, x0, y0 - 1) && d->ctdepth[(unsigned)((y0 - 1) >> 2) * d->minw + (unsigned)(x0 >> 2)] > depth) inc++;
+    split = chd_dec(c, CHD_C_SPLIT + inc);
+  } else split = log2 > sps->log2_min_cb;
+  if (log2 >= d->qg_log2) {
+    int mask = (1 << sps->log2_ctb) - 1, qa, qb;
+    d->is_cu_qp_delta_coded = 0; d->cu_qp_delta_val = 0;
+    qa = (x0 & mask) ? d->qp[(unsigned)(y0 >> 2) * d->minw + (unsigned)((x0 - 1) >> 2)] : d->qp_prev;
+    qb = (y0 & mask) ? d->qp[(unsigned)((y0 - 1) >> 2) * d->minw + (unsigned)(x0 >> 2)] : d->qp_prev;
+    d->qg_pred = (qa + qb + 1) >> 1;
+  }
+  if (d->sl.cu_chroma_qp_offset_enabled && log2 >= sps->log2_ctb - d->pps->diff_cu_chroma_qp_offset_depth) d->is_cu_chroma_qp_offset_coded = 0;
+  if (split) {
+    unsigned h = n >> 1, i;
+    for (i = 0; i < 4; i++) {
+      int x1 = x0 + (int)((i & 1) * h), y1 = y0 + (int)((i >> 1) * h);
+      if ((unsigned)x1 < d->pw[0] && (unsigned)y1 < d->ph[0]) chd_coding_quadtree(d, x1, y1, log2 - 1, depth + 1);
+      if (d->err) return;
+    }
+  } else chd_coding_unit(d, x0, y0, log2, depth);
+}
+
+/* decodes the slice segment data of d->sl from the unescaped NAL */
+static int chd_slice_data(chd_ctx *d, const uint8_t *rbsp, size_t n)
+{
+  const chd_pps *pps = d->pps;
+  const chd_sps *sps = d->sps;
+  chd_cabac *c = &d->cb;
+  unsigned total = d->ctbs_w * d->ctbs_h, addr = d->sl.address;
+  chd_cabac_start(c, rbsp, n, d->sl.data_pos);
+  if (d->sl.dependent && d->have_saved) { memcpy(c->st, d->saved_cb.st, sizeof c->st); memcpy(c->stat_coeff, d->saved_cb.stat_coeff, 4); }
+  else chd_cabac_init_ctx(c, d->slice_qp);
+  if (!d->sl.dependent) { d->qp_prev = d->slice_qp; d->cu_qp_off_cb = d->cu_qp_off_cr = 0; }
+  d->qg_pred = d->qp_prev;
+  for (;;) {
+    unsigned rx = addr % d->ctbs_w, ry = addr / d->ctbs_w, end;
+    if (pps->wpp && rx == 0 && addr != d->sl.address) {
+      /* new substream: re-initialise the arithmetic decoder and synchronise contexts */
+      unsigned ok = ry > 0 && d->ctbs_w > 1 && d->ctb_slice[(ry - 1) * d->ctbs_w + 1] == d->cur_slice + 1;
+      chd_cabac_start(c, rbsp, n, c->pos);
+      if (ok) { memcpy(c->st, d->wpp_cb.st, sizeof c->st); memcpy(c->stat_coeff, d->wpp_cb.stat_coeff, 4); }
+      else chd_cabac_init_ctx(c, d->slice_qp);
+      d->qp_prev = d->slice_qp;
+    } else if (pps->wpp && rx == 0 && addr == d->sl.address && ry > 0 && d->ctbs_w > 1 && d->ctb_slice[(ry - 1) * d->ctbs_w + 1] == d->cur_slice + 1) {
+      memcpy(c->st, d->wpp_cb.st, sizeof c->st); memcpy(c->stat_coeff, d->wpp_cb.stat_coeff, 4);
+    }
+    if (d->ctb_slice[addr]) return CATS_HEVC_DEC_ERROR;
+    d->ctb_slice[addr] = (uint16_t)(d->cur_slice + 1);
+    if (d->sl.sao_luma || d->sl.sao_chroma) chd_sao_syntax(d, rx, ry);
+    else memset(d->sao + addr * 3, 0, 3 * sizeof(chd_sao));
+    chd_coding_quadtree(d, (int)(rx << sps->log2_ctb), (int)(ry << sps->log2_ctb), sps->log2_ctb, 0);
+    if (d->err || c->err) return CATS_HEVC_DEC_ERROR;
+    if (pps->wpp && rx == 1) { memcpy(d->wpp_cb.st, c->st, sizeof c->st); memcpy(d->wpp_cb.stat_coeff, c->stat_coeff, 4); }
+    end = chd_terminate(c);
+    addr++;
+    if (end) break;
+    if (addr >= total) return CATS_HEVC_DEC_ERROR;
+    if (pps->wpp && addr % d->ctbs_w == 0) {
+      if (!chd_terminate(c)) {
+        return CATS_HEVC_DEC_ERROR;
+      }
+      chd_cabac_finish(c);
+    }
+  }
+  memcpy(d->saved_cb.st, c->st, sizeof c->st); memcpy(d->saved_cb.stat_coeff, c->stat_coeff, 4);
+  d->have_saved = 1;
+  return CATS_HEVC_DEC_OK;
+}
+
+/* ---- in-loop filters ---- */
+static const uint8_t chd_beta_tab[52] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 24,
+                                         26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64};
+static const uint8_t chd_tc_tab[54] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4,
+                                       5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24};
+
+static inline int chd_iabs(int v) { return v < 0 ? -v : v; }
+static inline int chd_clip3(int lo, int hi, int v) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* Filters one 4-sample luma edge segment. p points at q0 of line 0; step is the distance across the edge, line the distance along it. */
+static void chd_luma_edge(uint16_t *q0p, ptrdiff_t step, ptrdiff_t line, int beta, int tc, int no_p, int no_q, unsigned bd)
+{
+  int dp0, dp3, dq0, dq3, dpq0, dpq3, dp, dq, d, i;
+  int dsam0, dsam3, strong, dep, deq;
+#define P(i, l) ((int)q0p[(ptrdiff_t)(l) * line - (ptrdiff_t)((i) + 1) * step])
+#define Q(i, l) ((int)q0p[(ptrdiff_t)(l) * line + (ptrdiff_t)(i) * step])
+  dp0 = chd_iabs(P(2, 0) - 2 * P(1, 0) + P(0, 0)); dp3 = chd_iabs(P(2, 3) - 2 * P(1, 3) + P(0, 3));
+  dq0 = chd_iabs(Q(2, 0) - 2 * Q(1, 0) + Q(0, 0)); dq3 = chd_iabs(Q(2, 3) - 2 * Q(1, 3) + Q(0, 3));
+  dpq0 = dp0 + dq0; dpq3 = dp3 + dq3; dp = dp0 + dp3; dq = dq0 + dq3; d = dpq0 + dpq3;
+  if (d >= beta) return;
+  dsam0 = 2 * dpq0 < (beta >> 2) && chd_iabs(P(3, 0) - P(0, 0)) + chd_iabs(Q(0, 0) - Q(3, 0)) < (beta >> 3) && chd_iabs(P(0, 0) - Q(0, 0)) < ((5 * tc + 1) >> 1);
+  dsam3 = 2 * dpq3 < (beta >> 2) && chd_iabs(P(3, 3) - P(0, 3)) + chd_iabs(Q(0, 3) - Q(3, 3)) < (beta >> 3) && chd_iabs(P(0, 3) - Q(0, 3)) < ((5 * tc + 1) >> 1);
+  strong = dsam0 && dsam3;
+  dep = dp < ((beta + (beta >> 1)) >> 3); deq = dq < ((beta + (beta >> 1)) >> 3);
+  for (i = 0; i < 4; i++) {
+    int p0 = P(0, i), p1 = P(1, i), p2 = P(2, i), p3 = P(3, i), q0 = Q(0, i), q1 = Q(1, i), q2 = Q(2, i), q3 = Q(3, i);
+    uint16_t *base = q0p + (ptrdiff_t)i * line;
+    int maxv = (1 << bd) - 1;
+    if (strong) {
+      if (!no_p) {
+        base[-1 * step] = (uint16_t)chd_clip3(p0 - 2 * tc, p0 + 2 * tc, (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+        base[-2 * step] = (uint16_t)chd_clip3(p1 - 2 * tc, p1 + 2 * tc, (p2 + p1 + p0 + q0 + 2) >> 2);
+        base[-3 * step] = (uint16_t)chd_clip3(p2 - 2 * tc, p2 + 2 * tc, (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
+      }
+      if (!no_q) {
+        base[0] = (uint16_t)chd_clip3(q0 - 2 * tc, q0 + 2 * tc, (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
+        base[step] = (uint16_t)chd_clip3(q1 - 2 * tc, q1 + 2 * tc, (p0 + q0 + q1 + q2 + 2) >> 2);
+        base[2 * step] = (uint16_t)chd_clip3(q2 - 2 * tc, q2 + 2 * tc, (p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3);
+      }
+    } else {
+      int delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
+      if (chd_iabs(delta) < tc * 10) {
+        delta = chd_clip3(-tc, tc, delta);
+        if (!no_p) {
+          base[-1 * step] = (uint16_t)chd_clip3(0, maxv, p0 + delta);
+          if (dep) {
+            int dlt = chd_clip3(-(tc >> 1), tc >> 1, (((p2 + p0 + 1) >> 1) - p1 + delta) >> 1);
+            base[-2 * step] = (uint16_t)chd_clip3(0, maxv, p1 + dlt);
+          }
+        }
+        if (!no_q) {
+          base[0] = (uint16_t)chd_clip3(0, maxv, q0 - delta);
+          if (deq) {
+            int dlt = chd_clip3(-(tc >> 1), tc >> 1, (((q2 + q0 + 1) >> 1) - q1 - delta) >> 1);
+            base[step] = (uint16_t)chd_clip3(0, maxv, q1 + dlt);
+          }
+        }
+      }
+    }
+  }
+#undef P
+#undef Q
+}
+
+static void chd_chroma_edge(uint16_t *q0p, ptrdiff_t step, ptrdiff_t line, int count, int tc, int no_p, int no_q, unsigned bd)
+{
+  int i, maxv = (1 << bd) - 1;
+  for (i = 0; i < count; i++) {
+    uint16_t *b = q0p + (ptrdiff_t)i * line;
+    int p0 = b[-step], p1 = b[-2 * step], q0 = b[0], q1 = b[step];
+    int delta = chd_clip3(-tc, tc, ((((q0 - p0) * 4) + p1 - q1 + 4) >> 3));
+    if (!no_p) b[-step] = (uint16_t)chd_clip3(0, maxv, p0 + delta);
+    if (!no_q) b[0] = (uint16_t)chd_clip3(0, maxv, q0 - delta);
+  }
+}
+
+static int chd_chroma_qpc(const chd_ctx *d, int qpi)
+{
+  if (d->sps->ChromaArrayType == 1) return qpi < 30 ? qpi : qpi >= 44 ? qpi - 6 : chd_qpc_tab[qpi - 30];
+  return qpi < 51 ? qpi : 51;
+}
+
+static void chd_deblock(chd_ctx *d)
+{
+  const chd_sps *sps = d->sps;
+  unsigned dir, ux, uy, cat = sps->ChromaArrayType;
+  for (dir = 0; dir < 2; dir++) {
+    for (uy = 0; uy < d->minh; uy++) {
+      for (ux = 0; ux < d->minw; ux++) {
+        unsigned x = ux << 2, y = uy << 2, idx = uy * d->minw + ux, pidx;
+        const chd_slice *sq;
+        unsigned cq, cp;
+        int qpq, qpp, qpl, beta, tc, no_p, no_q, bs_ok = 0;
+        if (dir == 0) { if ((x & 7) || x == 0 || !(d->flags[idx] & 1)) continue; pidx = idx - 1; cp = ((y >> sps->log2_ctb) * d->ctbs_w) + ((x - 1) >> sps->log2_ctb); }
+        else { if ((y & 7) || y == 0 || !(d->flags[idx] & 2)) continue; pidx = idx - d->minw; cp = (((y - 1) >> sps->log2_ctb) * d->ctbs_w) + (x >> sps->log2_ctb); }
+        cq = ((y >> sps->log2_ctb) * d->ctbs_w) + (x >> sps->log2_ctb);
+        sq = &d->slices[d->ctb_slice[cq] - 1];
+        if (sq->deblock_disabled) continue;
+        if (cp != cq && d->ctb_slice[cp] != d->ctb_slice[cq] && !sq->lf_across_slices) continue;
+        bs_ok = 1;
+        (void)bs_ok;
+        qpq = d->qp[idx]; qpp = d->qp[pidx];
+        no_p = (d->flags[pidx] & 16) != 0; no_q = (d->flags[idx] & 16) != 0;
+        qpl = (qpq + qpp + 1) >> 1;
+        beta = chd_beta_tab[chd_clip3(0, 51, qpl + (sq->beta_div2 * 2))] * (1 << (sps->bd_y - 8));
+        tc = chd_tc_tab[chd_clip3(0, 53, qpl + 2 + (sq->tc_div2 * 2))] * (1 << (sps->bd_y - 8));
+        {
+          uint16_t *q0 = d->pl[0] + (size_t)y * d->stride[0] + x;
+          chd_luma_edge(q0, dir == 0 ? 1 : (ptrdiff_t)d->stride[0], dir == 0 ? (ptrdiff_t)d->stride[0] : 1, beta, tc, no_p, no_q, sps->bd_y);
+        }
+        if (cat) {
+          unsigned c;
+          unsigned cx = x >> d->subw, cy = y >> d->subh;
+          if ((dir == 0 && (cx & 7)) || (dir == 1 && (cy & 7))) continue;
+          for (c = 1; c <= 2; c++) {
+            int off = c == 1 ? d->pps->cb_qp_offset : d->pps->cr_qp_offset;
+            int qpc = chd_chroma_qpc(d, qpl + off), ctc;
+            int count = dir == 0 ? (int)(4u >> d->subh) : (int)(4u >> d->subw);
+            ctc = chd_tc_tab[chd_clip3(0, 53, qpc + 2 + (sq->tc_div2 * 2))] * (1 << (sps->bd_c - 8));
+            chd_chroma_edge(d->pl[c] + (size_t)cy * d->stride[c] + cx, dir == 0 ? 1 : (ptrdiff_t)d->stride[c], dir == 0 ? (ptrdiff_t)d->stride[c] : 1, count, ctc, no_p, no_q, sps->bd_c);
+          }
+        }
+      }
+    }
+  }
+}
+
+static void chd_sao_apply(chd_ctx *d)
+{
+  const chd_sps *sps = d->sps;
+  unsigned cidx, ncomp = sps->ChromaArrayType ? 3 : 1;
+  unsigned rx, ry;
+  for (cidx = 0; cidx < ncomp; cidx++) {
+    unsigned sw = cidx ? d->subw : 0, sh = cidx ? d->subh : 0, w = d->pw[cidx], h = d->ph[cidx], stride = d->stride[cidx];
+    unsigned bd = cidx ? sps->bd_c : sps->bd_y, any = 0;
+    uint16_t *src, *pl = d->pl[cidx];
+    for (rx = 0; rx < d->ctbs_w * d->ctbs_h; rx++) if (d->sao[rx * 3 + cidx].type) any = 1;
+    if (!any) continue;
+    src = (uint16_t *)malloc((size_t)stride * h * sizeof(uint16_t));
+    if (!src) { d->err = 1; return; }
+    memcpy(src, pl, (size_t)stride * h * sizeof(uint16_t));
+    for (ry = 0; ry < d->ctbs_h; ry++)
+      for (rx = 0; rx < d->ctbs_w; rx++) {
+        unsigned ctb = ry * d->ctbs_w + rx;
+        const chd_sao *s = &d->sao[ctb * 3 + cidx];
+        unsigned cw = (1u << sps->log2_ctb) >> sw, chh = (1u << sps->log2_ctb) >> sh;
+        unsigned x0 = rx * cw, y0 = ry * chh, x1 = x0 + cw < w ? x0 + cw : w, y1 = y0 + chh < h ? y0 + chh : h, x, y;
+        const chd_slice *sc = &d->slices[d->ctb_slice[ctb] - 1];
+        int maxv = (1 << bd) - 1;
+        if (!s->type) continue;
+        if (s->type == 1) {
+          int table[32], k;
+          unsigned shift = bd - 5;
+          memset(table, 0, sizeof table);
+          for (k = 0; k < 4; k++) table[(k + s->cls) & 31] = s->off[k];
+          for (y = y0; y < y1; y++)
+            for (x = x0; x < x1; x++) {
+              if (d->flags[((y << sh) >> 2) * d->minw + ((x << sw) >> 2)] & 16) continue;
+              pl[y * stride + x] = (uint16_t)chd_clip3(0, maxv, (int)src[y * stride + x] + table[src[y * stride + x] >> shift]);
+            }
+        } else {
+          static const int8_t hp[4][2] = {{-1, 1}, {0, 0}, {-1, 1}, {1, -1}}, vp[4][2] = {{0, 0}, {-1, 1}, {-1, 1}, {-1, 1}};
+          for (y = y0; y < y1; y++)
+            for (x = x0; x < x1; x++) {
+              int k, edge = 2, skip = 0;
+              if (d->flags[((y << sh) >> 2) * d->minw + ((x << sw) >> 2)] & 16) continue;
+              for (k = 0; k < 2 && !skip; k++) {
+                int xn = (int)x + hp[s->cls][k], yn = (int)y + vp[s->cls][k];
+                int a = src[y * stride + x], b;
+                if (xn < 0 || yn < 0 || (unsigned)xn >= w || (unsigned)yn >= h) { skip = 1; break; }
+                {
+                  unsigned cn = ((unsigned)(yn << sh) >> sps->log2_ctb) * d->ctbs_w + ((unsigned)(xn << sw) >> sps->log2_ctb);
+                  if (cn != ctb && d->ctb_slice[cn] != d->ctb_slice[ctb]) {
+                    const chd_slice *other = &d->slices[d->ctb_slice[cn] - 1];
+                    if (d->ctb_slice[cn] < d->ctb_slice[ctb] ? !sc->lf_across_slices : !other->lf_across_slices) { skip = 1; break; }
+                  }
+                }
+                b = src[(unsigned)yn * stride + (unsigned)xn];
+                edge += (a > b) - (a < b);
+              }
+              if (skip) continue;
+              if (edge == 2) continue;
+              {
+                int ei = edge == 0 ? 0 : edge == 1 ? 1 : edge == 3 ? 2 : 3;
+                pl[y * stride + x] = (uint16_t)chd_clip3(0, maxv, (int)src[y * stride + x] + s->off[ei]);
+              }
+            }
+        }
+      }
+    free(src);
+  }
+}
+
+/* ---- public API ---- */
+typedef struct {
+  unsigned width, height, chroma_format_idc, bit_depth_y, bit_depth_c;
+  unsigned has_colour, full_range, matrix; /* from the VUI when present */
+  unsigned pw[3], ph[3], stride[3];
+  uint16_t *plane[3]; /* cropped views are described by crop_*; planes hold the full coded picture */
+  unsigned crop_l, crop_t; /* luma units; width/height are the cropped size */
+} cats_hevc_picture;
+
+typedef struct {
+  chd_sps *sps; chd_pps *pps;
+  chd_ctx *c; int started, finished;
+  chd_slice prev;
+} chd_dstate;
+
+static void chd_ctx_free(chd_ctx *c)
+{
+  unsigned i;
+  if (!c) return;
+  for (i = 0; i < 3; i++) free(c->pl[i]);
+  free(c->cus); free(c->done_slice); free(c->ipm); free(c->ctdepth); free(c->qp); free(c->flags); free(c->ctb_slice); free(c->sao); free(c->slices);
+  free(c);
+}
+
+static int chd_start_picture(chd_dstate *D, const chd_sps *sps, const chd_pps *pps)
+{
+  chd_ctx *c = (chd_ctx *)calloc(1, sizeof *c);
+  unsigned i, units, nctb;
+  if (!c) return CATS_HEVC_DEC_NOMEM;
+  chd_init_tables(c);
+  c->sps = sps; c->pps = pps;
+  c->ctb = 1u << sps->log2_ctb;
+  c->ctbs_w = (sps->width + c->ctb - 1) >> sps->log2_ctb; c->ctbs_h = (sps->height + c->ctb - 1) >> sps->log2_ctb;
+  c->minw = sps->width >> 2; c->minh = sps->height >> 2;
+  c->subw = (sps->chroma_format_idc == 1 || sps->chroma_format_idc == 2) ? 1 : 0;
+  c->subh = sps->chroma_format_idc == 1 ? 1 : 0;
+  c->qg_log2 = sps->log2_ctb - pps->diff_cu_qp_delta_depth;
+  units = c->minw * c->minh; nctb = c->ctbs_w * c->ctbs_h;
+  for (i = 0; i < (sps->chroma_format_idc ? 3u : 1u); i++) {
+    c->pw[i] = i ? sps->width >> c->subw : sps->width; c->ph[i] = i ? sps->height >> c->subh : sps->height; c->stride[i] = c->pw[i];
+    c->pl[i] = (uint16_t *)malloc((size_t)c->pw[i] * c->ph[i] * sizeof(uint16_t));
+    if (!c->pl[i]) { chd_ctx_free(c); return CATS_HEVC_DEC_NOMEM; }
+    memset(c->pl[i], 0, (size_t)c->pw[i] * c->ph[i] * sizeof(uint16_t));
+  }
+  c->cus = (uint16_t *)calloc(units, 2); c->done_slice = (uint16_t *)calloc(units, 2);
+  c->ipm = (uint8_t *)calloc(units, 1); c->ctdepth = (uint8_t *)calloc(units, 1); c->qp = (int8_t *)calloc(units, 1); c->flags = (uint8_t *)calloc(units, 1);
+  c->ctb_slice = (uint16_t *)calloc(nctb, 2); c->sao = (chd_sao *)calloc((size_t)nctb * 3, sizeof(chd_sao));
+  c->slices_cap = 8; c->slices = (chd_slice *)calloc(c->slices_cap, sizeof(chd_slice));
+  if (!c->cus || !c->done_slice || !c->ipm || !c->ctdepth || !c->qp || !c->flags || !c->ctb_slice || !c->sao || !c->slices) { chd_ctx_free(c); return CATS_HEVC_DEC_NOMEM; }
+  D->c = c; D->started = 1;
+  return CATS_HEVC_DEC_OK;
+}
+
+static int chd_nal(chd_dstate *D, const uint8_t *nal, size_t n)
+{
+  unsigned type, layer;
+  uint8_t *rbsp;
+  size_t rn;
+  int ret = CATS_HEVC_DEC_OK;
+  if (n < 3 || (nal[0] & 0x80) || !(nal[1] & 7)) return CATS_HEVC_DEC_ERROR;
+  type = (nal[0] >> 1) & 0x3f; layer = ((nal[0] & 1u) << 5) | (nal[1] >> 3);
+  if (layer) return CATS_HEVC_DEC_OK;
+  if (type != 33 && type != 34 && type > 21) return CATS_HEVC_DEC_OK;
+  if (type > 9 && type < 16) return CATS_HEVC_DEC_OK;
+  if (D->started && (type == 33 || type == 34 || (type <= 21 && (nal[2] & 0x80)))) {
+    D->finished = 1;
+    return CATS_HEVC_DEC_OK;
+  }
+  rbsp = (uint8_t *)malloc(n);
+  if (!rbsp) return CATS_HEVC_DEC_NOMEM;
+  rn = chd_unescape(nal + 2, n - 2, rbsp);
+  if (type == 33) {
+    chd_sps tmp;
+    int rr = chd_parse_sps(rbsp, rn, &tmp);
+    if (rr == 0 && tmp.id < 16) D->sps[tmp.id] = tmp;
+    else ret = CATS_HEVC_DEC_ERROR;
+  } else if (type == 34) {
+    chd_pps tmp;
+    int rr = chd_parse_pps(rbsp, rn, D->sps, &tmp);
+    if (rr == 0) D->pps[tmp.id] = tmp;
+    else ret = CATS_HEVC_DEC_ERROR;
+  } else if (type <= 21) {
+    chd_br b = {rbsp, rn, 0, 0};
+    chd_slice sl;
+    const chd_sps *sps = NULL; const chd_pps *pps = NULL;
+    ret = chd_parse_slice_header(&b, type, D->sps, D->pps, D->started ? &D->prev : NULL, &sl, &sps, &pps);
+    if (ret == 0) {
+      if (sl.first_in_pic && D->started) { D->finished = 1; free(rbsp); return CATS_HEVC_DEC_OK; }
+      if (sl.first_in_pic || !D->started) {
+        if (!sl.first_in_pic) { free(rbsp); return CATS_HEVC_DEC_ERROR; }
+        if (pps->diff_cu_qp_delta_depth > sps->log2_ctb - sps->log2_min_cb ||
+            pps->diff_cu_chroma_qp_offset_depth > sps->log2_ctb - sps->log2_min_cb ||
+            (sps->pcm && (sps->log2_min_pcm < 3 || sps->log2_max_pcm < sps->log2_min_pcm || sps->log2_max_pcm > 5 ||
+                          sps->pcm_bd_y > sps->bd_y || sps->pcm_bd_c > sps->bd_c)) ||
+            pps->tiles || sps->extended_precision || sps->cabac_bypass_alignment || pps->cross_component_pred || sps->separate_colour_plane ||
+            sps->ts_rotation || sps->bd_y > 12 || sps->bd_c > 12 || (sps->width & ((1u << sps->log2_min_cb) - 1)) || (sps->height & ((1u << sps->log2_min_cb) - 1))) {
+          free(rbsp); return CATS_HEVC_DEC_UNSUPPORTED;
+        }
+        ret = chd_start_picture(D, sps, pps);
+        if (ret) { free(rbsp); return ret; }
+        D->c->cur_slice = 0 - 1u;
+      }
+      {
+        chd_ctx *c = D->c;
+        if (sps != c->sps || pps != c->pps) { free(rbsp); return CATS_HEVC_DEC_ERROR; }
+        c->pps = pps; c->sl = sl;
+        if (!sl.dependent) {
+          c->cur_slice++;
+          if (c->cur_slice + 1 >= 65535u) { free(rbsp); return CATS_HEVC_DEC_ERROR; }
+          if (c->cur_slice >= c->slices_cap) {
+            chd_slice *ns = (chd_slice *)realloc(c->slices, c->slices_cap * 2 * sizeof(chd_slice));
+            if (!ns) { free(rbsp); return CATS_HEVC_DEC_NOMEM; }
+            c->slices = ns; c->slices_cap *= 2;
+          }
+          c->slices[c->cur_slice] = sl;
+          c->slice_addr_rs = sl.address;
+          c->slice_qp = pps->init_qp + sl.qp_delta;
+        }
+        D->prev = sl;
+        ret = chd_slice_data(c, rbsp, rn);
+      }
+    }
+  }
+  free(rbsp);
+  return ret;
+}
+
+static int chd_finish(chd_dstate *D, cats_hevc_picture *pic)
+{
+  chd_ctx *c = D->c;
+  const chd_sps *sps;
+  unsigned i;
+  if (!c) return CATS_HEVC_DEC_ERROR;
+  for (i = 0; i < c->ctbs_w * c->ctbs_h; i++)
+    if (!c->ctb_slice[i]) return CATS_HEVC_DEC_ERROR;
+  sps = c->sps;
+  chd_deblock(c);
+  chd_sao_apply(c);
+  if (c->err) return CATS_HEVC_DEC_ERROR;
+  memset(pic, 0, sizeof *pic);
+  pic->chroma_format_idc = sps->chroma_format_idc; pic->bit_depth_y = sps->bd_y; pic->bit_depth_c = sps->bd_c;
+  pic->crop_l = sps->crop_l; pic->crop_t = sps->crop_t;
+  pic->width = sps->width - sps->crop_l - sps->crop_r; pic->height = sps->height - sps->crop_t - sps->crop_b;
+  pic->has_colour = sps->vui_colour_present; pic->full_range = sps->vui_full_range; pic->matrix = sps->vui_matrix;
+  for (i = 0; i < 3; i++) { pic->plane[i] = c->pl[i]; c->pl[i] = NULL; pic->pw[i] = c->pw[i]; pic->ph[i] = c->ph[i]; pic->stride[i] = c->stride[i]; }
+  return CATS_HEVC_DEC_OK;
+}
+
+static inline void cats_hevc_picture_free(cats_hevc_picture *p)
+{
+  unsigned i;
+  if (!p) return;
+  for (i = 0; i < 3; i++) free(p->plane[i]);
+  memset(p, 0, sizeof *p);
+}
+
+static void chd_dec_free(chd_dstate *D)
+{
+  chd_ctx_free(D->c);
+  free(D->sps); free(D->pps);
+}
+
+static int chd_dec_init(chd_dstate *D)
+{
+  memset(D, 0, sizeof *D);
+  D->sps = (chd_sps *)calloc(16, sizeof(chd_sps)); D->pps = (chd_pps *)calloc(64, sizeof(chd_pps));
+  return D->sps && D->pps ? 0 : -1;
+}
+
+static int chd_map_err(int r)
+{
+  return r == CATS_HEVC_DEC_OK ? CATS_OK : r == CATS_HEVC_DEC_UNSUPPORTED ? CATS_ERR_UNSUPPORTED : r == CATS_HEVC_DEC_NOMEM ? CATS_ERR_NOMEM : CATS_ERR_DECODE;
+}
+
+/* Iterate over NAL units without their start codes or trailing zero bytes. */
+static int chd_annexb_next(const uint8_t *src, size_t n, size_t *cursor,
+                           const uint8_t **nal, size_t *len)
+{
+  size_t start = *cursor, end;
+  if (start == SIZE_MAX) return 0;
+  end = start;
+  while (n - end >= 3 && (src[end] || src[end + 1] || src[end + 2] != 1)) end++;
+  *cursor = n - end >= 3 ? end + 3 : SIZE_MAX;
+  if (n - end < 3) end = n;
+  while (end > start && !src[end - 1]) end--;
+  *nal = src + start;
+  *len = end - start;
+  return 1;
+}
+
+/* Start the iterator after the leading start code. */
+static size_t chd_annexb_start(const uint8_t *src, size_t n)
+{
+  size_t i = 0;
+  while (i < n && !src[i]) i++;
+  return i >= 2 && i < n && src[i] == 1 ? i + 1 : SIZE_MAX;
+}
+
+/* Decodes the first picture of an Annex-B byte stream (intra slices only). */
+static inline int cats_hevc_decode_annexb_picture(const uint8_t *src, size_t n, cats_hevc_picture *pic)
+{
+  chd_dstate D;
+  const uint8_t *nal;
+  size_t cursor, len;
+  int r = CATS_HEVC_DEC_OK;
+  if (!src || !n || !pic) return CATS_ERR_ARG;
+  cursor = chd_annexb_start(src, n);
+  if (chd_dec_init(&D)) { chd_dec_free(&D); return CATS_ERR_NOMEM; }
+  while (chd_annexb_next(src, n, &cursor, &nal, &len)) {
+    r = chd_nal(&D, nal, len);
+    if (r || D.finished) break;
+  }
+  if (!r && D.started) r = chd_finish(&D, pic);
+  else if (!r) r = CATS_HEVC_DEC_ERROR;
+  chd_dec_free(&D);
+  return chd_map_err(r);
+}
+
+/* Load parameter sets and return the NAL length field width on success. */
+static int chd_hvcc_config(chd_dstate *D, const uint8_t *hvcc, size_t n, unsigned *nl)
+{
+  size_t p = 23;
+  if (n < p || hvcc[0] != 1) return CATS_ERR_FORMAT;
+  for (unsigned a = 0; a < hvcc[22]; a++) {
+    unsigned count;
+    if (n - p < 3) return CATS_ERR_DECODE;
+    count = ((unsigned)hvcc[p + 1] << 8) | hvcc[p + 2];
+    p += 3;
+    for (unsigned k = 0; k < count; k++) {
+      size_t len;
+      int r;
+      if (n - p < 2) return CATS_ERR_DECODE;
+      len = ((size_t)hvcc[p] << 8) | hvcc[p + 1];
+      p += 2;
+      if (len > n - p) return CATS_ERR_DECODE;
+      r = chd_map_err(chd_nal(D, hvcc + p, len));
+      if (r) return r;
+      if (D->started) return CATS_ERR_DECODE;
+      p += len;
+    }
+  }
+  if (p != n) return CATS_ERR_DECODE;
+  *nl = (hvcc[21] & 3u) + 1;
+  return CATS_OK;
+}
+
+static int chd_hvcc_sample(chd_dstate *D, unsigned nl, const uint8_t *data, size_t n)
+{
+  size_t i = 0;
+  while (!D->finished && nl <= n - i) {
+    size_t len = 0;
+    int r;
+    for (unsigned j = 0; j < nl; j++) len = (len << 8) | data[i + j];
+    i += nl;
+    if (len > n - i) return CATS_ERR_DECODE;
+    r = chd_map_err(chd_nal(D, data + i, len));
+    if (r) return r;
+    i += len;
+  }
+  if ((!D->finished && i != n) || !D->started) return CATS_ERR_DECODE;
+  return CATS_OK;
+}
+
+/* Decodes one HEIF item: hvcC is the HEVCDecoderConfigurationRecord, data holds length-prefixed NAL units. */
+static inline int cats_hevc_decode_hvcc_picture(const uint8_t *hvcc, size_t hn, const uint8_t *data, size_t n, cats_hevc_picture *pic)
+{
+  chd_dstate D;
+  unsigned nl;
+  int r;
+  if (!hvcc || !data || !pic) return CATS_ERR_ARG;
+  if (hn < 23 || hvcc[0] != 1) return CATS_ERR_FORMAT;
+  if (chd_dec_init(&D)) { chd_dec_free(&D); return CATS_ERR_NOMEM; }
+  r = chd_hvcc_config(&D, hvcc, hn, &nl);
+  if (!r) r = chd_hvcc_sample(&D, nl, data, n);
+  if (!r) r = chd_map_err(chd_finish(&D, pic));
+  chd_dec_free(&D);
+  return r;
+}
+
+/* YCbCr -> RGBA8. matrix: ITU-T H.273 matrix_coefficients (0 = GBR identity); chroma is replicated. */
+static inline int cats_hevc_picture_to_rgba(const cats_hevc_picture *pic, unsigned matrix, int full_range, cats_image *im)
+{
+  unsigned x, y, bd, bdc, sw, sh;
+  int r;
+  float kr = 0.299f, kb = 0.114f, kg;
+  if (!pic || !im || !pic->plane[0]) return CATS_ERR_ARG;
+  bd = pic->bit_depth_y; bdc = pic->bit_depth_c;
+  if (bd < 8 || bd > 12 || bdc < 8 || bdc > 12) return CATS_ERR_ARG;
+  r = cats__image_alloc(im, pic->width, pic->height);
+  if (r) return (int)r;
+  sw = pic->chroma_format_idc == 1 || pic->chroma_format_idc == 2; sh = pic->chroma_format_idc == 1;
+  switch (matrix) {
+    case 1: kr = 0.2126f; kb = 0.0722f; break;
+    case 4: kr = 0.30f; kb = 0.11f; break;
+    case 7: kr = 0.212f; kb = 0.087f; break;
+    case 9: case 10: kr = 0.2627f; kb = 0.0593f; break;
+    default: break;
+  }
+  kg = 1.0f - kr - kb;
+  {
+    float ys = full_range ? 255.0f / (float)((1 << bd) - 1) : 255.0f / (219.0f * (float)(1 << (bd - 8))), yo = full_range ? 0.0f : 16.0f * (float)(1 << (bd - 8));
+    float cs = full_range ? 255.0f / (float)((1 << bdc) - 1) : 255.0f / (224.0f * (float)(1 << (bdc - 8))), co = 128.0f * (float)(1 << (bdc - 8));
+    for (y = 0; y < pic->height; y++) {
+      uint8_t *row = im->rgba + (size_t)y * pic->width * 4;
+      const uint16_t *yp = pic->plane[0] + (size_t)(y + pic->crop_t) * pic->stride[0] + pic->crop_l;
+      for (x = 0; x < pic->width; x++) {
+        float Y = ((float)yp[x] - yo) * ys, R, G, B;
+        if (!pic->chroma_format_idc) {
+          float v = Y < 0 ? 0 : Y > 255 ? 255 : Y;
+          row[x * 4] = row[x * 4 + 1] = row[x * 4 + 2] = (uint8_t)(v + 0.5f); row[x * 4 + 3] = 255;
+          continue;
+        }
+        {
+          size_t cx = ((size_t)x + pic->crop_l) >> sw, cy = ((size_t)y + pic->crop_t) >> sh;
+          float U = ((float)pic->plane[1][cy * pic->stride[1] + cx] - co) * cs, V = ((float)pic->plane[2][cy * pic->stride[2] + cx] - co) * cs;
+          if (matrix == 0) {
+            float scale = full_range ? 255.0f / ((1u << bdc) - 1) : 255.0f / (219u << (bdc - 8));
+            float offset = full_range ? 0.0f : (float)(16u << (bdc - 8));
+            G = Y;
+            B = (pic->plane[1][cy * pic->stride[1] + cx] - offset) * scale;
+            R = (pic->plane[2][cy * pic->stride[2] + cx] - offset) * scale;
+          }
+          else { R = Y + 2.0f * (1.0f - kr) * V; B = Y + 2.0f * (1.0f - kb) * U; G = (Y - kr * R - kb * B) / kg; }
+        }
+        R = R < 0 ? 0 : R > 255 ? 255 : R; G = G < 0 ? 0 : G > 255 ? 255 : G; B = B < 0 ? 0 : B > 255 ? 255 : B;
+        row[x * 4] = (uint8_t)(R + 0.5f); row[x * 4 + 1] = (uint8_t)(G + 0.5f); row[x * 4 + 2] = (uint8_t)(B + 0.5f); row[x * 4 + 3] = 255;
+      }
+    }
+  }
+  return CATS_OK;
+}
+static void chd_reset_picture(chd_dstate *D)
+{
+  chd_ctx_free(D->c);
+  D->c = NULL;
+  D->started = D->finished = 0;
+}
+
+static int chd_video_rate(cats_video *out, uint64_t num, uint64_t den)
+{
+  uint64_t a = num, b = den;
+  if (!num || !den) return CATS_ERR_UNSUPPORTED;
+  while (b) { uint64_t t = a % b; a = b; b = t; }
+  num /= a;
+  den /= a;
+  if (num > UINT32_MAX || den > UINT32_MAX ||
+      (out->frames && (out->fps_num != num || out->fps_den != den)))
+    return CATS_ERR_UNSUPPORTED;
+  out->fps_num = (uint32_t)num;
+  out->fps_den = (uint32_t)den;
+  return CATS_OK;
+}
+
+static int chd_video_append(chd_dstate *D, cats_video *out, size_t *capacity)
+{
+  const size_t limit = (size_t)128 * 1024 * 1024;
+  cats_hevc_picture pic;
+  cats_image im = {0};
+  size_t bytes = 0, used = 0, needed;
+  int r;
+  r = chd_map_err(chd_finish(D, &pic));
+  if (r) return r;
+  if (out->frames && (out->width != pic.width || out->height != pic.height)) {
+    r = CATS_ERR_UNSUPPORTED;
+  } else if ((uint64_t)pic.width * pic.height > limit / 4) {
+    r = CATS_ERR_UNSUPPORTED;
+  } else {
+    bytes = (size_t)pic.width * pic.height * 4;
+    used = out->frames * bytes;
+    if (bytes > limit - used) r = CATS_ERR_UNSUPPORTED;
+  }
+  if (!r) r = cats_hevc_picture_to_rgba(&pic, pic.has_colour ? pic.matrix : 6, pic.full_range, &im);
+  cats_hevc_picture_free(&pic);
+  if (r) return r;
+  needed = used + bytes;
+  if (needed > *capacity) {
+    size_t grown = *capacity * 2;
+    uint8_t *rgba;
+    if (grown < needed) grown = needed;
+    if (grown > limit) grown = limit;
+    rgba = (uint8_t *)realloc(out->rgba, grown);
+    if (!rgba) { cats_image_free(&im); return CATS_ERR_NOMEM; }
+    out->rgba = rgba;
+    *capacity = grown;
+  }
+  memcpy(out->rgba + used, im.rgba, bytes);
+  out->width = im.width; out->height = im.height;
+  out->frames++;
+  cats_image_free(&im);
+  return CATS_OK;
+}
+
+static int chd_append_annexb_picture(chd_dstate *D, cats_video *out, size_t *capacity)
+{
+  const chd_sps *sps = D->c->sps;
+  int r = sps->vui_time_scale && sps->vui_frame_ticks ?
+      chd_video_rate(out, sps->vui_time_scale, sps->vui_frame_ticks) : chd_video_rate(out, 25, 1);
+  if (!r) r = chd_video_append(D, out, capacity);
+  return r;
+}
+
+/* Decode all intra pictures in an Annex-B stream with a fixed size and nominal rate. */
+static inline int cats_hevc_video_decode(const uint8_t *src, size_t n, cats_video *out)
+{
+  chd_dstate D;
+  const uint8_t *nal;
+  size_t cursor, len, capacity = 0;
+  int r = CATS_OK;
+  if (!out) return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  if (!src || !n) return CATS_ERR_ARG;
+  cursor = chd_annexb_start(src, n);
+  if (cursor == SIZE_MAX) return CATS_ERR_FORMAT;
+  if (chd_dec_init(&D)) { chd_dec_free(&D); return CATS_ERR_NOMEM; }
+  while (chd_annexb_next(src, n, &cursor, &nal, &len)) {
+    r = chd_map_err(chd_nal(&D, nal, len));
+    if (r) break;
+    if (D.finished) {
+      r = chd_append_annexb_picture(&D, out, &capacity);
+      if (r) break;
+      chd_reset_picture(&D);
+      r = chd_map_err(chd_nal(&D, nal, len));
+      if (r) break;
+    }
+  }
+  if (!r && D.started) r = chd_append_annexb_picture(&D, out, &capacity);
+  if (!r && !out->frames) r = CATS_ERR_DECODE;
+  chd_dec_free(&D);
+  if (r) cats_video_free(out);
+  return r;
+}
+/* ==== HEVC decoder (end) ==== */
+
+/* Decode the first intra picture of an Annex-B HEVC stream to RGBA8. */
+static inline int cats_hevc_image_decode(const uint8_t *src, size_t n, cats_image *out)
+{
+  cats_hevc_picture pic;
+  int r;
+  if (!out) return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  if (!src) return CATS_ERR_ARG;
+  size_t pos = 0;
+  while (pos < n && !src[pos]) pos++;
+  if (pos < 2 || n - pos < 3 || src[pos] != 1 ||
+      (src[pos + 1] & 0x80) || !(src[pos + 2] & 7))
+    return CATS_ERR_FORMAT;
+  /* An intra HEVC bytestream begins with a non-VCL NAL, such as VPS or SPS. */
+  if (((src[pos + 1] >> 1) & 63) < 32) return CATS_ERR_FORMAT;
+  r = cats_hevc_decode_annexb_picture(src, n, &pic);
+  if (r) return r;
+  r = cats_hevc_picture_to_rgba(&pic, pic.has_colour ? pic.matrix : 6, pic.full_range, out);
+  cats_hevc_picture_free(&pic);
+  return r;
+}
+/* The common encoding API has no still-image options for HEVC. */
+static inline int cats_hevc_image_encode(const cats_image *in, const cats_options *opt,
+                                         uint8_t **out, size_t *out_n)
+{
+  (void)in; (void)opt; (void)out; (void)out_n;
+  return CATS_ERR_UNSUPPORTED;
+}
+#endif /* CATS_HEVC_DECODER_V1 */

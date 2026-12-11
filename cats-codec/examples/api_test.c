@@ -80,6 +80,12 @@ static void test_image(const char *name, idec_t dec, ienc_t enc, int exact, int 
       CHECK(b.width == a.width && b.height == a.height, "image size");
       if (exact) {
         CHECK(!memcmp(a.rgba, b.rgba, (size_t)a.width * a.height * 4), "image lossless");
+      } else if (b.width == a.width && b.height == a.height) {
+        /* lossy codecs: mean absolute error stays small */
+        unsigned long long err = 0;
+        size_t k;
+        for (k = 0; k < (size_t)a.width * a.height * 4; k++) err += (unsigned long long)abs((int)a.rgba[k] - (int)b.rgba[k]);
+        CHECK(err / ((size_t)a.width * a.height * 4) < 24, "image lossy error");
       }
       cats_image_free(&b);
     }
@@ -87,6 +93,33 @@ static void test_image(const char *name, idec_t dec, ienc_t enc, int exact, int 
   }
   cats_image_free(&a);
   printf("image %-5s %s\n", name, failures ? "(failures so far)" : "ok");
+}
+
+static void test_png_tail(void)
+{
+  static const unsigned char tail[] = {0, 0, 0, 32, 'I', 'D', 'A', 'T', 1, 2, 3, 4};
+  unsigned char rgba[] = {235, 195, 218, 255};
+  cats_image src = {1, 1, rgba}, decoded;
+  uint8_t *png = NULL;
+  size_t n = 0;
+  int rc = cats_png_image_encode(&src, NULL, &png, &n);
+  CHECK(rc == CATS_OK, "encode PNG with trailing-data test");
+  if (rc != CATS_OK) return;
+  uint8_t *with_tail = (uint8_t *)realloc(png, n + sizeof tail);
+  CHECK(with_tail != NULL, "allocate PNG with trailing data");
+  if (!with_tail) { free(png); return; }
+  memcpy(with_tail + n, tail, sizeof tail);
+  rc = cats_png_image_decode(with_tail, n + sizeof tail, &decoded);
+  CHECK(rc == CATS_OK, "PNG stops at a valid IEND before appended data");
+  if (rc == CATS_OK) {
+    CHECK(decoded.width == 1 && decoded.height == 1 && !memcmp(decoded.rgba, rgba, 4),
+          "appended data does not change PNG pixels");
+    cats_image_free(&decoded);
+  }
+  with_tail[n - 1] ^= 1;
+  CHECK(cats_png_image_decode(with_tail, n + sizeof tail, &decoded) != CATS_OK,
+        "bad IEND CRC still fails with appended data");
+  free(with_tail);
 }
 
 static int encode_lossless_webp(const cats_image *im, const cats_options *opt, uint8_t **out, size_t *n)
@@ -136,6 +169,7 @@ static void test_audio(const char *name, adec_t dec, aenc_t enc, int exact, int 
 int main(void)
 {
   test_image("png", cats_png_image_decode, cats_png_image_encode, 1, 1);
+  test_png_tail();
   test_image("bmp", cats_bmp_image_decode, cats_bmp_image_encode, 1, 1);
   test_image("tga", cats_tga_image_decode, cats_tga_image_encode, 1, 1);
   test_image("tiff", cats_tiff_image_decode, cats_tiff_image_encode, 1, 1);
@@ -143,10 +177,10 @@ int main(void)
   test_image("qoi", cats_qoi_image_decode, cats_qoi_image_encode, 1, 1);
   test_image("jpeg", cats_jpeg_image_decode, cats_jpeg_image_encode, 0, 1);
   test_image("gif", cats_gif_image_decode, cats_gif_image_encode, 0, 1);
-  test_image("webp", cats_webp_image_decode, cats_webp_image_encode, 0, 0);
+  test_image("webp", cats_webp_image_decode, cats_webp_image_encode, 0, 1);
   test_image("webp lossless", cats_webp_image_decode, encode_lossless_webp, 1, 1);
   test_image("dds", cats_dds_image_decode, cats_dds_image_encode, 1, 1);
-  test_image("jxl", cats_jxl_image_decode, cats_jxl_image_encode, 0, 0);
+  test_image("jxl", cats_jxl_image_decode, cats_jxl_image_encode, 1, 1);
   test_audio("wav", cats_wav_audio_decode, cats_wav_audio_encode, 1, 1);
   test_audio("flac", cats_flac_audio_decode, cats_flac_audio_encode, 1, 1);
   test_audio("caf", cats_caf_audio_decode, cats_caf_audio_encode, 1, 1);

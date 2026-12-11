@@ -23,7 +23,7 @@
  * Same API in every cats_*.h image codec (CATS_OK = 0, errors are CATS_ERR_* < 0):
  *	int cats_jxl_image_decode(const uint8_t *src, size_t n, cats_image *out);
  *	int cats_jxl_image_encode(const cats_image *in, const cats_options *opt, uint8_t **out, size_t *out_n);
- * Note: encode only (lossless).
+ * Note: lossless encode; decode supports Modular and VarDCT (see the JPEG XL decoder section).
  */
 #ifndef CATS_CAF_IMPLEMENTATION
 #define CATS_CAF_IMPLEMENTATION
@@ -89912,7 +89912,7 @@ static inline uint8_t header_predict(const uint8_t *header, uint32_t icc_size, u
       return "PPL"[i - 41];
     if (header[40] == 'M')
       return "SFT"[i - 41];
-    if (header[40] == 'S') {
+    if (header[40] == 'S' && i >= 42) {
       if (header[41] == 'G')
         return "I "[i - 42];
       if (header[41] == 'U')
@@ -89920,7 +89920,7 @@ static inline uint8_t header_predict(const uint8_t *header, uint32_t icc_size, u
     }
   }
   if (i == 70)
-    return 248;
+    return 246;
   if (i == 71)
     return 214;
   if (i == 73)
@@ -103907,7 +103907,6430 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 #ifndef CATS_JXL_API_V1
 #define CATS_JXL_API_V1
 
-/* JPEG XL lossless encode only. */
+/* JPEG XL lossless encode; decode: Modular and VarDCT. */
+/* ==== JPEG XL decoder (Modular and VarDCT) ==== */
+/*
+ * Copyright © 2026 Yuichiro Nakada / Project cats-codec
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ *
+ * SPDX-License-Identifier: MPL-2.0
+ *
+ * JPEG XL (ISO/IEC 18181-1) decoder, include-only C99.
+ * Written from the specification. Supported: codestream and container,
+ * Modular frames (prefix and ANS entropy coding, MA trees, transforms),
+ * 8/16-bit integer samples, optional alpha.
+ *
+ * Basic usage:
+ *	cats_image img;
+ *	if (cats_jxl_dec_decode(data, size, &img) == 0) { ... img.rgba ... }
+ */
+#ifndef CATS_JXL_DEC_H
+#define CATS_JXL_DEC_H
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#ifndef CATS_JXL_DEC_DEBUG
+#define CATS_JXL_DEC_DEBUG 0
+#endif
+#if CATS_JXL_DEC_DEBUG
+#include <stdio.h>
+#define CJD_LOG(...) fprintf(stderr, __VA_ARGS__)
+#else
+#define CJD_LOG(...) ((void)0)
+#endif
+
+/* ---- bit reader (LSB first) ---- */
+typedef struct {
+  const uint8_t *d;
+  size_t n;      /* bytes */
+  size_t pos;    /* bit position */
+  int err;
+} cjd_br;
+
+static inline uint32_t cjd_u(cjd_br *b, unsigned n)
+{
+  uint64_t v = 0;
+  if (n > 32 || b->pos + n > b->n * 8) {
+    b->err = 1;
+    b->pos = b->n * 8;
+    return 0;
+  }
+  for (unsigned i = 0; i < n;) {
+    size_t byte = b->pos >> 3;
+    unsigned off = b->pos & 7, take = 8 - off;
+    if (take > n - i) {
+      take = n - i;
+    }
+    v |= (uint64_t)((b->d[byte] >> off) & ((1u << take) - 1)) << i;
+    i += take;
+    b->pos += take;
+  }
+  return (uint32_t)v;
+}
+
+static inline unsigned cjd_bool(cjd_br *b) { return cjd_u(b, 1); }
+
+/* U32 with four (bits, offset) choices; bits==0 means the constant `offset`. */
+static inline uint32_t cjd_u32(cjd_br *b, const uint32_t c[4][2])
+{
+  unsigned s = cjd_u(b, 2);
+  return c[s][1] + (c[s][0] ? cjd_u(b, c[s][0]) : 0);
+}
+
+static inline uint64_t cjd_u64(cjd_br *b)
+{
+  unsigned s = cjd_u(b, 2);
+  if (s == 0) {
+    return 0;
+  }
+  if (s == 1) {
+    return 1 + cjd_u(b, 4);
+  }
+  if (s == 2) {
+    return 17 + cjd_u(b, 8);
+  }
+  uint64_t v = cjd_u(b, 12);
+  unsigned sh = 12;
+  while (cjd_u(b, 1)) {
+    if (sh == 60) {
+      v |= (uint64_t)cjd_u(b, 4) << sh;
+      break;
+    }
+    v |= (uint64_t)cjd_u(b, 8) << sh;
+    sh += 8;
+  }
+  return v;
+}
+
+static inline void cjd_align(cjd_br *b) { b->pos = (b->pos + 7) & ~(size_t)7; }
+
+static inline int32_t cjd_unpack_signed(uint32_t v)
+{
+  return (v & 1) ? -(int32_t)((v + 1) >> 1) : (int32_t)(v >> 1);
+}
+
+static inline unsigned cjd_ceil_log2(uint32_t n)
+{
+  unsigned r = 0;
+  while (((uint64_t)1 << r) < n) {
+    r++;
+  }
+  return r;
+}
+
+/* ---- prefix (Huffman) codes ---- */
+typedef struct {
+  uint16_t count[16];     /* number of codes per length */
+  uint16_t *sorted;       /* symbols ordered by (length, value) */
+  uint32_t nsyms;
+  int single;             /* >= 0: only one symbol, zero bits */
+} cjd_huff;
+
+static int cjd_huff_build(cjd_huff *h, const uint8_t *lens, uint32_t alpha)
+{
+  memset(h->count, 0, sizeof h->count);
+  h->sorted = NULL;
+  h->single = -1;
+  uint32_t nz = 0, last = 0;
+  for (uint32_t i = 0; i < alpha; i++) {
+    if (lens[i]) {
+      h->count[lens[i]]++;
+      nz++;
+      last = i;
+    }
+  }
+  h->nsyms = nz;
+  if (nz == 0) {
+    h->single = 0;
+    return 0;
+  }
+  if (nz == 1) {
+    h->single = (int)last;
+    return 0;
+  }
+  h->sorted = (uint16_t *)malloc(sizeof(uint16_t) * nz);
+  if (!h->sorted) {
+    return -1;
+  }
+  uint16_t offs[17];
+  offs[1] = 0;
+  for (unsigned l = 1; l < 16; l++) {
+    offs[l + 1] = offs[l] + h->count[l];
+  }
+  for (uint32_t i = 0; i < alpha; i++) {
+    if (lens[i]) {
+      h->sorted[offs[lens[i]]++] = (uint16_t)i;
+    }
+  }
+  return 0;
+}
+
+static inline int cjd_huff_read(const cjd_huff *h, cjd_br *b)
+{
+  if (h->single >= 0) {
+    return h->single;
+  }
+  int code = 0, first = 0, index = 0;
+  for (unsigned l = 1; l < 16; l++) {
+    code |= (int)cjd_u(b, 1);
+    int cnt = h->count[l];
+    if (code - cnt < first) {
+      return h->sorted[index + (code - first)];
+    }
+    index += cnt;
+    first += cnt;
+    first <<= 1;
+    code <<= 1;
+  }
+  b->err = 1;
+  return 0;
+}
+
+/* Reads one Brotli-style prefix code description. */
+static int cjd_huff_read_code(cjd_br *b, cjd_huff *h, uint32_t alpha)
+{
+  uint8_t *lens = (uint8_t *)calloc(alpha ? alpha : 1, 1);
+  if (!lens) {
+    return -1;
+  }
+  int rc = -2;
+  unsigned hskip = cjd_u(b, 2);
+  if (hskip == 1) {
+    unsigned ns = cjd_u(b, 2) + 1, nb = cjd_ceil_log2(alpha);
+    uint32_t sym[4];
+    for (unsigned i = 0; i < ns; i++) {
+      sym[i] = cjd_u(b, nb);
+      if (sym[i] >= alpha) {
+        goto done;
+      }
+    }
+    for (unsigned i = 0; i < ns; i++) {
+      for (unsigned j = i + 1; j < ns; j++) {
+        if (sym[i] == sym[j]) {
+          goto done;
+        }
+      }
+    }
+    if (ns == 1) {
+      lens[sym[0]] = 1;
+    } else if (ns == 2) {
+      lens[sym[0]] = lens[sym[1]] = 1;
+    } else if (ns == 3) {
+      lens[sym[0]] = 1;
+      lens[sym[1]] = lens[sym[2]] = 2;
+    } else if (!cjd_u(b, 1)) {
+      lens[sym[0]] = lens[sym[1]] = lens[sym[2]] = lens[sym[3]] = 2;
+    } else {
+      lens[sym[0]] = 1;
+      lens[sym[1]] = 2;
+      lens[sym[2]] = lens[sym[3]] = 3;
+    }
+    rc = cjd_huff_build(h, lens, alpha);
+    if (!b->err && ns == 1) {
+      h->single = (int)sym[0];
+    }
+    goto done;
+  }
+  {
+    static const uint8_t order[18] = {1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    static const uint8_t plen[16] = {2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4};
+    static const uint8_t pval[16] = {0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5};
+    uint8_t cl[18] = {0};
+    int space = 32;
+    unsigned ncodes = 0;
+    for (unsigned i = hskip; i < 18; i++) {
+      size_t save = b->pos;
+      unsigned peek = cjd_u(b, 4);
+      b->pos = save + plen[peek];
+      unsigned v = pval[peek];
+      cl[order[i]] = (uint8_t)v;
+      if (v) {
+        space -= 32 >> v;
+        ncodes++;
+        if (space <= 0) {
+          break;
+        }
+      }
+    }
+    if (b->err || !(ncodes == 1 || space == 0)) {
+      goto done;
+    }
+    cjd_huff ch;
+    if (cjd_huff_build(&ch, cl, 18)) {
+      rc = -1;
+      goto done;
+    }
+    unsigned symbol = 0, prev = 8, rep = 0, rep_len = 0;
+    int sp = 32768;
+    while (symbol < alpha && sp > 0) {
+      unsigned c = (unsigned)cjd_huff_read(&ch, b);
+      if (b->err) {
+        free(ch.sorted);
+        goto done;
+      }
+      if (c < 16) {
+        rep = 0;
+        lens[symbol++] = (uint8_t)c;
+        if (c) {
+          prev = c;
+          sp -= 32768 >> c;
+        }
+      } else {
+        unsigned extra = c == 16 ? 2 : 3, nl = c == 16 ? prev : 0;
+        if (rep_len != nl) {
+          rep = 0;
+          rep_len = nl;
+        }
+        unsigned old = rep;
+        if (rep > 0) {
+          rep -= 2;
+          rep <<= extra;
+        }
+        rep += cjd_u(b, extra) + 3;
+        unsigned delta = rep - old;
+        if (symbol + delta > alpha) {
+          free(ch.sorted);
+          goto done;
+        }
+        for (unsigned k = 0; k < delta; k++) {
+          lens[symbol++] = (uint8_t)rep_len;
+        }
+        if (rep_len) {
+          sp -= (int)(delta << (15 - rep_len));
+        }
+      }
+    }
+    free(ch.sorted);
+    if (b->err || sp != 0) {
+      goto done;
+    }
+    rc = cjd_huff_build(h, lens, alpha);
+  }
+done:
+  free(lens);
+  return rc;
+}
+
+/* ---- entropy coding: hybrid uints, clustering, prefix codes (ANS below) ---- */
+typedef struct {
+  uint32_t split_exp, msb, lsb;
+} cjd_hcfg;
+
+typedef struct {
+  uint16_t cutoff, sym, off, freq0, freq1;
+} cjd_alias;
+
+typedef struct {
+  unsigned log_alpha;
+  cjd_alias *t; /* nclusters tables of (1 << log_alpha) entries each */
+} cjd_ans;
+
+typedef struct {
+  uint32_t nctx, nclusters;
+  uint8_t *map;
+  cjd_hcfg *cfg;
+  int use_prefix;
+  cjd_huff *huff;
+  void *ans; /* cjd_ans, see below */
+  int lz77;
+  uint32_t min_symbol, min_length;
+  cjd_hcfg lz_len;
+} cjd_ec;
+
+static void cjd_ec_free(cjd_ec *e)
+{
+  if (!e) {
+    return;
+  }
+  if (e->huff) {
+    for (uint32_t i = 0; i < e->nclusters; i++) {
+      free(e->huff[i].sorted);
+    }
+  }
+  free(e->huff);
+  free(e->map);
+  free(e->cfg);
+  if (e->ans) {
+    free(((cjd_ans *)e->ans)->t);
+  }
+  free(e->ans);
+  memset(e, 0, sizeof *e);
+}
+
+static int cjd_read_hcfg(cjd_br *b, cjd_hcfg *c, unsigned log_alpha)
+{
+  c->split_exp = cjd_u(b, cjd_ceil_log2(log_alpha + 1));
+  c->msb = c->lsb = 0;
+  if (c->split_exp != log_alpha) {
+    c->msb = cjd_u(b, cjd_ceil_log2(c->split_exp + 1));
+    if (c->msb > c->split_exp) {
+      return -1;
+    }
+    c->lsb = cjd_u(b, cjd_ceil_log2(c->split_exp - c->msb + 1));
+    if (c->msb + c->lsb > c->split_exp) {
+      return -1;
+    }
+  }
+  return b->err ? -1 : 0;
+}
+
+static inline uint32_t cjd_hybrid(const cjd_hcfg *c, uint32_t token, cjd_br *b)
+{
+  uint32_t split = 1u << c->split_exp;
+  if (token < split) {
+    return token;
+  }
+  uint32_t nbits = c->split_exp - (c->msb + c->lsb) + ((token - split) >> (c->msb + c->lsb));
+  if (nbits > 29) {
+    b->err = 1;
+    return 0;
+  }
+  uint32_t low = token & ((1u << c->lsb) - 1);
+  token >>= c->lsb;
+  token &= (1u << c->msb) - 1;
+  token |= 1u << c->msb;
+  uint32_t r = (token << nbits) | cjd_u(b, nbits);
+  return (r << c->lsb) | low;
+}
+
+static int cjd_ec_read(cjd_br *b, cjd_ec *e, uint32_t nctx);
+
+typedef struct {
+  /* decoder runtime state shared by all symbol reads of one stream */
+  uint32_t ans_state;
+  int ans_init;
+  uint32_t *win;          /* LZ77 window (1 << 20 values) */
+  uint64_t num_decoded;
+  uint32_t to_copy;
+  uint64_t copy_pos;
+  uint32_t dist_mul;
+  int linear_distances;
+} cjd_ecrt;
+
+static inline uint32_t cjd_ec_symbol(const cjd_ec *e, cjd_ecrt *rt, cjd_br *b, uint32_t ctx);
+
+/* ---- ANS distributions and alias tables ---- */
+static uint32_t cjd_varlen8(cjd_br *b)
+{
+  if (cjd_bool(b)) {
+    unsigned n = cjd_u(b, 3);
+    return n ? cjd_u(b, n) + (1u << n) : 1;
+  }
+  return 0;
+}
+
+static unsigned cjd_read_logcount(cjd_br *b)
+{
+  size_t save = b->pos, left = b->n * 8 - b->pos;
+  unsigned v = cjd_u(b, left < 7 ? (unsigned)left : 7), len, val; /* peek: the code may end within 7 bits of the section end */
+  b->pos = save;
+  switch (v & 7) {
+  case 0: len = 3; val = 10; break;
+  case 2: len = 3; val = 7; break;
+  case 4: len = 3; val = 6; break;
+  case 5: len = 3; val = 8; break;
+  case 6: len = 3; val = 9; break;
+  case 3: len = 4; val = (v & 8) ? 1 : 3; break;
+  case 7: len = 4; val = (v & 8) ? 2 : 5; break;
+  default: /* 1 */
+    if ((v & 15) == 9) {
+      len = 4;
+      val = 4;
+    } else if (v & 16) {
+      len = 5;
+      val = 0;
+    } else if (v & 32) {
+      len = 6;
+      val = 11;
+    } else {
+      len = 7;
+      val = (v & 64) ? 13 : 12;
+    }
+  }
+  cjd_u(b, len);
+  return val;
+}
+
+static int cjd_read_dist(cjd_br *b, uint16_t *counts, uint32_t table_size)
+{
+  memset(counts, 0, sizeof(uint16_t) * table_size);
+  if (cjd_bool(b)) {
+    unsigned ns = cjd_bool(b) + 1;
+    uint32_t sy[2];
+    for (unsigned i = 0; i < ns; i++) {
+      sy[i] = cjd_varlen8(b);
+      if (sy[i] >= table_size) {
+        return -2;
+      }
+    }
+    if (ns == 1) {
+      counts[sy[0]] = 4096;
+    } else {
+      if (sy[0] == sy[1]) {
+        return -2;
+      }
+      counts[sy[0]] = (uint16_t)cjd_u(b, 12);
+      counts[sy[1]] = (uint16_t)(4096 - counts[sy[0]]);
+    }
+    return b->err ? -2 : 0;
+  }
+  if (cjd_bool(b)) {
+    uint32_t alpha = cjd_varlen8(b) + 1;
+    if (alpha > table_size) {
+      return -2;
+    }
+    for (uint32_t i = 0; i < alpha; i++) {
+      counts[i] = (uint16_t)(4096 / alpha + (i < 4096 % alpha ? 1 : 0));
+    }
+    return b->err ? -2 : 0;
+  }
+  unsigned lg = 0;
+  while (lg < 3 && cjd_bool(b)) {
+    lg++;
+  }
+  unsigned shift = (cjd_u(b, lg) | (1u << lg)) - 1;
+  if (shift > 13) {
+    return -2;
+  }
+  uint32_t alpha = cjd_varlen8(b) + 3;
+  if (alpha > table_size) {
+    return -2;
+  }
+  int logc[1 << 8 | 1], same[1 << 8 | 1];
+  uint32_t asz = alpha;
+  if (asz > 256 + 1) {
+    return -2;
+  }
+  memset(logc, 0, sizeof(int) * asz);
+  memset(same, 0, sizeof(int) * asz);
+  int omit_log = -1, omit_pos = -1;
+  for (uint32_t i = 0; i < alpha; i++) {
+    unsigned lc = cjd_read_logcount(b);
+    logc[i] = (int)lc;
+    if (b->err) {
+      return -2;
+    }
+    if (lc == 13) {
+      uint32_t rle = cjd_varlen8(b);
+      same[i] = (int)rle + 5;
+      i += rle + 3;
+      continue;
+    }
+    if ((int)lc > omit_log) {
+      omit_log = (int)lc;
+      omit_pos = (int)i;
+    }
+  }
+  if (omit_pos < 0 || (uint32_t)omit_pos + 1 > alpha) {
+    return -2;
+  }
+  int total = 0, numsame = 0, prev = 0;
+  for (uint32_t i = 0; i < alpha; i++) {
+    if (same[i]) {
+      numsame = same[i] - 1;
+      prev = i ? counts[i - 1] : 0;
+    }
+    if (numsame > 0) {
+      counts[i] = (uint16_t)prev;
+      numsame--;
+    } else {
+      int code = logc[i];
+      if ((int)i == omit_pos || code == 0) {
+        continue;
+      } else if (code == 1) {
+        counts[i] = 1;
+      } else {
+        int bc = (int)shift - ((12 - code + 1) >> 1);
+        bc = bc < 0 ? 0 : bc;
+        bc = bc > code - 1 ? code - 1 : bc;
+        counts[i] = (uint16_t)((1u << (code - 1)) + (cjd_u(b, (unsigned)bc) << (code - 1 - bc)));
+      }
+    }
+    total += counts[i];
+  }
+  if (total >= 4096 || b->err) {
+    return -2;
+  }
+  counts[omit_pos] = (uint16_t)(4096 - total);
+  return 0;
+}
+
+static int cjd_build_alias(cjd_alias *t, const uint16_t *dist, unsigned log_alpha)
+{
+  uint32_t ts = 1u << log_alpha, bucket = 4096u >> log_alpha;
+  uint32_t cut[256], off[256], sym[256];
+  uint32_t under[256], over[256], nu = 0, no = 0;
+  for (uint32_t i = 0; i < ts; i++) {
+    if (dist[i] == 4096) {
+      for (uint32_t j = 0; j < ts; j++) {
+        t[j].cutoff = 0;
+        t[j].sym = (uint16_t)i;
+        t[j].off = (uint16_t)(bucket * j);
+        t[j].freq0 = dist[j];
+        t[j].freq1 = dist[i];
+      }
+      return 0;
+    }
+  }
+  for (uint32_t i = 0; i < ts; i++) {
+    cut[i] = dist[i];
+    off[i] = 0;
+    sym[i] = i;
+    if (cut[i] > bucket) {
+      over[no++] = i;
+    } else if (cut[i] < bucket) {
+      under[nu++] = i;
+    }
+  }
+  while (no) {
+    uint32_t o = over[--no];
+    if (!nu) {
+      return -2;
+    }
+    uint32_t u = under[--nu];
+    uint32_t by = bucket - cut[u];
+    cut[o] -= by;
+    sym[u] = o;
+    off[u] = cut[o];
+    if (cut[o] < bucket) {
+      under[nu++] = o;
+    } else if (cut[o] > bucket) {
+      over[no++] = o;
+    }
+  }
+  for (uint32_t i = 0; i < ts; i++) {
+    if (cut[i] == bucket) {
+      sym[i] = i;
+      cut[i] = 0;
+      off[i] = 0;
+    } else {
+      off[i] -= cut[i];
+    }
+    t[i].cutoff = (uint16_t)cut[i];
+    t[i].sym = (uint16_t)sym[i];
+    t[i].off = (uint16_t)off[i];
+    t[i].freq0 = dist[i];
+    t[i].freq1 = dist[sym[i]];
+  }
+  return 0;
+}
+
+static int cjd_ec_read2(cjd_br *b, cjd_ec *e, uint32_t nctx, int allow_lz77);
+
+static int cjd_context_map(cjd_br *b, uint8_t *map, uint32_t n)
+{
+  if (cjd_bool(b)) {
+    unsigned nbits = cjd_u(b, 2);
+    for (uint32_t i = 0; i < n; i++) {
+      map[i] = (uint8_t)cjd_u(b, nbits);
+    }
+    return b->err ? -2 : 0;
+  }
+  unsigned mtf = cjd_bool(b);
+  cjd_ec ec;
+  cjd_ecrt rt;
+  memset(&rt, 0, sizeof rt);
+  int rc = cjd_ec_read2(b, &ec, 1, n > 2);
+  if (rc) {
+    cjd_ec_free(&ec);
+    return rc;
+  }
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t v = cjd_ec_symbol(&ec, &rt, b, 0);
+    if (v > 255) {
+      rc = -2;
+      break;
+    }
+    map[i] = (uint8_t)v;
+  }
+  free(rt.win);
+  cjd_ec_free(&ec);
+  if (rc || b->err) {
+    return -2;
+  }
+  if (mtf) {
+    uint8_t m[256];
+    for (int i = 0; i < 256; i++) {
+      m[i] = (uint8_t)i;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+      unsigned idx = map[i];
+      uint8_t v = m[idx];
+      map[i] = v;
+      memmove(m + 1, m, idx);
+      m[0] = v;
+    }
+  }
+  return 0;
+}
+
+static int cjd_ec_read(cjd_br *b, cjd_ec *e, uint32_t nctx)
+{
+  return cjd_ec_read2(b, e, nctx, 1);
+}
+
+static int cjd_ec_read2(cjd_br *b, cjd_ec *e, uint32_t nctx, int allow_lz77)
+{
+  memset(e, 0, sizeof *e);
+  e->lz77 = (int)cjd_bool(b);
+  if (e->lz77) {
+    static const uint32_t ms[4][2] = {{0, 224}, {0, 512}, {0, 4096}, {15, 8}};
+    static const uint32_t ml[4][2] = {{0, 3}, {0, 4}, {2, 5}, {8, 9}};
+    if (!allow_lz77) {
+      return -2;
+    }
+    e->min_symbol = cjd_u32(b, ms);
+    e->min_length = cjd_u32(b, ml);
+    if (cjd_read_hcfg(b, &e->lz_len, 8)) {
+      return -2;
+    }
+    nctx++;
+  }
+  e->nctx = nctx;
+  e->map = (uint8_t *)calloc(nctx, 1);
+  if (!e->map) {
+    return -1;
+  }
+  e->nclusters = 1;
+  if (nctx > 1) {
+    int rc = cjd_context_map(b, e->map, nctx);
+    if (rc) {
+      return rc;
+    }
+    for (uint32_t i = 0; i < nctx; i++) {
+      if (e->map[i] + 1u > e->nclusters) {
+        e->nclusters = e->map[i] + 1u;
+      }
+    }
+  }
+  e->use_prefix = (int)cjd_bool(b);
+  unsigned log_alpha = 15;
+  if (!e->use_prefix) {
+    log_alpha = 5 + cjd_u(b, 2);
+  }
+  e->cfg = (cjd_hcfg *)calloc(e->nclusters, sizeof(cjd_hcfg));
+  if (!e->cfg) {
+    return -1;
+  }
+  for (uint32_t i = 0; i < e->nclusters; i++) {
+    if (cjd_read_hcfg(b, &e->cfg[i], log_alpha)) {
+      return -2;
+    }
+  }
+  if (e->use_prefix) {
+    uint32_t *counts = (uint32_t *)calloc(e->nclusters, sizeof(uint32_t));
+    e->huff = (cjd_huff *)calloc(e->nclusters, sizeof(cjd_huff));
+    if (!counts || !e->huff) {
+      free(counts);
+      return -1;
+    }
+    for (uint32_t i = 0; i < e->nclusters; i++) {
+      if (cjd_bool(b)) {
+        unsigned n = cjd_u(b, 4);
+        counts[i] = 1 + (1u << n) + cjd_u(b, n);
+      } else {
+        counts[i] = 1;
+      }
+      if (counts[i] > 32768) {
+        free(counts);
+        return -2;
+      }
+    }
+    for (uint32_t i = 0; i < e->nclusters; i++) {
+      if (counts[i] == 1) {
+        e->huff[i].single = 0;
+      } else if (cjd_huff_read_code(b, &e->huff[i], counts[i])) {
+        free(counts);
+        return -2;
+      }
+    }
+    free(counts);
+    return b->err ? -2 : 0;
+  }
+  {
+    cjd_ans *a = (cjd_ans *)calloc(1, sizeof(cjd_ans));
+    if (!a) {
+      return -1;
+    }
+    e->ans = a;
+    a->log_alpha = log_alpha;
+    uint32_t ts = 1u << log_alpha;
+    a->t = (cjd_alias *)calloc((size_t)e->nclusters * ts, sizeof(cjd_alias));
+    uint16_t *dist = (uint16_t *)malloc(sizeof(uint16_t) * ts);
+    if (!a->t || !dist) {
+      free(dist);
+      return -1;
+    }
+    for (uint32_t i = 0; i < e->nclusters; i++) {
+      int rc = cjd_read_dist(b, dist, ts);
+      if (rc || cjd_build_alias(a->t + (size_t)i * ts, dist, log_alpha)) {
+        free(dist);
+        return -2;
+      }
+    }
+    free(dist);
+    return b->err ? -2 : 0;
+  }
+}
+
+static const int8_t cjd_special_dist[120][2] = {
+  {0, 1}, {1, 0}, {1, 1}, {-1, 1}, {0, 2}, {2, 0}, {1, 2}, {-1, 2}, {2, 1}, {-2, 1}, {2, 2}, {-2, 2},
+  {0, 3}, {3, 0}, {1, 3}, {-1, 3}, {3, 1}, {-3, 1}, {2, 3}, {-2, 3}, {3, 2}, {-3, 2}, {0, 4}, {4, 0},
+  {1, 4}, {-1, 4}, {4, 1}, {-4, 1}, {3, 3}, {-3, 3}, {2, 4}, {-2, 4}, {4, 2}, {-4, 2}, {0, 5}, {3, 4},
+  {-3, 4}, {4, 3}, {-4, 3}, {5, 0}, {1, 5}, {-1, 5}, {5, 1}, {-5, 1}, {2, 5}, {-2, 5}, {5, 2}, {-5, 2},
+  {4, 4}, {-4, 4}, {3, 5}, {-3, 5}, {5, 3}, {-5, 3}, {0, 6}, {6, 0}, {1, 6}, {-1, 6}, {6, 1}, {-6, 1},
+  {2, 6}, {-2, 6}, {6, 2}, {-6, 2}, {4, 5}, {-4, 5}, {5, 4}, {-5, 4}, {3, 6}, {-3, 6}, {6, 3}, {-6, 3},
+  {0, 7}, {7, 0}, {1, 7}, {-1, 7}, {5, 5}, {-5, 5}, {7, 1}, {-7, 1}, {4, 6}, {-4, 6}, {6, 4}, {-6, 4},
+  {2, 7}, {-2, 7}, {7, 2}, {-7, 2}, {3, 7}, {-3, 7}, {7, 3}, {-7, 3}, {5, 6}, {-5, 6}, {6, 5}, {-6, 5},
+  {8, 0}, {4, 7}, {-4, 7}, {7, 4}, {-7, 4}, {8, 1}, {8, 2}, {6, 6}, {-6, 6}, {8, 3}, {5, 7}, {-5, 7},
+  {7, 5}, {-7, 5}, {8, 4}, {6, 7}, {-6, 7}, {7, 6}, {-7, 6}, {8, 5}, {7, 7}, {-7, 7}, {8, 6}, {8, 7}};
+
+static inline uint32_t cjd_ans_read(const cjd_ec *e, cjd_ecrt *rt, cjd_br *b, uint32_t cl)
+{
+  const cjd_ans *a = (const cjd_ans *)e->ans;
+  if (!rt->ans_init) {
+    rt->ans_state = cjd_u(b, 32);
+    rt->ans_init = 1;
+  }
+  uint32_t st = rt->ans_state, res = st & 4095, lb = 12 - a->log_alpha;
+  const cjd_alias *t = a->t + ((size_t)cl << a->log_alpha) + (res >> lb);
+  uint32_t pos = res & ((1u << lb) - 1), sym, offset, freq;
+  if (pos >= t->cutoff) {
+    sym = t->sym;
+    offset = t->off + pos;
+    freq = t->freq1;
+  } else {
+    sym = res >> lb;
+    offset = pos;
+    freq = t->freq0;
+  }
+  st = freq * (st >> 12) + offset;
+  if (st < (1u << 16)) {
+    st = (st << 16) | cjd_u(b, 16);
+  }
+  rt->ans_state = st;
+  return sym;
+}
+
+static inline uint32_t cjd_token(const cjd_ec *e, cjd_ecrt *rt, cjd_br *b, uint32_t cl)
+{
+  return e->use_prefix ? (uint32_t)cjd_huff_read(&e->huff[cl], b) : cjd_ans_read(e, rt, b, cl);
+}
+
+static inline uint32_t cjd_ec_raw(const cjd_ec *e, cjd_ecrt *rt, cjd_br *b, uint32_t cl)
+{
+  uint32_t token = cjd_token(e, rt, b, cl);
+  return cjd_hybrid(&e->cfg[cl], token, b);
+}
+
+static inline uint32_t cjd_ec_symbol(const cjd_ec *e, cjd_ecrt *rt, cjd_br *b, uint32_t ctx)
+{
+  uint32_t cl = e->map[ctx];
+  if (!e->lz77) {
+    return cjd_ec_raw(e, rt, b, cl);
+  }
+  const uint32_t mask = (1u << 20) - 1;
+  if (!rt->win) {
+    rt->win = (uint32_t *)calloc((size_t)mask + 1, sizeof(uint32_t));
+    if (!rt->win) {
+      b->err = 1;
+      return 0;
+    }
+  }
+  uint32_t ret;
+  if (rt->to_copy > 0) {
+    rt->to_copy--;
+    ret = rt->win[(rt->num_decoded - rt->copy_pos) & mask];
+  } else {
+    uint32_t token = cjd_token(e, rt, b, cl);
+    if (token >= e->min_symbol) {
+      uint32_t len = cjd_hybrid(&e->lz_len, token - e->min_symbol, b) + e->min_length;
+      if (!len || len < e->min_length) {
+        b->err = 1;
+        return 0;
+      }
+      uint32_t dcl = e->map[e->nctx - 1];
+      uint32_t dist = cjd_ec_raw(e, rt, b, dcl);
+      int64_t d;
+      if (rt->linear_distances) {
+        d = (int64_t)dist + 1;
+      } else if (dist < 120) {
+        d = (int64_t)cjd_special_dist[dist][0] + (int64_t)rt->dist_mul * cjd_special_dist[dist][1];
+      } else {
+        d = (int64_t)dist - 119;
+      }
+      if (d < 1) {
+        d = 1;
+      }
+      if ((uint64_t)d > rt->num_decoded) {
+        d = (int64_t)rt->num_decoded;
+      }
+      if (d > (int64_t)mask + 1) {
+        d = (int64_t)mask + 1;
+      }
+      /* A copy at the start of a stream reads from the zeroed window. */
+      rt->copy_pos = (uint64_t)d;
+      rt->to_copy = len - 1;
+      ret = rt->win[(rt->num_decoded - rt->copy_pos) & mask];
+    } else {
+      ret = cjd_hybrid(&e->cfg[cl], token, b);
+    }
+  }
+  rt->win[rt->num_decoded & mask] = ret;
+  rt->num_decoded++;
+  return ret;
+}
+
+
+/* ---- image and frame headers ---- */
+/* CustomTransformData follows ImageMetadata: opsin matrix and upsampling weights. */
+/* The ICC byte stream has 41 entropy contexts selected by the two previous bytes. */
+static unsigned cjd_icc_kind1(unsigned b)
+{
+  if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+    return 0;
+  }
+  if ((b >= '0' && b <= '9') || b == '.' || b == ',') {
+    return 1;
+  }
+  if (b == 0) {
+    return 2;
+  }
+  if (b == 1) {
+    return 3;
+  }
+  if (b < 16) {
+    return 4;
+  }
+  if (b == 255) {
+    return 6;
+  }
+  return b > 240 ? 5 : 7;
+}
+
+static unsigned cjd_icc_kind2(unsigned b)
+{
+  if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+    return 0;
+  }
+  if ((b >= '0' && b <= '9') || b == '.' || b == ',') {
+    return 1;
+  }
+  if (b < 16) {
+    return 2;
+  }
+  return b > 240 ? 3 : 4;
+}
+
+/* Inverse of the JPEG XL ICC byte prediction. Command operands and byte
+ * residuals occupy separate bounded streams. */
+static int cjd_icc_varint(const uint8_t **ptr, const uint8_t *end, uint32_t *out)
+{
+  *out = 0;
+  for (unsigned shift = 0; shift <= 28 && *ptr < end; shift += 7) {
+    unsigned byte = *(*ptr)++;
+    if (shift == 28 && byte > 15) {
+      return -2;
+    }
+    *out |= (uint32_t)(byte & 127) << shift;
+    if (!(byte & 128)) {
+      return 0;
+    }
+  }
+  return -2;
+}
+
+static void cjd_icc_put32(uint8_t *out, uint32_t value)
+{
+  for (unsigned i = 0; i < 4; i++) {
+    out[i] = (uint8_t)(value >> (24 - 8 * i));
+  }
+}
+
+static uint32_t cjd_icc_word(const uint8_t *p, unsigned width)
+{
+  uint32_t value = 0;
+  for (unsigned i = 0; i < width; i++) {
+    value = (value << 8) | p[i];
+  }
+  return value;
+}
+
+static int cjd_icc_tags(const uint8_t **cmd, const uint8_t *cmd_end,
+                        const uint8_t **data, const uint8_t *data_end,
+                        uint8_t **out, const uint8_t *out_end)
+{
+  static const char tags[][5] = {
+    "cprt", "wtpt", "bkpt", "rXYZ", "gXYZ", "bXYZ", "kXYZ", "rTRC",
+    "gTRC", "bTRC", "kTRC", "chad", "desc", "chrm", "dmnd", "dmdd", "lumi"
+  };
+  uint32_t count;
+  if (cjd_icc_varint(cmd, cmd_end, &count)) {
+    return -2;
+  }
+  if (!count) {
+    return 0;
+  }
+  count--;
+  if (out_end - *out < 4 || count > (size_t)(out_end - *out - 4) / 12) {
+    return -2;
+  }
+  cjd_icc_put32(*out, count);
+  *out += 4;
+  uint64_t next = 128 + (uint64_t)count * 12;
+  uint32_t size = 0;
+  while (*cmd < cmd_end) {
+    unsigned flag = *(*cmd)++, code = flag & 63;
+    if (!code) {
+      break;
+    }
+    int triplet = code == 2 || code == 3;
+    unsigned entries = triplet ? 3 : 1;
+    if (entries > count || code >= 4 + sizeof(tags) / sizeof(tags[0])) {
+      return -2;
+    }
+    const uint8_t *tag;
+    if (code == 1) {
+      if (data_end - *data < 4) {
+        return -2;
+      }
+      tag = *data;
+      *data += 4;
+    } else {
+      tag = (const uint8_t *)tags[code == 2 ? 7 : code == 3 ? 3 : code - 4];
+    }
+    if (!memcmp(tag + 1, "XYZ", 3) || !memcmp(tag, "wtpt", 4) ||
+        !memcmp(tag, "bkpt", 4) || !memcmp(tag, "lumi", 4)) {
+      size = 20;
+    }
+    uint32_t start;
+    if (flag & 64) {
+      if (cjd_icc_varint(cmd, cmd_end, &start)) {
+        return -2;
+      }
+    } else {
+      if (next > UINT32_MAX) {
+        return -2;
+      }
+      start = (uint32_t)next;
+    }
+    if ((flag & 128) && cjd_icc_varint(cmd, cmd_end, &size)) {
+      return -2;
+    }
+    next = (uint64_t)start + size;
+    for (unsigned i = 0; i < entries; i++) {
+      uint64_t offset = (uint64_t)start + (code == 3 ? (uint64_t)i * size : 0);
+      if (offset > UINT32_MAX) {
+        return -2;
+      }
+      memcpy(*out, tag, 4);
+      if (i) {
+        (*out)[0] = i == 1 ? 'g' : 'b';
+      }
+      cjd_icc_put32(*out + 4, (uint32_t)offset);
+      cjd_icc_put32(*out + 8, size);
+      *out += 12;
+    }
+    count -= entries;
+  }
+  return count ? -2 : 0;
+}
+
+static int cjd_icc_unpredict(const uint8_t *input, size_t length,
+                             uint8_t **profile, size_t *profile_size)
+{
+  static const char types[][5] = {"XYZ ", "desc", "text", "mluc", "para", "curv", "sf32", "gbd "};
+  const uint8_t *cmd = input, *end = input + length;
+  uint32_t size, command_size;
+  if (cjd_icc_varint(&cmd, end, &size) || cjd_icc_varint(&cmd, end, &command_size) ||
+      command_size > (size_t)(end - cmd) || size < 128 || size > (1u << 28)) {
+    return -2;
+  }
+  const uint8_t *cmd_end = cmd + command_size, *data = cmd_end;
+  if (end - data < 128) {
+    return -2;
+  }
+  uint8_t *buffer = (uint8_t *)malloc(size);
+  if (!buffer) {
+    return -5;
+  }
+  for (unsigned i = 0; i < 128; i++) {
+    buffer[i] = (uint8_t)(data[i] + header_predict(buffer, size, i));
+  }
+  data += 128;
+  uint8_t *out = buffer + 128, *out_end = buffer + size;
+  if (out < out_end && cjd_icc_tags(&cmd, cmd_end, &data, end, &out, out_end)) {
+    goto invalid;
+  }
+  while (cmd < cmd_end) {
+    unsigned op = *cmd++;
+    unsigned width = 1, order = 0;
+    uint32_t count, stride = 0;
+    if (op == 10 || (op >= 16 && op < 16 + sizeof(types) / sizeof(types[0]))) {
+      if (out_end - out < 8) {
+        goto invalid;
+      }
+      memcpy(out, types[op == 10 ? 0 : op - 16], 4);
+      memset(out + 4, 0, 4);
+      out += 8;
+      if (op != 10) {
+        continue;
+      }
+      count = 12;
+    } else {
+      if (op == 2 || op == 3) {
+        width = op == 2 ? 2 : 4;
+      } else if (op == 4 && cmd < cmd_end) {
+        unsigned flags = *cmd++;
+        width = (flags & 3) + 1;
+        order = (flags >> 2) & 3;
+        stride = width;
+        if (width == 3 || order == 3 ||
+            ((flags & 16) && cjd_icc_varint(&cmd, cmd_end, &stride)) ||
+            stride < width || stride > (size_t)(out - buffer - 1) / 4) {
+          goto invalid;
+        }
+      } else if (op != 1) {
+        goto invalid;
+      }
+      if (cjd_icc_varint(&cmd, cmd_end, &count)) {
+        goto invalid;
+      }
+    }
+    if (count > (size_t)(end - data) || count > (size_t)(out_end - out)) {
+      goto invalid;
+    }
+    /* Column-major residuals form big-endian words, also for a partial tail. */
+    size_t rows = (count + width - 1) / width, index = 0, column = 0;
+    for (size_t i = 0; i < count; i++) {
+      unsigned byte = data[index];
+      if (stride) {
+        const uint8_t *word = out + (i & ~(size_t)(width - 1));
+        uint32_t a = cjd_icc_word(word - stride, width);
+        uint32_t b = cjd_icc_word(word - 2 * stride, width);
+        uint32_t c = cjd_icc_word(word - 3 * stride, width);
+        uint32_t prediction = order == 0 ? a : order == 1 ? 2 * a - b : 3 * a - 3 * b + c;
+        byte += prediction >> (8 * (width - 1 - i % width));
+      }
+      out[i] = (uint8_t)byte;
+      index += rows;
+      if (index >= count) {
+        index = ++column;
+      }
+    }
+    data += count;
+    out += count;
+  }
+  if (data != end || out != out_end || memcmp(buffer + 36, "acsp", 4)) {
+    goto invalid;
+  }
+  *profile = buffer;
+  *profile_size = size;
+  return 0;
+
+invalid:
+  free(buffer);
+  return -2;
+}
+
+static int cjd_read_icc(cjd_br *b, uint8_t **profile, size_t *profile_size)
+{
+  uint64_t n = cjd_u64(b);
+  cjd_ec ec;
+  cjd_ecrt rt;
+  memset(&ec, 0, sizeof ec);
+  memset(&rt, 0, sizeof rt);
+  rt.linear_distances = 1;
+  if (b->err || !n || n > ((uint64_t)1 << 28)) {
+    return -2;
+  }
+  uint8_t *encoded = profile ? (uint8_t *)malloc((size_t)n) : NULL;
+  if (profile && !encoded) {
+    return -5;
+  }
+  int rc = cjd_ec_read(b, &ec, 41);
+  unsigned p1 = 0, p2 = 0;
+  for (uint64_t i = 0; i < n && !rc; i++) {
+    uint32_t ctx = i <= 128 ? 0 : 1 + cjd_icc_kind1(p1) + cjd_icc_kind2(p2) * 8;
+    uint32_t v = cjd_ec_symbol(&ec, &rt, b, ctx);
+    if (v > 255 || b->err) {
+      rc = -2;
+      break;
+    }
+    if (encoded) {
+      encoded[i] = (uint8_t)v;
+    }
+    p2 = p1;
+    p1 = v;
+  }
+  if (!rc && ((rt.ans_init && rt.ans_state != CATS_JXL_ANS_FINAL_STATE) || rt.to_copy)) {
+    rc = -2;
+  }
+  if (!rc && encoded) {
+    rc = cjd_icc_unpredict(encoded, (size_t)n, profile, profile_size);
+  }
+  free(encoded);
+  free(rt.win);
+  cjd_ec_free(&ec);
+  return rc;
+}
+
+static int cjd_read_transform_data(cjd_br *b, int *custom_up)
+{
+  *custom_up = 0;
+  if (cjd_bool(b)) {
+    return 0;
+  }
+  if (!cjd_bool(b)) { /* opsin inverse matrix: 9 + 3 + 3 + 1 half floats */
+    for (int i = 0; i < 16; i++) {
+      cjd_u(b, 16);
+    }
+  }
+  unsigned mask = cjd_u(b, 3);
+  *custom_up = mask != 0;
+  if (mask & 1) {
+    for (int i = 0; i < 15; i++) {
+      cjd_u(b, 16);
+    }
+  }
+  if (mask & 2) {
+    for (int i = 0; i < 55; i++) {
+      cjd_u(b, 16);
+    }
+  }
+  if (mask & 4) {
+    for (int i = 0; i < 210; i++) {
+      cjd_u(b, 16);
+    }
+  }
+  return b->err ? -2 : 0;
+}
+
+typedef struct {
+  uint32_t type, bits, float_bits, dim_shift, alpha_assoc, name_length, cfa_channel;
+  size_t name_pos;
+  float spot_color[4];
+} cjd_ecinfo;
+
+typedef struct {
+  uint32_t xsize, ysize, bits, float_bits, intrinsic_x, intrinsic_y;
+  int is_float, xyb, want_icc, gray, modular16, animation, timecodes, srgb;
+  uint32_t cprimaries, ctransfer, cgamma, cwhite; /* enum colour encoding (transfer 0 = custom gamma) */
+  uint32_t nec, tps_num, tps_den, loops;
+  cjd_ecinfo ec[16];
+  unsigned orientation;
+} cjd_meta;
+
+static int cjd_read_size(cjd_br *b, uint32_t *x, uint32_t *y)
+{
+  static const uint32_t sz[4][2] = {{9, 1}, {13, 1}, {18, 1}, {30, 1}};
+  unsigned div8 = cjd_bool(b);
+  *y = div8 ? (cjd_u(b, 5) + 1) * 8 : cjd_u32(b, sz);
+  unsigned r = cjd_u(b, 3);
+  if (r == 0) {
+    *x = div8 ? (cjd_u(b, 5) + 1) * 8 : cjd_u32(b, sz);
+  } else {
+    static const uint8_t num[8] = {0, 1, 12, 4, 3, 16, 5, 2}, den[8] = {1, 1, 10, 3, 2, 9, 4, 1};
+    *x = (uint32_t)((uint64_t)*y * num[r] / den[r]);
+  }
+  return b->err || !*x || !*y ? -2 : 0;
+}
+
+static void cjd_read_bitdepth(cjd_br *b, uint32_t *bits, int *is_float, uint32_t *exp_bits)
+{
+  static const uint32_t ci[4][2] = {{0, 8}, {0, 10}, {0, 12}, {6, 1}}, cf[4][2] = {{0, 32}, {0, 16}, {0, 24}, {6, 1}};
+  *is_float = (int)cjd_bool(b);
+  if (*is_float) {
+    *bits = cjd_u32(b, cf);
+    *exp_bits = cjd_u(b, 4) + 1;
+  } else {
+    *bits = cjd_u32(b, ci);
+    *exp_bits = 0;
+  }
+}
+
+static float cjd_f16(uint32_t h);
+
+static int cjd_read_meta(cjd_br *b, cjd_meta *m)
+{
+  static const uint32_t enum_c[4][2] = {{0, 0}, {0, 1}, {4, 2}, {6, 18}};
+  static const uint32_t cname[4][2] = {{0, 0}, {4, 0}, {5, 16}, {10, 48}};
+  memset(m, 0, sizeof *m);
+  m->bits = 8;
+  m->modular16 = 1;
+  m->srgb = 1;
+  if (cjd_read_size(b, &m->xsize, &m->ysize)) {
+    return -2;
+  }
+  if (cjd_bool(b)) {
+    m->xyb = 1; /* all_default metadata is an XYB encoded 8-bit RGB image */
+  } else {
+    if (cjd_bool(b)) { /* extra_fields */
+      m->orientation = cjd_u(b, 3) + 1;
+      if (cjd_bool(b) && cjd_read_size(b, &m->intrinsic_x, &m->intrinsic_y)) {
+        return -2;
+      }
+      if (cjd_bool(b)) {
+        return -3; /* preview */
+      }
+      if (cjd_bool(b)) { /* animation header */
+        static const uint32_t tn[4][2] = {{0, 100}, {0, 1000}, {10, 1}, {30, 1}};
+        static const uint32_t td[4][2] = {{0, 1}, {0, 1001}, {8, 1}, {10, 1}};
+        static const uint32_t nl[4][2] = {{0, 0}, {3, 0}, {16, 0}, {32, 0}};
+        m->tps_num = cjd_u32(b, tn);
+        m->tps_den = cjd_u32(b, td);
+        m->loops = cjd_u32(b, nl);
+        m->timecodes = (int)cjd_bool(b);
+        m->animation = 1;
+      }
+    }
+    cjd_read_bitdepth(b, &m->bits, &m->is_float, &m->float_bits);
+    m->modular16 = (int)cjd_bool(b);
+    static const uint32_t nec_c[4][2] = {{0, 0}, {0, 1}, {4, 2}, {12, 1}};
+    m->nec = cjd_u32(b, nec_c);
+    if (m->nec > 16) {
+      return -3;
+    }
+    for (uint32_t i = 0; i < m->nec; i++) {
+      cjd_ecinfo *e = &m->ec[i];
+      e->bits = 8;
+      if (cjd_bool(b)) {
+        continue;
+      }
+      e->type = cjd_u32(b, enum_c);
+      int fl;
+      cjd_read_bitdepth(b, &e->bits, &fl, &e->float_bits);
+      static const uint32_t ds[4][2] = {{0, 0}, {0, 3}, {0, 4}, {3, 1}};
+      e->dim_shift = cjd_u32(b, ds);
+      e->name_length = cjd_u32(b, cname);
+      e->name_pos = b->pos;
+      for (uint32_t k = 0; k < e->name_length; k++) {
+        cjd_u(b, 8);
+      }
+      if (e->type == 0) {
+        e->alpha_assoc = cjd_bool(b);
+      } else if (e->type == 2) {
+        for (int k = 0; k < 4; k++) {
+          e->spot_color[k] = cjd_f16(cjd_u(b, 16));
+        }
+      } else if (e->type == 5) {
+        static const uint32_t cfa[4][2] = {{0, 1}, {2, 0}, {4, 3}, {8, 19}};
+        e->cfa_channel = cjd_u32(b, cfa);
+      }
+    }
+    m->xyb = (int)cjd_bool(b);
+    if (!cjd_bool(b)) { /* colour encoding */
+      m->want_icc = (int)cjd_bool(b);
+      uint32_t cs = cjd_u32(b, enum_c);
+      m->gray = cs == 1;
+      m->srgb = 0;
+      static const uint32_t cust[4][2] = {{19, 0}, {19, 524288}, {20, 1048576}, {21, 2097152}};
+      if (!m->want_icc) {
+        uint32_t white = 1, primaries = 1, transfer = 0;
+        if (cs != 2) {
+          white = cjd_u32(b, enum_c);
+          if (white == 2) {
+            cjd_u32(b, cust);
+            cjd_u32(b, cust);
+          }
+        }
+        if (cs != 1 && cs != 2) {
+          primaries = cjd_u32(b, enum_c);
+          if (primaries == 2) {
+            for (int k = 0; k < 6; k++) cjd_u32(b, cust);
+          }
+        }
+        if (cjd_bool(b)) m->cgamma = cjd_u(b, 24);
+        else transfer = cjd_u32(b, enum_c);
+        m->cprimaries = primaries; m->ctransfer = transfer; m->cwhite = white;
+        cjd_u32(b, enum_c);
+        m->srgb = cs <= 1 && white == 1 && primaries == 1 && transfer == 13;
+      }
+    }
+    if (m->orientation && !cjd_bool(b)) { /* tone mapping, present only with extra_fields */
+      if (cjd_f16(cjd_u(b, 16)) != 255.f) m->srgb = 0;
+      cjd_u(b, 16);
+      cjd_bool(b);
+      cjd_u(b, 16);
+    }
+    uint64_t ext = cjd_u64(b);
+    if (ext) {
+      return -3;
+    }
+  }
+  return b->err ? -2 : 0;
+}
+
+
+/* IEEE half precision value to float */
+static float cjd_f16(uint32_t h)
+{
+  uint32_t e = (h >> 10) & 31, m = h & 1023;
+  float v = e == 0 ? ldexpf((float)m, -24) : e == 31 ? INFINITY : ldexpf((float)(m + 1024), (int)e - 25);
+  return (h >> 15) & 1 ? -v : v;
+}
+
+enum {
+  CJD_REPLACE, CJD_ADD, CJD_BLEND, CJD_ALPHA_WEIGHTED_ADD, CJD_MUL
+};
+
+typedef struct {
+  uint32_t mode, source;
+  int clamp;
+} cjd_blend;
+
+typedef struct {
+  uint32_t type, encoding, flags, gss, passes, upsampling;
+  uint32_t shift[12];
+  uint32_t ecup[16];
+  int is_last, ycc, have_crop, gab, epf;
+  float gab_w[6];        /* gaborish weights: X1, X2, Y1, Y2, B1, B2 (orthogonal, diagonal) */
+  float epf_sharp[8];    /* EPF sharpness table */
+  float epf_ch[3];       /* EPF channel scales */
+  float epf_qm, epf_p0, epf_p2, epf_border; /* EPF quant multiplier, pass 0 / pass 2 sigma scale, border SAD multiplier */
+  uint32_t xqm, bqm;
+  uint32_t width, height;
+  int32_t x0, y0;
+  uint32_t duration, timecode, name_length, lf_level;
+  size_t name_bit;
+  uint32_t nsections;
+  uint32_t section_size[8192];
+  uint64_t section_pos[8192]; /* offset from data_start of each logical section */
+  uint64_t section_total;
+  size_t data_start;
+  uint32_t group_dim, nxg, nyg, ndcg;
+  cjd_blend blend[17]; /* Color followed by the extra channels. */
+  uint32_t save_ref;
+  int save_bct;
+  uint32_t hs[3], vs[3]; /* JPEG chroma subsampling shifts per channel (Cb, Y, Cr) */
+} cjd_frame;
+
+static int cjd_frame_is_partial(const cjd_frame *f, const cjd_meta *m)
+{
+  return f->x0 > 0 || f->y0 > 0 ||
+         (int64_t)f->x0 + f->width < m->xsize || (int64_t)f->y0 + f->height < m->ysize;
+}
+
+
+/* permutation stored as an entropy coded Lehmer code (TOC order, coefficient orders) */
+static int cjd_read_perm(cjd_br *b, uint32_t n, uint32_t *perm)
+{
+  cjd_ec e;
+  cjd_ecrt rt;
+  memset(&rt, 0, sizeof rt);
+  int rc = cjd_ec_read(b, &e, 8);
+  if (rc) {
+    return rc;
+  }
+  uint32_t *lehmer = (uint32_t *)calloc(n ? n : 1, sizeof(uint32_t)), *tmp = (uint32_t *)malloc(sizeof(uint32_t) * (n ? n : 1));
+  if (!lehmer || !tmp) {
+    rc = -5;
+  } else {
+    unsigned bits = 0;
+    while ((1u << bits) <= n) {
+      bits++;
+    }
+    uint32_t end = cjd_ec_symbol(&e, &rt, b, bits < 7 ? bits : 7), last = 0;
+    if (end > n || b->err) {
+      rc = -2;
+    }
+    for (uint32_t i = 0; i < end && !rc; i++) {
+      unsigned lb = 0;
+      while (lb < 32 && (last >> lb)) {
+        lb++;
+      }
+      uint32_t val = cjd_ec_symbol(&e, &rt, b, lb < 7 ? lb : 7);
+      last = val;
+      if (val + i >= n || b->err) {
+        rc = -2;
+        break;
+      }
+      lehmer[i] = val;
+    }
+    if (!rc) {
+      for (uint32_t i = 0; i < n; i++) {
+        tmp[i] = i;
+      }
+      for (uint32_t i = 0; i < n; i++) {
+        uint32_t li = lehmer[i];
+        perm[i] = tmp[li];
+        memmove(&tmp[li], &tmp[li + 1], (n - i - li - 1) * sizeof(uint32_t));
+      }
+    }
+  }
+  free(lehmer);
+  free(tmp);
+  free(rt.win);
+  cjd_ec_free(&e);
+  return rc;
+}
+
+static int cjd_read_frame_header(cjd_br *b, const cjd_meta *m, cjd_frame *f)
+{
+  static const uint32_t up[4][2] = {{0, 1}, {0, 2}, {0, 4}, {0, 8}};
+  static const uint32_t pc[4][2] = {{0, 1}, {0, 2}, {0, 3}, {3, 4}};
+  static const uint32_t nd[4][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 3}};
+  static const uint32_t lp[4][2] = {{0, 0}, {0, 1}, {0, 2}, {3, 0}};
+  static const uint32_t crop[4][2] = {{8, 0}, {11, 256}, {14, 2304}, {30, 18688}};
+  static const uint32_t bm[4][2] = {{0, 0}, {0, 1}, {0, 2}, {2, 3}};
+  static const uint32_t ac[4][2] = {{0, 0}, {0, 1}, {0, 2}, {3, 3}};
+  static const uint32_t nm[4][2] = {{0, 0}, {4, 0}, {5, 16}, {10, 48}};
+  memset(f, 0, sizeof *f);
+  f->upsampling = 1;
+  f->gss = 1;
+  f->xqm = 3;
+  f->bqm = 2;
+  f->passes = 1;
+  f->is_last = 1;
+  f->gab = 1;
+  f->epf = 2;
+  {
+    static const float gw[6] = {0.115169525f, 0.061248592f, 0.115169525f, 0.061248592f, 0.115169525f, 0.061248592f};
+    memcpy(f->gab_w, gw, sizeof gw);
+    for (int i = 0; i < 8; i++) {
+      f->epf_sharp[i] = (float)i / 7.0f;
+    }
+    f->epf_ch[0] = 40.0f;
+    f->epf_ch[1] = 5.0f;
+    f->epf_ch[2] = 3.5f;
+    f->epf_qm = 0.45f;
+    f->epf_p0 = 0.9f;
+    f->epf_p2 = 6.5f;
+    f->epf_border = 2.0f / 3.0f;
+  }
+  f->width = m->xsize;
+  f->height = m->ysize;
+  if (!cjd_bool(b)) {
+    f->type = cjd_u(b, 2);
+    f->encoding = cjd_u(b, 1);
+    f->flags = (uint32_t)cjd_u64(b);
+    f->gss = 0;
+    if (!m->xyb) {
+      f->ycc = (int)cjd_bool(b);
+    }
+    if (f->ycc && !(f->flags & 0x20)) {
+      static const uint32_t jh[4] = {0, 1, 1, 0}, jv[4] = {0, 1, 0, 1};
+      uint32_t mh = 0, mv = 0;
+      for (int i = 0; i < 3; i++) {
+        uint32_t ju = cjd_u(b, 2);
+        f->hs[i] = jh[ju];
+        f->vs[i] = jv[ju];
+        mh = f->hs[i] > mh ? f->hs[i] : mh;
+        mv = f->vs[i] > mv ? f->vs[i] : mv;
+      }
+      for (int i = 0; i < 3; i++) { /* the modes give each channel's sampling; the shift is relative to the densest one */
+        f->hs[i] = mh - f->hs[i];
+        f->vs[i] = mv - f->vs[i];
+      }
+    }
+    if (!(f->flags & 0x20)) {
+      f->upsampling = cjd_u32(b, up);
+      for (uint32_t i = 0; i < m->nec; i++) {
+        f->ecup[i] = cjd_u32(b, up);
+      }
+    }
+    if (f->encoding == 1) {
+      f->gss = cjd_u(b, 2);
+    }
+    f->xqm = f->bqm = 2;
+    if (f->encoding == 0 && m->xyb) {
+      f->xqm = cjd_u(b, 3);
+      f->bqm = cjd_u(b, 3);
+    }
+    if (f->type != 2) {
+      f->passes = cjd_u32(b, pc);
+      if (f->passes != 1) {
+        uint32_t n = cjd_u32(b, nd);
+        for (uint32_t i = 0; i + 1 < f->passes; i++) {
+          f->shift[i] = cjd_u(b, 2);
+        }
+        for (uint32_t i = 0; i < n; i++) {
+          cjd_u32(b, up);
+        }
+        for (uint32_t i = 0; i < n; i++) {
+          cjd_u32(b, lp);
+        }
+      }
+    }
+    if (f->type == 1) {
+      static const uint32_t lf[4][2] = {{0, 1}, {0, 2}, {0, 3}, {0, 4}};
+      f->lf_level = cjd_u32(b, lf);
+      for (uint32_t k = 0; k < f->lf_level; k++) {
+        f->width = (f->width + 7) / 8;
+        f->height = (f->height + 7) / 8;
+      }
+    }
+    if (f->type != 1 && cjd_bool(b)) {
+      f->have_crop = 1;
+      if (f->type != 2) {
+        f->x0 = cjd_unpack_signed(cjd_u32(b, crop));
+        f->y0 = cjd_unpack_signed(cjd_u32(b, crop));
+      }
+      f->width = cjd_u32(b, crop);
+      f->height = cjd_u32(b, crop);
+    }
+    int partial = cjd_frame_is_partial(f, m);
+    if (f->type == 0 || f->type == 3) {
+      for (uint32_t i = 0; i <= m->nec; i++) {
+        cjd_blend *blend = &f->blend[i];
+        blend->mode = cjd_u32(b, bm);
+        if (blend->mode > CJD_MUL) return b->err ? -2 : -3;
+        int uses_alpha = m->nec && (blend->mode == CJD_BLEND || blend->mode == CJD_ALPHA_WEIGHTED_ADD);
+        if (uses_alpha && cjd_u32(b, ac) >= m->nec) return b->err ? -2 : -3;
+        if (uses_alpha || blend->mode == CJD_MUL) blend->clamp = (int)cjd_bool(b);
+        if (blend->mode != CJD_REPLACE || partial) blend->source = cjd_u(b, 2);
+      }
+      if (m->animation) {
+        static const uint32_t dur[4][2] = {{0, 0}, {0, 1}, {8, 0}, {32, 0}};
+        f->duration = cjd_u32(b, dur);
+        if (m->timecodes) {
+          f->timecode = cjd_u(b, 32);
+        }
+      }
+      f->is_last = (int)cjd_bool(b);
+    } else {
+      f->is_last = 0; /* LF and reference-only frames are never the last one */
+    }
+    uint32_t save_ref = 0;
+    if (f->type != 1 && !f->is_last) {
+      save_ref = cjd_u(b, 2); /* save_as_reference */
+    }
+    f->save_ref = save_ref;
+    f->save_bct = f->type == 1;
+    if (f->type == 2 || (!partial && (f->type == 0 || f->type == 3) && (f->duration == 0 || save_ref) &&
+                         !f->is_last && f->blend[0].mode == CJD_REPLACE)) {
+      f->save_bct = (int)cjd_bool(b); /* save_before_color_transform */
+    }
+    f->name_length = cjd_u32(b, nm);
+    f->name_bit = b->pos;
+    for (uint32_t i = 0; i < f->name_length; i++) {
+      cjd_u(b, 8);
+    }
+    if (!cjd_bool(b)) { /* restoration filter */
+      f->gab = (int)cjd_bool(b);
+      if (f->gab && cjd_bool(b)) {
+        for (int i = 0; i < 6; i++) {
+          f->gab_w[i] = cjd_f16(cjd_u(b, 16));
+        }
+      }
+      f->epf = (int)cjd_u(b, 2);
+      if (f->epf) {
+        if (f->encoding == 0 && cjd_bool(b)) {
+          for (int i = 0; i < 8; i++) {
+            f->epf_sharp[i] = cjd_f16(cjd_u(b, 16));
+          }
+        }
+        if (cjd_bool(b)) {
+          for (int i = 0; i < 3; i++) {
+            f->epf_ch[i] = cjd_f16(cjd_u(b, 16));
+          }
+          cjd_u(b, 16); /* epf_pass1_zeroflush */
+          cjd_u(b, 16); /* epf_pass2_zeroflush */
+        }
+        if (cjd_bool(b)) {
+          f->epf_qm = cjd_f16(cjd_u(b, 16));
+          f->epf_p0 = cjd_f16(cjd_u(b, 16));
+          f->epf_p2 = cjd_f16(cjd_u(b, 16));
+          f->epf_border = cjd_f16(cjd_u(b, 16));
+        }
+        if (f->encoding == 1) {
+          cjd_u(b, 16); /* epf_sigma_for_modular */
+        }
+      }
+      if (cjd_u64(b)) {
+        return -3;
+      }
+    }
+    if (cjd_u64(b)) {
+      return -3;
+    }
+  }
+  if (b->err) {
+    return -2;
+  }
+  if (!f->width || !f->height || (uint64_t)f->width * f->height > SIZE_MAX / 4) return -3;
+  /* geometry */
+  f->group_dim = (f->encoding == 1 ? 128u << f->gss : 256u);
+  uint32_t fw = (f->width + f->upsampling - 1) / f->upsampling, fh = (f->height + f->upsampling - 1) / f->upsampling;
+  f->nxg = (fw + f->group_dim - 1) / f->group_dim;
+  f->nyg = (fh + f->group_dim - 1) / f->group_dim;
+  f->ndcg = ((fw + f->group_dim * 8 - 1) / (f->group_dim * 8)) * ((fh + f->group_dim * 8 - 1) / (f->group_dim * 8));
+  uint32_t ng = f->nxg * f->nyg;
+  f->nsections = (ng == 1 && f->passes == 1) ? 1 : 2 + f->ndcg + f->passes * ng;
+  if (f->nsections > 8192) {
+    return -3;
+  }
+  uint32_t *perm = NULL;
+  if (cjd_bool(b)) { /* permuted TOC */
+    perm = (uint32_t *)malloc(sizeof(uint32_t) * f->nsections);
+    if (!perm) {
+      return -5;
+    }
+    int prc = cjd_read_perm(b, f->nsections, perm);
+    if (prc) {
+      free(perm);
+      return prc;
+    }
+  }
+  cjd_align(b);
+  static const uint32_t toc[4][2] = {{10, 0}, {14, 1024}, {22, 17408}, {30, 4211712}};
+  uint64_t tpos = 0;
+  for (uint32_t i = 0; i < f->nsections; i++) {
+    uint32_t sz = cjd_u32(b, toc), li = perm ? perm[i] : i;
+    f->section_size[li] = sz;
+    f->section_pos[li] = tpos;
+    tpos += sz;
+  }
+  f->section_total = tpos;
+  free(perm);
+  cjd_align(b);
+  f->data_start = b->pos >> 3;
+  return b->err ? -2 : 0;
+}
+
+/* ---- MA tree ---- */
+typedef struct {
+  int32_t prop;     /* -1 leaf */
+  int32_t split;
+  uint32_t left;    /* right = left + 1 */
+  uint32_t ctx;
+  uint32_t predictor;
+  int32_t offset;
+  uint32_t mul;
+} cjd_node;
+
+typedef struct {
+  cjd_node *n;
+  uint32_t count, leaves;
+  int32_t max_prop;
+} cjd_tree;
+
+static void cjd_tree_free(cjd_tree *t)
+{
+  free(t->n);
+  memset(t, 0, sizeof *t);
+}
+
+static int cjd_tree_read(cjd_br *b, cjd_tree *t, uint32_t limit)
+{
+  cjd_ec ec;
+  cjd_ecrt rt;
+  memset(&rt, 0, sizeof rt);
+  int rc = cjd_ec_read(b, &ec, 6);
+  if (rc) {
+    cjd_ec_free(&ec);
+    return rc;
+  }
+  memset(t, 0, sizeof *t);
+  t->max_prop = -1;
+  uint32_t cap = 64, used = 1;
+  t->n = (cjd_node *)calloc(cap, sizeof(cjd_node));
+  if (!t->n) {
+    cjd_ec_free(&ec);
+    return -1;
+  }
+  for (uint32_t i = 0; i < used; i++) {
+    if (i >= limit || b->err) {
+      rc = -2;
+      goto fail;
+    }
+    uint32_t p = cjd_ec_symbol(&ec, &rt, b, 1);
+    cjd_node *n = &t->n[i];
+    if (p == 0) {
+      n->prop = -1;
+      n->predictor = cjd_ec_symbol(&ec, &rt, b, 2);
+      n->offset = cjd_unpack_signed(cjd_ec_symbol(&ec, &rt, b, 3));
+      uint32_t ml = cjd_ec_symbol(&ec, &rt, b, 4), mb = cjd_ec_symbol(&ec, &rt, b, 5);
+      if (n->predictor > 13 || ml > 30 || ((uint64_t)mb + 1) << ml > 0x7fffffffu) {
+        rc = -2;
+        goto fail;
+      }
+      n->mul = (mb + 1) << ml;
+      n->ctx = t->leaves++;
+    } else {
+      n->prop = (int32_t)p - 1;
+      n->split = cjd_unpack_signed(cjd_ec_symbol(&ec, &rt, b, 0));
+      if (n->prop > t->max_prop) {
+        t->max_prop = n->prop;
+      }
+      if (used + 2 > cap) {
+        cap *= 2;
+        cjd_node *nn = (cjd_node *)realloc(t->n, cap * sizeof(cjd_node));
+        if (!nn) {
+          rc = -1;
+          goto fail;
+        }
+        t->n = nn;
+        memset(nn + used, 0, (cap - used) * sizeof(cjd_node));
+        n = &t->n[i];
+      }
+      n->left = used;
+      used += 2;
+    }
+  }
+  t->count = used;
+  free(rt.win);
+  cjd_ec_free(&ec);
+  return b->err ? -2 : 0;
+fail:
+  free(rt.win);
+  cjd_ec_free(&ec);
+  cjd_tree_free(t);
+  return rc;
+}
+
+
+/* ---- Modular channels ---- */
+typedef struct {
+  int32_t *d;
+  uint32_t w, h, hs, vs;
+} cjd_chan;
+
+typedef struct {
+  uint32_t p1c, p2c, p3[5], w[4];
+} cjd_wp;
+
+static inline int64_t cjd_clamp_grad(int64_t w, int64_t n, int64_t nw)
+{
+  int64_t lo = w < n ? w : n, hi = w < n ? n : w, g = w + n - nw;
+  return g < lo ? lo : (g > hi ? hi : g);
+}
+
+typedef struct {
+  const cjd_chan *chs;
+  uint32_t c, stream_id;
+  const cjd_tree *tree;
+  const cjd_ec *ec;
+  cjd_ecrt *rt;
+  const cjd_wp *wp;
+  uint32_t chan_id;
+} cjd_mctx;
+
+/* weighted predictor state for one channel rectangle */
+typedef struct {
+  int32_t *perr[4];  /* 2 rows of w entries each */
+  int32_t *err;
+  int64_t pred[4];
+  int64_t final;     /* 3 extra bits */
+  int variant;
+} cjd_wps;
+
+static int cjd_wps_init(cjd_wps *s, uint32_t w)
+{
+  memset(s, 0, sizeof *s);
+  for (int i = 0; i < 4; i++) {
+    s->perr[i] = (int32_t *)calloc((size_t)w * 2 + 2, sizeof(int32_t));
+    if (!s->perr[i]) {
+      return -1;
+    }
+  }
+  s->err = (int32_t *)calloc((size_t)w * 2 + 2, sizeof(int32_t));
+  return s->err ? 0 : -1;
+}
+
+static void cjd_wps_free(cjd_wps *s)
+{
+  for (int i = 0; i < 4; i++) {
+    free(s->perr[i]);
+  }
+  free(s->err);
+}
+
+static inline uint32_t cjd_floor_log2(uint64_t v)
+{
+  uint32_t r = 0;
+  while (v >>= 1) {
+    r++;
+  }
+  return r;
+}
+
+static inline uint32_t cjd_err_weight(uint64_t x, uint32_t maxw)
+{
+  int shift = (int)cjd_floor_log2(x + 1) - 5;
+  if (shift < 0) {
+    shift = 0;
+  }
+  uint64_t div = (1u << 24) / ((x >> shift) + 1);
+  return 4 + (uint32_t)(((uint64_t)maxw * div) >> shift);
+}
+
+/* returns the rounded prediction; *maxerr receives property 15 */
+static int64_t cjd_wp_predict(cjd_wps *s, const cjd_wp *h, uint32_t x, uint32_t y, uint32_t w, int64_t N, int64_t W,
+                              int64_t NE, int64_t NW, int64_t NN, int64_t *maxerr)
+{
+  size_t cur = (y & 1) ? 0 : w, prev = (y & 1) ? w : 0;
+  size_t pN = prev + x, pNE = x + 1 < w ? pN + 1 : pN, pNW = x > 0 ? pN - 1 : pN;
+  uint32_t wt[4];
+  for (int i = 0; i < 4; i++) {
+    uint64_t sum = (uint64_t)s->perr[i][pN] + s->perr[i][pNE] + s->perr[i][pNW];
+    if (x > 0) {
+      sum += (uint64_t)s->perr[i][cur + x - 1];
+    }
+    if (x > 1) {
+      sum += (uint64_t)s->perr[i][cur + x - 2];
+    }
+    if (x + 1 >= w && x > 0) { /* right edge: W counts twice (N already counts twice through NE == N) */
+      sum += (uint64_t)s->perr[i][cur + x - 1];
+    }
+    wt[i] = cjd_err_weight(sum, h->w[i]);
+  }
+  int64_t N3 = N * 8, W3 = W * 8, NE3 = NE * 8, NW3 = NW * 8, NN3 = NN * 8;
+  int64_t teW = x == 0 ? 0 : s->err[cur + x - 1], teN = s->err[pN], teNW = s->err[pNW], teNE = s->err[pNE];
+  int64_t sumWN = teN + teW;
+  s->pred[0] = W3 + NE3 - N3;
+  s->pred[1] = N3 - (((sumWN + teNE) * h->p1c) >> 5);
+  s->pred[2] = W3 - (((sumWN + teNW) * h->p2c) >> 5);
+  s->pred[3] = N3 - ((teNW * h->p3[0] + teN * h->p3[1] + teNE * h->p3[2] + (NN3 - N3) * h->p3[3] +
+                      (NW3 - N3) * h->p3[4]) >> 5);
+  uint32_t sw = wt[0] + wt[1] + wt[2] + wt[3];
+  uint32_t lw = cjd_floor_log2(sw), wsum = 0;
+  for (int i = 0; i < 4; i++) {
+    wt[i] >>= lw - 4;
+    wsum += wt[i];
+  }
+  int64_t sum = 0;
+  for (int i = 0; i < 4; i++) {
+    sum += s->pred[i] * wt[i];
+  }
+  sum += (wsum >> 1) - 1;
+  int64_t pred = (sum * ((1 << 24) / (int64_t)wsum)) >> 24;
+  int64_t me = teW;
+  if (llabs(teN) > llabs(me)) {
+    me = teN;
+  }
+  if (llabs(teNW) > llabs(me)) {
+    me = teNW;
+  }
+  if (llabs(teNE) > llabs(me)) {
+    me = teNE;
+  }
+  *maxerr = me;
+  if (((teN ^ teW) | (teN ^ teNW)) <= 0) {
+    int64_t mx = W3 > NE3 ? W3 : NE3, mn = W3 < NE3 ? W3 : NE3;
+    mx = mx > N3 ? mx : N3;
+    mn = mn < N3 ? mn : N3;
+    pred = pred < mn ? mn : (pred > mx ? mx : pred);
+  }
+  s->final = pred;
+  return (pred + 3) >> 3;
+}
+
+static void cjd_wp_update(cjd_wps *s, uint32_t x, uint32_t y, uint32_t w, int64_t val)
+{
+  size_t cur = (y & 1) ? 0 : w, prev = (y & 1) ? w : 0;
+  int64_t v3 = val * 8;
+  s->err[cur + x] = (int32_t)(s->final - v3);
+  for (int i = 0; i < 4; i++) {
+    int64_t e = llabs(s->pred[i] - v3);
+    s->perr[i][cur + x] = (int32_t)((e + 3) >> 3);
+  }
+  (void)prev;
+}
+
+static int cjd_decode_channel(cjd_br *b, const cjd_mctx *mc)
+{
+  const cjd_chan *ch = &mc->chs[mc->c];
+  uint32_t w = ch->w, h = ch->h;
+  int32_t *D = ch->d;
+  /* previous channels with identical geometry for properties >= 16 */
+  uint32_t prev[32], nprev = 0;
+  if (mc->tree->max_prop >= 16) {
+    for (int64_t i = (int64_t)mc->c - 1; i >= 0 && nprev < 32; i--) {
+      const cjd_chan *p = &mc->chs[i];
+      if (p->w == w && p->h == h && p->hs == ch->hs && p->vs == ch->vs) {
+        prev[nprev++] = (uint32_t)i;
+      }
+    }
+  }
+  int use_wp = mc->tree->max_prop >= 15;
+  for (uint32_t i = 0; i < mc->tree->count; i++) {
+    if (mc->tree->n[i].prop < 0 && mc->tree->n[i].predictor == 6) {
+      use_wp = 1;
+    }
+  }
+  cjd_wps wps;
+  memset(&wps, 0, sizeof wps);
+  if (use_wp) {
+    if (cjd_wps_init(&wps, w)) {
+      cjd_wps_free(&wps);
+      return -5;
+    }
+  }
+  int wrc = 0;
+  for (uint32_t y = 0; y < h && !wrc; y++) {
+    int32_t *row = D + (size_t)y * w, *up = y ? row - w : NULL, *up2 = y > 1 ? row - 2 * (size_t)w : NULL;
+    for (uint32_t x = 0; x < w; x++) {
+      int64_t W = x ? row[x - 1] : (up ? up[x] : 0);
+      int64_t N = up ? up[x] : W;
+      int64_t NW = (x && up) ? up[x - 1] : W;
+      int64_t NE = (x + 1 < w && up) ? up[x + 1] : N;
+      int64_t NN = up2 ? up2[x] : N;
+      int64_t WW = x > 1 ? row[x - 2] : W;
+      int64_t NEE = (x + 2 < w && up) ? up[x + 2] : NE;
+      int64_t wpp = 0, wpe = 0;
+      if (use_wp) {
+        wpp = cjd_wp_predict(&wps, mc->wp, x, y, w, N, W, NE, NW, NN, &wpe);
+      }
+      const cjd_node *nd = &mc->tree->n[0];
+      while (nd->prop >= 0) {
+        int64_t v;
+        switch (nd->prop) {
+        case 0: v = mc->chan_id; break;
+        case 1: v = mc->stream_id; break;
+        case 2: v = y; break;
+        case 3: v = x; break;
+        case 4: v = N < 0 ? -N : N; break;
+        case 5: v = W < 0 ? -W : W; break;
+        case 6: v = N; break;
+        case 7: v = W; break;
+        case 8: { /* W - (WW + NW - NWW); samples beyond the left or top edge count as zero */
+          int64_t z_ww = x > 1 ? row[x - 2] : 0, z_nw = (x && up) ? up[x - 1] : 0,
+                  z_nww = (x > 1 && up) ? up[x - 2] : 0;
+          v = W - (z_ww + z_nw - z_nww);
+          break;
+        }
+        case 9: v = W + N - NW; break;
+        case 10: v = W - NW; break;
+        case 11: v = NW - N; break;
+        case 12: v = N - NE; break;
+        case 13: v = N - NN; break;
+        case 14: v = W - WW; break;
+        case 15: v = wpe; break;
+        default: {
+          uint32_t k = (uint32_t)nd->prop - 16, j = k / 4, kind = k % 4;
+          if (j >= nprev) {
+            v = 0;
+            break;
+          }
+          const cjd_chan *pc = &mc->chs[prev[j]];
+          const int32_t *pr = pc->d + (size_t)y * w, *pu = y ? pr - w : NULL;
+          int64_t pw = x ? pr[x - 1] : (pu ? pu[x] : 0), pn = pu ? pu[x] : pw, pnw = (x && pu) ? pu[x - 1] : pw;
+          int64_t rv = pr[x], rg = cjd_clamp_grad(pw, pn, pnw);
+          int64_t dd = rv - rg;
+          v = kind == 0 ? (rv < 0 ? -rv : rv) : kind == 1 ? rv : kind == 2 ? (dd < 0 ? -dd : dd) : dd;
+        }
+        }
+        nd = &mc->tree->n[nd->left + (v > nd->split ? 0 : 1)];
+      }
+      int64_t pred;
+      switch (nd->predictor) {
+      case 0: pred = 0; break;
+      case 1: pred = W; break;
+      case 2: pred = N; break;
+      case 3: pred = (W + N) / 2; break;
+      case 4: {
+        int64_t p = W + N - NW, pl = p - W, pt = p - N;
+        pl = pl < 0 ? -pl : pl;
+        pt = pt < 0 ? -pt : pt;
+        pred = pl < pt ? W : N;
+        break;
+      }
+      case 5: pred = cjd_clamp_grad(W, N, NW); break;
+      case 6: pred = wpp; break;
+      case 7: pred = NE; break;
+      case 8: pred = NW; break;
+      case 9: pred = WW; break;
+      case 10: pred = (W + NW) / 2; break;
+      case 11: pred = (N + NW) / 2; break;
+      case 12: pred = (N + NE) / 2; break;
+      default: pred = (6 * N - 2 * NN + 7 * W + WW + NEE + 3 * NE + 8) / 16; break;
+      }
+      uint32_t tok = cjd_ec_symbol(mc->ec, mc->rt, b, nd->ctx);
+      int64_t val = (int64_t)cjd_unpack_signed(tok) * (int64_t)nd->mul + nd->offset + pred;
+      row[x] = (int32_t)val;
+#if CATS_JXL_DEC_DEBUG
+      if (getenv("CJD_DUMP")) {
+        fprintf(stderr, "PX c=%u x=%u y=%u pred=%lld res=%lld val=%lld\n", mc->c, x, y, (long long)pred,
+                (long long)((int64_t)cjd_unpack_signed(tok) * (int64_t)nd->mul + nd->offset), (long long)val);
+      }
+#endif
+      if (use_wp) {
+        cjd_wp_update(&wps, x, y, w, val);
+      }
+      if (b->err) {
+        wrc = -2;
+        break;
+      }
+    }
+  }
+  cjd_wps_free(&wps);
+  return wrc;
+}
+
+
+/* ---- transforms ---- */
+static void cjd_inv_rct(cjd_chan *ch, uint32_t begin, uint32_t rct_type)
+{
+  uint32_t perm = rct_type / 7, type = rct_type % 7;
+  size_t n = (size_t)ch[begin].w * ch[begin].h;
+  int32_t *p0 = ch[begin].d, *p1 = ch[begin + 1].d, *p2 = ch[begin + 2].d;
+  for (size_t i = 0; i < n; i++) {
+    int32_t a = p0[i], bb = p1[i], c = p2[i];
+    if (type == 6) {
+      int32_t tmp = a - (c >> 1), e = c + tmp, f = tmp - (bb >> 1), d = f + bb;
+      a = d;
+      bb = e;
+      c = f;
+    } else {
+      if (type & 1) {
+        c += a;
+      }
+      if ((type >> 1) == 1) {
+        bb += a;
+      } else if ((type >> 1) == 2) {
+        bb += (a + c) >> 1;
+      }
+    }
+    int32_t r[3] = {a, bb, c};
+    static const uint8_t pm[6][3] = {{0, 1, 2}, {1, 2, 0}, {2, 0, 1}, {0, 2, 1}, {1, 0, 2}, {2, 1, 0}};
+    int32_t o[3];
+    o[pm[perm][0]] = r[0];
+    o[pm[perm][1]] = r[1];
+    o[pm[perm][2]] = r[2];
+    p0[i] = o[0];
+    p1[i] = o[1];
+    p2[i] = o[2];
+  }
+}
+
+/* ---- frame decoding ---- */
+static int cjd_codestream(const uint8_t *src, size_t n, const uint8_t **cs, size_t *csn)
+{
+  if (n >= 2 && src[0] == 0xff && src[1] == 0x0a) {
+    *cs = src;
+    *csn = n;
+    return 0;
+  }
+  static const uint8_t sig[12] = {0, 0, 0, 0x0c, 'J', 'X', 'L', ' ', 0x0d, 0x0a, 0x87, 0x0a};
+  if (n < 12 || memcmp(src, sig, 12)) {
+    return -2;
+  }
+  /* walk boxes; concatenate jxlc / jxlp payloads */
+  uint8_t *buf = (uint8_t *)malloc(n);
+  if (!buf) {
+    return -1;
+  }
+  size_t pos = 12, out = 0;
+  while (pos + 8 <= n) {
+    uint64_t sz = ((uint64_t)src[pos] << 24) | (src[pos + 1] << 16) | (src[pos + 2] << 8) | src[pos + 3];
+    const uint8_t *ty = src + pos + 4;
+    size_t hdr = 8;
+    if (sz == 1) {
+      if (pos + 16 > n) {
+        break;
+      }
+      sz = 0;
+      for (int i = 0; i < 8; i++) {
+        sz = (sz << 8) | src[pos + 8 + i];
+      }
+      hdr = 16;
+    } else if (sz == 0) {
+      sz = n - pos;
+    }
+    if (sz < hdr || sz > n - pos) {
+      break;
+    }
+    if (!memcmp(ty, "jxlc", 4)) {
+      memcpy(buf + out, src + pos + hdr, sz - hdr);
+      out += sz - hdr;
+    } else if (!memcmp(ty, "jxlp", 4) && sz >= hdr + 4) {
+      memcpy(buf + out, src + pos + hdr + 4, sz - hdr - 4);
+      out += sz - hdr - 4;
+    }
+    pos += sz;
+  }
+  if (!out) {
+    free(buf);
+    return -2;
+  }
+  *cs = buf;
+  *csn = out;
+  return 1; /* caller frees */
+}
+
+typedef struct {
+  int hor, in_place;
+  uint32_t begin_c, num_c;
+} cjd_sq;
+
+typedef struct {
+  uint32_t id, begin_c, num_c, rct_type;
+  uint32_t nb_colours, nb_deltas, d_pred;
+  uint32_t nsq;
+  cjd_sq *sq;
+} cjd_xform;
+
+#define CJD_MAXCH 192
+
+typedef struct {
+  cjd_chan c[CJD_MAXCH];
+  uint32_t n, nb_meta;
+} cjd_clist;
+
+static void cjd_clist_insert(cjd_clist *l, uint32_t at, const cjd_chan *c)
+{
+  memmove(&l->c[at + 1], &l->c[at], sizeof(cjd_chan) * (l->n - at));
+  l->c[at] = *c;
+  l->n++;
+}
+
+static void cjd_clist_remove(cjd_clist *l, uint32_t at)
+{
+  memmove(&l->c[at], &l->c[at + 1], sizeof(cjd_chan) * (l->n - at - 1));
+  l->n--;
+}
+
+/* default squeeze schedule (used when a Squeeze transform lists no steps) */
+static int cjd_default_squeeze(const cjd_clist *l, cjd_sq **out, uint32_t *nout)
+{
+  cjd_sq *p = (cjd_sq *)calloc(64, sizeof(cjd_sq));
+  uint32_t n = 0, nbm = l->nb_meta, nbc = l->n - nbm;
+  if (!p) {
+    return -5;
+  }
+  if (nbc == 0) {
+    *out = p;
+    *nout = 0;
+    return 0;
+  }
+  uint32_t w = l->c[nbm].w, h = l->c[nbm].h;
+  if (nbc > 2 && l->c[nbm + 1].w == w && l->c[nbm + 1].h == h && l->c[nbm + 2].w == w && l->c[nbm + 2].h == h) {
+    p[n++] = (cjd_sq){1, 0, nbm + 1, 2};
+    p[n++] = (cjd_sq){0, 0, nbm + 1, 2};
+  }
+  /* Tall and square images start with one vertical squeeze. Subsequent
+   * levels always apply the horizontal pass before the vertical pass. */
+  if (w <= h && h > 8) {
+    p[n++] = (cjd_sq){0, 1, nbm, nbc};
+    h = (h + 1) / 2;
+  }
+  while (w > 8 || h > 8) {
+    if (w > 8) {
+      p[n++] = (cjd_sq){1, 1, nbm, nbc};
+      w = (w + 1) / 2;
+    }
+    if (h > 8) {
+      p[n++] = (cjd_sq){0, 1, nbm, nbc};
+      h = (h + 1) / 2;
+    }
+  }
+  *out = p;
+  *nout = n;
+  return 0;
+}
+
+/* apply one transform to the channel geometry */
+static int cjd_xform_shape(cjd_clist *l, cjd_xform *x)
+{
+  if (x->id == 0) {
+    return x->begin_c + 3 <= l->n && x->begin_c >= l->nb_meta ? 0 : -2;
+  }
+  if (x->id == 1) {
+    uint32_t b = x->begin_c, nc = x->num_c;
+    if (b + nc > l->n || nc == 0 || l->n + 1 > CJD_MAXCH) {
+      return -2;
+    }
+    for (uint32_t i = 1; i < nc; i++) {
+      if (l->c[b + i].w != l->c[b].w || l->c[b + i].h != l->c[b].h) {
+        return -2;
+      }
+    }
+    cjd_chan meta;
+    memset(&meta, 0, sizeof meta);
+    meta.w = x->nb_colours + x->nb_deltas;
+    meta.h = nc;
+    meta.hs = meta.vs = (uint32_t)-1;
+    for (uint32_t i = 1; i < nc; i++) {
+      cjd_clist_remove(l, b + 1);
+    }
+    cjd_clist_insert(l, 0, &meta);
+    l->nb_meta++;
+    return 0;
+  }
+  /* squeeze */
+  for (uint32_t k = 0; k < x->nsq; k++) {
+    cjd_sq *s = &x->sq[k];
+    uint32_t endc = s->begin_c + s->num_c;
+    if (endc > l->n || s->num_c == 0) {
+      return -2;
+    }
+    uint32_t off = s->in_place ? endc : l->n;
+    if (l->n + s->num_c > CJD_MAXCH) {
+      return -3;
+    }
+    for (uint32_t c = s->begin_c; c < endc; c++) {
+      cjd_chan *ch = &l->c[c], r = *ch;
+      if (s->hor) {
+        if (ch->w == 0) {
+          return -2;
+        }
+        r.w = ch->w / 2;
+        ch->w = (ch->w + 1) / 2;
+        ch->hs++;
+        r.hs = ch->hs;
+      } else {
+        if (ch->h == 0) {
+          return -2;
+        }
+        r.h = ch->h / 2;
+        ch->h = (ch->h + 1) / 2;
+        ch->vs++;
+        r.vs = ch->vs;
+      }
+      cjd_clist_insert(l, off + (c - s->begin_c), &r);
+    }
+  }
+  return 0;
+}
+
+static int cjd_alloc_chan(cjd_chan *c)
+{
+  size_t n = (size_t)c->w * c->h;
+  c->d = (int32_t *)calloc(n ? n : 1, sizeof(int32_t));
+  return c->d ? 0 : -5;
+}
+
+static int64_t cjd_smooth_tendency(int64_t b, int64_t a, int64_t n)
+{
+  int64_t diff = 0;
+  if (b >= a && a >= n) {
+    diff = (4 * b - 3 * n - a + 6) / 12;
+    if (diff - (diff & 1) > 2 * (b - a)) {
+      diff = 2 * (b - a) + 1;
+    }
+    if (diff + (diff & 1) > 2 * (a - n)) {
+      diff = 2 * (a - n);
+    }
+  } else if (b <= a && a <= n) {
+    diff = (4 * b - 3 * n - a - 6) / 12;
+    if (diff + (diff & 1) < 2 * (b - a)) {
+      diff = 2 * (b - a) - 1;
+    }
+    if (diff - (diff & 1) < 2 * (a - n)) {
+      diff = 2 * (a - n);
+    }
+  }
+  return diff;
+}
+
+static int64_t cjd_sq_half(int64_t diff)
+{
+  return diff / 2;
+}
+
+static int cjd_inv_squeeze(cjd_clist *l, const cjd_sq *s)
+{
+  uint32_t endc = s->begin_c + s->num_c, nbefore = l->n - s->num_c;
+  uint32_t roff = s->in_place ? endc : nbefore;
+  for (uint32_t c = s->begin_c; c < endc; c++) {
+    cjd_chan *A = &l->c[c], *R = &l->c[roff + (c - s->begin_c)], O;
+    O = *A;
+    if (s->hor) {
+      O.w = A->w + R->w;
+      O.hs = A->hs - 1;
+    } else {
+      O.h = A->h + R->h;
+      O.vs = A->vs - 1;
+    }
+    O.d = NULL;
+    if (cjd_alloc_chan(&O)) {
+      return -5;
+    }
+    if (s->hor) {
+      for (uint32_t y = 0; y < O.h; y++) {
+        const int32_t *a = A->d + (size_t)y * A->w, *r = R->d + (size_t)y * R->w;
+        int32_t *o = O.d + (size_t)y * O.w;
+        for (uint32_t x = 0; x < R->w; x++) {
+          int64_t avg = a[x], next = x + 1 < A->w ? a[x + 1] : avg, left = x ? o[2 * x - 1] : avg;
+          int64_t diff = r[x] + cjd_smooth_tendency(left, avg, next);
+          int64_t first = avg + cjd_sq_half(diff);
+          o[2 * x] = (int32_t)first;
+          o[2 * x + 1] = (int32_t)(first - diff);
+        }
+        if (A->w > R->w) {
+          o[2 * R->w] = a[R->w];
+        }
+      }
+    } else {
+      for (uint32_t x = 0; x < O.w; x++) {
+        for (uint32_t y = 0; y < R->h; y++) {
+          int64_t avg = A->d[(size_t)y * A->w + x], next = y + 1 < A->h ? A->d[(size_t)(y + 1) * A->w + x] : avg;
+          int64_t left = y ? O.d[(size_t)(2 * y - 1) * O.w + x] : avg;
+          int64_t diff = R->d[(size_t)y * R->w + x] + cjd_smooth_tendency(left, avg, next);
+          int64_t first = avg + cjd_sq_half(diff);
+          O.d[(size_t)(2 * y) * O.w + x] = (int32_t)first;
+          O.d[(size_t)(2 * y + 1) * O.w + x] = (int32_t)(first - diff);
+        }
+        if (A->h > R->h) {
+          O.d[(size_t)(2 * R->h) * O.w + x] = A->d[(size_t)R->h * A->w + x];
+        }
+      }
+    }
+    free(A->d);
+    free(R->d);
+    *A = O;
+    R->d = NULL;
+  }
+  /* drop the residual channels */
+  for (uint32_t c = 0; c < s->num_c; c++) {
+    cjd_clist_remove(l, roff);
+  }
+  return 0;
+}
+
+static const int32_t cjd_delta_palette[72][3] = {
+    {0, 0, 0},       {4, 4, 4},       {11, 0, 0},      {0, 0, -13},    {0, -12, 0},    {-10, -10, -10}, {-18, -18, -18},
+    {-27, -27, -27}, {-18, -18, 0},   {0, 0, -32},     {-32, 0, 0},    {-37, -37, -37}, {0, -32, -32},  {24, 24, 45},
+    {50, 50, 50},    {-45, -24, -24}, {-24, -45, -45}, {0, -24, -24},  {-34, -34, 0},  {-24, 0, -24},   {-45, -45, -24},
+    {64, 64, 64},    {-32, 0, -32},   {0, -32, 0},     {-32, 0, 32},   {-24, -45, -24}, {45, 24, 45},   {24, -24, -45},
+    {-45, -24, 24},  {80, 80, 80},    {64, 0, 0},      {0, 0, -64},    {0, -64, -64},  {-24, -24, 45},  {96, 96, 96},
+    {64, 64, 0},     {45, -24, -24},  {34, -34, 0},    {112, 112, 112}, {24, -45, -45}, {45, 45, -24},   {0, -32, 32},
+    {24, -24, 45},   {0, 96, 96},     {45, -24, 24},   {24, -45, -24}, {-24, -45, 24}, {0, -64, 0},     {96, 0, 0},
+    {128, 128, 128}, {64, 0, 64},     {144, 144, 144}, {96, 96, 0},    {-36, -36, 36}, {45, -24, -45},  {45, -45, -24},
+    {0, 0, -96},     {0, 128, 128},   {0, 96, 0},      {45, 24, -45},  {-128, 0, 0},   {24, -45, 24},   {-45, 24, -45},
+    {64, 0, -64},    {64, -64, -64},  {96, 0, 96},     {45, -45, 24},  {24, 45, -45},  {64, 64, -64},   {128, 128, 0},
+    {0, 0, -128},    {-24, 45, -45}};
+
+/* palette entry for an index >= 0: explicit colour, then a 4x4x4 cube, then a 5x5x5 cube */
+static int32_t cjd_palette_value(const cjd_chan *meta, int32_t idx, uint32_t c, uint32_t nb_colours, uint32_t bits)
+{
+  if ((uint32_t)idx < nb_colours) {
+    return meta->d[(size_t)c * meta->w + idx];
+  }
+  uint32_t i = (uint32_t)idx - nb_colours, maxv = bits >= 31 ? 0x7fffffffu : (1u << bits) - 1;
+  if (i < 64) {
+    return (int32_t)((((i >> (2 * c)) & 3) * (uint64_t)maxv) / 4 + (1u << (bits > 3 ? bits - 3 : 0)));
+  }
+  i -= 64;
+  uint32_t div = 1;
+  for (uint32_t k = 0; k < c; k++) {
+    div *= 5;
+  }
+  return (int32_t)((((i / div) % 5) * (uint64_t)maxv) / 4);
+}
+
+static int64_t cjd_pal_pred(uint32_t id, int64_t W, int64_t N, int64_t NW, int64_t NE, int64_t NN, int64_t WW, int64_t NEE)
+{
+  switch (id) {
+  case 0: return 0;
+  case 1: return W;
+  case 2: return N;
+  case 3: return (W + N) / 2;
+  case 4: {
+    int64_t p = W + N - NW, pl = p - W, pt = p - N;
+    pl = pl < 0 ? -pl : pl;
+    pt = pt < 0 ? -pt : pt;
+    return pl < pt ? W : N;
+  }
+  case 5: return cjd_clamp_grad(W, N, NW);
+  case 7: return NE;
+  case 8: return NW;
+  case 9: return WW;
+  case 10: return (W + NW) / 2;
+  case 11: return (N + NW) / 2;
+  case 12: return (N + NE) / 2;
+  default: return (6 * N - 2 * NN + 7 * W + WW + NEE + 3 * NE + 8) / 16;
+  }
+}
+
+static int cjd_inv_palette(cjd_clist *l, const cjd_xform *x, uint32_t bits)
+{
+  uint32_t b = x->begin_c + 1, nc = x->num_c;
+  cjd_chan meta = l->c[0], idx = l->c[b];
+  if (x->nb_deltas && x->d_pred == 6) {
+    return -3;
+  }
+  cjd_chan outs[8];
+  if (nc > 8) {
+    return -3;
+  }
+  for (uint32_t c = 0; c < nc; c++) {
+    outs[c] = idx;
+    outs[c].d = NULL;
+    if (cjd_alloc_chan(&outs[c])) {
+      return -5;
+    }
+  }
+  uint32_t w = idx.w, h = idx.h;
+  for (uint32_t y = 0; y < h; y++) {
+    for (uint32_t xx = 0; xx < w; xx++) {
+      int32_t id = idx.d[(size_t)y * w + xx];
+      for (uint32_t c = 0; c < nc; c++) {
+        int32_t *row = outs[c].d + (size_t)y * w, *up = y ? row - w : NULL, *up2 = y > 1 ? row - 2 * (size_t)w : NULL;
+        int32_t v;
+        if (id >= (int32_t)x->nb_deltas) {
+          v = cjd_palette_value(&meta, id, c, x->nb_colours + x->nb_deltas, bits);
+        } else {
+          int32_t dv;
+          if (id >= 0) {
+            dv = meta.d[(size_t)c * meta.w + id];
+          } else {
+            uint32_t i = (uint32_t)(-(int64_t)id - 1) % 143u, k = (i + 1) >> 1;
+            dv = cjd_delta_palette[k][c < 3 ? c : 0];
+            if (!(i & 1)) {
+              dv = -dv;
+            }
+            if (bits > 8) {
+              dv *= (int32_t)(1u << (bits - 8));
+            }
+          }
+          int64_t W = xx ? row[xx - 1] : (up ? up[xx] : 0);
+          int64_t N = up ? up[xx] : W;
+          int64_t NW = (xx && up) ? up[xx - 1] : W;
+          int64_t NE = (xx + 1 < w && up) ? up[xx + 1] : N;
+          int64_t NN = up2 ? up2[xx] : N;
+          int64_t WW = xx > 1 ? row[xx - 2] : W;
+          int64_t NEE = (xx + 2 < w && up) ? up[xx + 2] : NE;
+          v = (int32_t)(cjd_pal_pred(x->d_pred, W, N, NW, NE, NN, WW, NEE) + dv);
+        }
+        row[xx] = v;
+      }
+    }
+  }
+  free(meta.d);
+  free(idx.d);
+  l->c[b].d = NULL;
+  cjd_clist_remove(l, 0);
+  l->nb_meta--;
+  l->c[b - 1] = outs[0];
+  for (uint32_t c = 1; c < nc; c++) {
+    cjd_clist_insert(l, b - 1 + c, &outs[c]);
+  }
+  return 0;
+}
+
+/* Modular stream: optional header (global tree flag, WP, transforms) then the listed channels. */
+typedef struct {
+  const cjd_tree *tree;
+  const cjd_ec *ec;
+  const cjd_wp *wp;
+  uint32_t nrct, rct_begin[8], rct_type[8];
+} cjd_mshared;
+
+static int cjd_run_channels(cjd_br *g, const cjd_mshared *sh, cjd_chan *view, const uint32_t *ids, uint32_t n,
+                            uint32_t stream_id, uint32_t dist_mul)
+{
+  cjd_ecrt rt;
+  memset(&rt, 0, sizeof rt);
+  rt.dist_mul = dist_mul;
+  int rc = 0;
+  for (uint32_t k = 0; k < n && !rc; k++) {
+    if (view[k].w && view[k].h) {
+      cjd_mctx mc = {view, k, stream_id, sh->tree, sh->ec, &rt, sh->wp, stream_id ? k : ids[k]};
+      rc = cjd_decode_channel(g, &mc);
+    }
+  }
+  free(rt.win);
+  return rc;
+}
+
+/* header of a group stream; returns 0 and the tree/ec/wp to use (locals filled when not global) */
+static int cjd_group_header(cjd_br *g, const cjd_mshared *glob, cjd_mshared *out, cjd_tree *lt, cjd_ec *le,
+                            cjd_wp *wp)
+{
+  int use_global = (int)cjd_bool(g);
+  *wp = *glob->wp;
+  if (!cjd_bool(g)) {
+    wp->p1c = cjd_u(g, 5);
+    wp->p2c = cjd_u(g, 5);
+    for (int k = 0; k < 5; k++) {
+      wp->p3[k] = cjd_u(g, 5);
+    }
+    for (int k = 0; k < 4; k++) {
+      wp->w[k] = cjd_u(g, 4);
+    }
+  }
+  static const uint32_t nt[4][2] = {{0, 0}, {0, 1}, {4, 2}, {8, 18}};
+  static const uint32_t bcq[4][2] = {{3, 0}, {6, 8}, {10, 72}, {13, 1096}};
+  static const uint32_t rtq[4][2] = {{0, 6}, {2, 0}, {4, 2}, {6, 10}};
+  uint32_t gnt = cjd_u32(g, nt);
+  CJD_LOG("group header: use_global=%d ntransforms=%u\n", use_global, gnt);
+  if (gnt > 8) {
+    return -3;
+  }
+  out->nrct = gnt;
+  for (uint32_t i = 0; i < gnt; i++) {
+    if (cjd_u(g, 2) != 0) {
+      return -3;
+    }
+    out->rct_begin[i] = cjd_u32(g, bcq);
+    out->rct_type[i] = cjd_u32(g, rtq);
+    if (out->rct_type[i] >= 42) {
+      return -3;
+    }
+  }
+  out->tree = glob->tree;
+  out->ec = glob->ec;
+  out->wp = wp;
+  if (!use_global) {
+    int rc = cjd_tree_read(g, lt, 1u << 22);
+    if (!rc) {
+      rc = cjd_ec_read(g, le, lt->leaves);
+    }
+    if (rc) {
+      return rc;
+    }
+    out->tree = lt;
+    out->ec = le;
+  } else if (!glob->tree || !glob->tree->n) {
+    return -2;
+  }
+  return g->err ? -2 : 0;
+}
+
+static int cjd_group_inv(const cjd_mshared *sh, cjd_chan *view, uint32_t k)
+{
+  for (uint32_t i = sh->nrct; i-- > 0;) {
+    uint32_t b = sh->rct_begin[i];
+    if (b + 3 > k || view[b].w != view[b + 1].w || view[b].w != view[b + 2].w || view[b].h != view[b + 1].h ||
+        view[b].h != view[b + 2].h) {
+      return -2;
+    }
+    cjd_inv_rct(view, b, sh->rct_type[i]);
+  }
+  return 0;
+}
+
+static void cjd_clist_free(cjd_clist *l)
+{
+  for (uint32_t i = 0; i < l->n; i++) {
+    free(l->c[i].d);
+    l->c[i].d = NULL;
+  }
+}
+
+/* ---- shared Modular stream state: used by Modular frames and by the extra channels of VarDCT frames ---- */
+typedef struct {
+  cjd_clist *L;
+  cjd_tree gtree, ltree;
+  cjd_ec gec, lec;
+  cjd_xform *xf;
+  uint32_t ntr;
+  cjd_wp wp;
+  cjd_mshared glob;
+  uint32_t gd, first_rem;
+} cjd_mod;
+
+static void cjd_mod_init(cjd_mod *M, cjd_clist *L, uint32_t gd)
+{
+  memset(M, 0, sizeof *M);
+  M->L = L;
+  M->gd = gd;
+  M->wp = (cjd_wp){16, 10, {7, 7, 7, 0, 0}, {13, 12, 12, 12}};
+  M->glob.wp = &M->wp;
+}
+
+static void cjd_mod_free(cjd_mod *M)
+{
+  if (M->xf) {
+    for (uint32_t i = 0; i < M->ntr; i++) {
+      free(M->xf[i].sq);
+    }
+  }
+  free(M->xf);
+  cjd_tree_free(&M->gtree);
+  cjd_tree_free(&M->ltree);
+  cjd_ec_free(&M->gec);
+  cjd_ec_free(&M->lec);
+  M->xf = NULL;
+}
+
+/* GlobalModular: tree, transforms and every channel that fits the global stream; L must hold the frame channels */
+static int cjd_mod_global(cjd_mod *M, cjd_br *g, const cjd_frame *fp)
+{
+  cjd_clist *L = M->L;
+  int rc = -3;
+  (void)fp;
+  {
+    int has_tree = (int)cjd_bool(g);
+    if (has_tree) {
+      rc = cjd_tree_read(g, &M->gtree, 1u << 22);
+      if (!rc) {
+        rc = cjd_ec_read(g, &M->gec, M->gtree.leaves);
+      }
+      CJD_LOG("global tree rc=%d nodes=%u leaves=%u maxprop=%d\n", rc, M->gtree.count, M->gtree.leaves, M->gtree.max_prop);
+      if (rc) {
+        return rc;
+      }
+    }
+    int use_global = (int)cjd_bool(g);
+    if (!cjd_bool(g)) { /* WP header */
+      M->wp.p1c = cjd_u(g, 5);
+      M->wp.p2c = cjd_u(g, 5);
+      for (int k = 0; k < 5; k++) {
+        M->wp.p3[k] = cjd_u(g, 5);
+      }
+      for (int k = 0; k < 4; k++) {
+        M->wp.w[k] = cjd_u(g, 4);
+      }
+    }
+    static const uint32_t nt[4][2] = {{0, 0}, {0, 1}, {4, 2}, {8, 18}};
+    static const uint32_t bc[4][2] = {{3, 0}, {6, 8}, {10, 72}, {13, 1096}};
+    static const uint32_t rt_[4][2] = {{0, 6}, {2, 0}, {4, 2}, {6, 10}};
+    static const uint32_t ncq[4][2] = {{0, 1}, {0, 3}, {0, 4}, {13, 1}};
+    static const uint32_t nbq[4][2] = {{8, 0}, {10, 256}, {12, 1280}, {16, 5376}};
+    static const uint32_t ndq[4][2] = {{0, 0}, {8, 1}, {10, 257}, {16, 1281}};
+    static const uint32_t nsq[4][2] = {{0, 0}, {4, 1}, {6, 9}, {8, 41}};
+    static const uint32_t sqc[4][2] = {{0, 1}, {0, 2}, {0, 3}, {4, 4}};
+    M->ntr = cjd_u32(g, nt);
+    rc = -3;
+    if (M->ntr > 64) {
+      return rc;
+    }
+    M->xf = (cjd_xform *)calloc(M->ntr + 1, sizeof(cjd_xform));
+    if (!M->xf) {
+      rc = -5;
+      return rc;
+    }
+    for (uint32_t i = 0; i < M->ntr; i++) {
+      M->xf[i].id = cjd_u(g, 2);
+      if (M->xf[i].id == 0) {
+        M->xf[i].begin_c = cjd_u32(g, bc);
+        M->xf[i].rct_type = cjd_u32(g, rt_);
+        if (M->xf[i].rct_type >= 42) {
+          rc = -3;
+          return rc;
+        }
+      } else if (M->xf[i].id == 1) {
+        M->xf[i].begin_c = cjd_u32(g, bc);
+        M->xf[i].num_c = cjd_u32(g, ncq);
+        M->xf[i].nb_colours = cjd_u32(g, nbq);
+        M->xf[i].nb_deltas = cjd_u32(g, ndq);
+        M->xf[i].d_pred = cjd_u(g, 4);
+        if (M->xf[i].nb_deltas && M->xf[i].d_pred == 6) {
+          CJD_LOG("weighted-predictor delta palette unsupported\n");
+          rc = -3;
+          return rc;
+        }
+      } else if (M->xf[i].id == 2) {
+        M->xf[i].nsq = cjd_u32(g, nsq);
+        if (M->xf[i].nsq == 0) {
+          rc = cjd_default_squeeze(L, &M->xf[i].sq, &M->xf[i].nsq);
+          if (rc) {
+            return rc;
+          }
+        } else {
+          if (M->xf[i].nsq > 128) {
+            rc = -3;
+            return rc;
+          }
+          M->xf[i].sq = (cjd_sq *)calloc(M->xf[i].nsq, sizeof(cjd_sq));
+          if (!M->xf[i].sq) {
+            rc = -5;
+            return rc;
+          }
+          for (uint32_t k = 0; k < M->xf[i].nsq; k++) {
+            M->xf[i].sq[k].hor = (int)cjd_bool(g);
+            M->xf[i].sq[k].in_place = (int)cjd_bool(g);
+            M->xf[i].sq[k].begin_c = cjd_u32(g, bc);
+            M->xf[i].sq[k].num_c = cjd_u32(g, sqc);
+          }
+        }
+      } else {
+        rc = -3;
+        return rc;
+      }
+      if (g->err) {
+        rc = -2;
+        return rc;
+      }
+      CJD_LOG("transform %u: id=%u begin=%u num=%u rct=%u colours=%u deltas=%u nsq=%u\n", i, M->xf[i].id, M->xf[i].begin_c, M->xf[i].num_c, M->xf[i].rct_type, M->xf[i].nb_colours, M->xf[i].nb_deltas, M->xf[i].nsq);
+      rc = cjd_xform_shape(L, &M->xf[i]);
+      if (rc) {
+        return rc;
+      }
+    }
+    M->glob.tree = &M->gtree;
+    M->glob.ec = &M->gec;
+    if (!use_global) {
+      rc = cjd_tree_read(g, &M->ltree, 1u << 22);
+      if (!rc) {
+        rc = cjd_ec_read(g, &M->lec, M->ltree.leaves);
+      }
+      if (rc) {
+        return rc;
+      }
+      M->glob.tree = &M->ltree;
+      M->glob.ec = &M->lec;
+    } else if (!has_tree) {
+      rc = -2;
+      return rc;
+    }
+    for (uint32_t i = 0; i < L->n; i++) {
+      if (cjd_alloc_chan(&L->c[i])) {
+        rc = -5;
+        return rc;
+      }
+    }
+    /* global stream: meta channels and every leading channel that fits one group */
+    M->first_rem = L->n;
+    for (uint32_t i = 0; i < L->n; i++) {
+      if (i >= L->nb_meta && (L->c[i].w > M->gd || L->c[i].h > M->gd)) {
+        M->first_rem = i;
+        break;
+      }
+    }
+    CJD_LOG("channels=%u meta=%u first_remaining=%u transforms=%u\n", L->n, L->nb_meta, M->first_rem, M->ntr);
+    {
+      uint32_t ids[CJD_MAXCH], maxw = 0;
+      for (uint32_t i = 0; i < M->first_rem; i++) {
+        ids[i] = i;
+        if (L->c[i].w > maxw) {
+          maxw = L->c[i].w;
+        }
+      }
+      rc = cjd_run_channels(g, &M->glob, L->c, ids, M->first_rem, 0, maxw);
+      if (rc) {
+        return rc;
+      }
+    }
+  }
+  return 0;
+}
+
+/* LF-group part of the Modular channels (channels with shift >= 3) */
+static int cjd_mod_lf(cjd_mod *M, const uint8_t *cs, const uint64_t *soff, const cjd_frame *fp, cjd_br *g)
+{
+  cjd_clist *L = M->L;
+  int rc = 0;
+  uint32_t lgx = (fp->width + M->gd * 8 - 1) / (M->gd * 8);
+  /* LF groups: channels with shift >= 3 */
+  for (uint32_t lg = 0; lg < fp->ndcg; lg++) {
+    cjd_br lbr = {cs + soff[fp->nsections > 1 ? 1 + lg : 0], fp->nsections > 1 ? fp->section_size[1 + lg] : 0, 0, 0};
+    cjd_br *lb = fp->nsections > 1 ? &lbr : g;
+    uint32_t ids[CJD_MAXCH], k = 0, rx[CJD_MAXCH], ry[CJD_MAXCH], maxw = 0;
+    cjd_chan view[CJD_MAXCH];
+    uint32_t gx = lg % lgx, gy = lg / lgx;
+    for (uint32_t i = M->first_rem; i < L->n; i++) {
+      const cjd_chan *c = &L->c[i];
+      uint32_t sh = c->hs < c->vs ? c->hs : c->vs;
+      if (sh < 3 || !c->w || !c->h) {
+        continue;
+      }
+      uint32_t x0 = (gx * M->gd * 8) >> c->hs, y0 = (gy * M->gd * 8) >> c->vs;
+      uint32_t x1 = ((gx + 1) * M->gd * 8 + (1u << c->hs) - 1) >> c->hs, y1 = ((gy + 1) * M->gd * 8 + (1u << c->vs) - 1) >> c->vs;
+      x1 = x1 > c->w ? c->w : x1;
+      y1 = y1 > c->h ? c->h : y1;
+      if (x0 >= x1 || y0 >= y1) {
+        continue;
+      }
+      memset(&view[k], 0, sizeof(cjd_chan));
+      view[k].w = x1 - x0;
+      view[k].h = y1 - y0;
+      view[k].hs = c->hs;
+      view[k].vs = c->vs;
+      if (cjd_alloc_chan(&view[k])) {
+        rc = -5;
+        return rc;
+      }
+      ids[k] = i;
+      rx[k] = x0;
+      ry[k] = y0;
+      if (view[k].w > maxw) {
+        maxw = view[k].w;
+      }
+      k++;
+    }
+    if (k) {
+      cjd_mshared sh;
+      cjd_tree lt = {0};
+      cjd_ec le = {0};
+      cjd_wp w2;
+      rc = cjd_group_header(lb, &M->glob, &sh, &lt, &le, &w2);
+      if (!rc) {
+        rc = cjd_run_channels(lb, &sh, view, ids, k, 1 + fp->ndcg + lg, maxw);
+      }
+      rc = rc ? rc : cjd_group_inv(&sh, view, k);
+      cjd_tree_free(&lt);
+      cjd_ec_free(&le);
+      for (uint32_t q = 0; q < k && !rc; q++) {
+        for (uint32_t y = 0; y < view[q].h; y++) {
+          memcpy(L->c[ids[q]].d + (size_t)(ry[q] + y) * L->c[ids[q]].w + rx[q], view[q].d + (size_t)y * view[q].w,
+                 sizeof(int32_t) * view[q].w);
+        }
+      }
+    }
+    for (uint32_t q = 0; q < k; q++) {
+      free(view[q].d);
+    }
+    if (rc) {
+      return rc;
+    }
+    if (fp->nsections == 1) {
+      cjd_align(g);
+    }
+  }
+  return 0;
+}
+
+/* one pass group of the Modular channels, read from pb */
+static int cjd_mod_pass(cjd_mod *M, const cjd_frame *fp, cjd_br *pb, uint32_t pg)
+{
+  cjd_clist *L = M->L;
+  int rc = 0;
+  {
+    uint32_t ids[CJD_MAXCH], k = 0, rx[CJD_MAXCH], ry[CJD_MAXCH], maxw = 0;
+    cjd_chan view[CJD_MAXCH];
+    uint32_t gx = pg % fp->nxg, gy = pg / fp->nxg;
+    for (uint32_t i = M->first_rem; i < L->n; i++) {
+      const cjd_chan *c = &L->c[i];
+      uint32_t sh = c->hs < c->vs ? c->hs : c->vs;
+      if (sh >= 3 || !c->w || !c->h) {
+        continue;
+      }
+      uint32_t x0 = (gx * M->gd) >> c->hs, y0 = (gy * M->gd) >> c->vs;
+      uint32_t x1 = ((gx + 1) * M->gd + (1u << c->hs) - 1) >> c->hs, y1 = ((gy + 1) * M->gd + (1u << c->vs) - 1) >> c->vs;
+      x1 = x1 > c->w ? c->w : x1;
+      y1 = y1 > c->h ? c->h : y1;
+      if (x0 >= x1 || y0 >= y1) {
+        continue;
+      }
+      memset(&view[k], 0, sizeof(cjd_chan));
+      view[k].w = x1 - x0;
+      view[k].h = y1 - y0;
+      view[k].hs = c->hs;
+      view[k].vs = c->vs;
+      if (cjd_alloc_chan(&view[k])) {
+        rc = -5;
+        return rc;
+      }
+      ids[k] = i;
+      rx[k] = x0;
+      ry[k] = y0;
+      if (view[k].w > maxw) {
+        maxw = view[k].w;
+      }
+      k++;
+    }
+    if (k) {
+      cjd_mshared sh;
+      cjd_tree lt = {0};
+      cjd_ec le = {0};
+      cjd_wp w2;
+      rc = cjd_group_header(pb, &M->glob, &sh, &lt, &le, &w2);
+      if (!rc) {
+        rc = cjd_run_channels(pb, &sh, view, ids, k, 1 + 3 * fp->ndcg + 17 + pg, maxw);
+      }
+      rc = rc ? rc : cjd_group_inv(&sh, view, k);
+      cjd_tree_free(&lt);
+      cjd_ec_free(&le);
+      for (uint32_t q = 0; q < k && !rc; q++) {
+        for (uint32_t y = 0; y < view[q].h; y++) {
+          memcpy(L->c[ids[q]].d + (size_t)(ry[q] + y) * L->c[ids[q]].w + rx[q], view[q].d + (size_t)y * view[q].w,
+                 sizeof(int32_t) * view[q].w);
+        }
+      }
+    }
+    for (uint32_t q = 0; q < k; q++) {
+      free(view[q].d);
+    }
+    if (rc) {
+      return rc;
+    }
+  }
+  return 0;
+}
+
+/* undo the transforms in reverse order */
+static int cjd_mod_finish(cjd_mod *M, uint32_t bits)
+{
+  cjd_clist *L = M->L;
+  int rc = 0;
+/* undo the transforms in reverse order */
+for (uint32_t i = M->ntr; i-- > 0;) {
+  if (M->xf[i].id == 0) {
+    rc = 0;
+    cjd_inv_rct(L->c, M->xf[i].begin_c, M->xf[i].rct_type);
+  } else if (M->xf[i].id == 1) {
+    rc = cjd_inv_palette(L, &M->xf[i], bits);
+  } else {
+    for (uint32_t k = M->xf[i].nsq; k-- > 0 && !rc;) {
+      rc = cjd_inv_squeeze(L, &M->xf[i].sq[k]);
+    }
+  }
+  if (rc) {
+    return rc;
+  }
+}
+  return 0;
+}
+
+/* ---- VarDCT (lossy) frame decoding ---- */
+/*
+ * Copyright © 2026 Yuichiro Nakada / Project cats-codec
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ *
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+/*
+ * JPEG XL (ISO 18181-1) VarDCT (lossy) frame decoding, built on the entropy coder and Modular decoder above.
+ */
+#ifndef CATS_JXL_VD_H
+#define CATS_JXL_VD_H
+
+#include <math.h>
+
+/* research hooks (environment overrides / dumps) exist only in debug builds */
+#include <stdio.h>
+#include <stdlib.h>
+#ifdef CJD_VD_DEBUG
+#define CJD_ENV(n) getenv(n)
+#else
+#define CJD_ENV(n) ((const char *)0)
+#endif
+
+/* ---- block geometry: 27 transform types ---- */
+static const uint8_t cjd_vd_order_of[27] = {0, 1, 1, 1, 2, 3, 4, 4, 5, 5, 6, 6, 1, 1, 1, 1, 1, 1, 7, 8, 8, 9, 10, 10, 11, 12, 12};
+/* covered 8x8 blocks, horizontally and vertically */
+static const uint8_t cjd_vd_cbx[27] = {1, 1, 1, 1, 2, 4, 1, 2, 1, 4, 2, 4, 1, 1, 1, 1, 1, 1, 8, 4, 8, 16, 8, 16, 32, 16, 32};
+static const uint8_t cjd_vd_cby[27] = {1, 1, 1, 1, 2, 4, 2, 1, 4, 1, 4, 2, 1, 1, 1, 1, 1, 1, 8, 8, 4, 16, 16, 8, 32, 32, 16};
+static const uint16_t cjd_vd_nzctx[34] = {0, 0, 31, 62, 62, 93, 93, 93, 93, 123, 123, 123, 123, 152, 152, 152, 152, 152, 152, 152,
+                                          152, 180, 180, 180, 180, 180, 180, 180, 180, 180, 180, 180, 180, 206};
+static const uint8_t cjd_vd_freqctx[64] = {0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19,
+                                           20, 20, 21, 21, 22, 22, 23, 23, 23, 23, 24, 24, 24, 24, 25, 25, 25, 25, 26, 26, 26, 26,
+                                           27, 27, 27, 27, 28, 28, 28, 28, 29, 29, 29, 29, 30, 30, 30, 30};
+
+/* ---- default dequantization parameters (DCT modes) ---- */
+static const float cjd_vd_p8[3][6] = {
+  {3150.0f,0.0f,-0.400000006f,-0.400000006f,-0.400000006f,-2.0f},
+  {560.0f,0.0f,-0.300000012f,-0.300000012f,-0.300000012f,-0.300000012f},
+  {512.0f,-2.0f,-1.0f,0.0f,-1.0f,-2.0f}};
+static const float cjd_vd_p16[3][7] = {
+  {8996.87305f,-1.3000778f,-0.494245291f,-0.439093769f,-0.635010183f,-0.901772618f,-1.61620986f},
+  {3191.48364f,-0.674245834f,-0.807458162f,-0.449258387f,-0.35865441f,-0.313223898f,-0.37615025f},
+  {1157.50403f,-2.05314231f,-1.39999998f,-0.506871283f,-0.427087307f,-1.48568344f,-4.92091417f}};
+static const float cjd_vd_p32[3][8] = {
+  {15718.4082f,-1.02499998f,-0.980000019f,-0.901199996f,-0.400000006f,-0.488193959f,-0.421063989f,-0.270000011f},
+  {7305.76367f,-0.804195821f,-0.763303638f,-0.556603789f,-0.497853041f,-0.436995924f,-0.401808679f,-0.273216844f},
+  {3803.53174f,-3.06073356f,-2.041327f,-2.02356505f,-0.54953897f,-0.400000006f,-0.400000006f,-0.300000012f}};
+static const float cjd_vd_p8x16[3][7] = {
+  {7240.77344f,-0.699999988f,-0.699999988f,-0.200000003f,-0.200000003f,-0.200000003f,-0.5f},
+  {1448.15466f,-0.5f,-0.5f,-0.5f,-0.200000003f,-0.200000003f,-0.200000003f},
+  {506.854126f,-1.39999998f,-0.200000003f,-0.5f,-0.5f,-1.5f,-3.5999999f}};
+static const float cjd_vd_p8x32[3][8] = {
+  {16283.249f,-1.78128457f,-1.63090587f,-1.0382179f,-0.850000024f,-0.699999988f,-0.899999976f,-1.23606384f},
+  {5089.15771f,-0.320049405f,-0.353628486f,-0.30340001f,-0.610000014f,-0.5f,-0.5f,-0.600000024f},
+  {3397.77612f,-0.321327358f,-0.345076203f,-0.703400016f,-0.899999976f,-1.0f,-1.0f,-1.17546058f}};
+static const float cjd_vd_p16x32[3][8] = {
+  {13844.9707f,-0.971138f,-0.657999992f,-0.420260012f,-0.227119997f,-0.220599994f,-0.225999996f,-0.600000024f},
+  {4798.96387f,-0.611253083f,-0.837707877f,-0.790148616f,-0.269272745f,-0.382727683f,-0.229242221f,-0.20719099f},
+  {1807.23694f,-1.20000005f,-1.20000005f,-0.699999988f,-0.699999988f,-0.699999988f,-0.400000006f,-0.5f}};
+static const float cjd_vd_p64[3][8] = {
+  {23966.166f,-1.02499998f,-0.779999971f,-0.65012002f,-0.19041574f,-0.208193958f,-0.421063989f,-0.327338457f},
+  {8380.19141f,-0.304195821f,-0.363303632f,-0.356603801f,-0.344307452f,-0.336995929f,-0.301808655f,-0.273216844f},
+  {4493.02393f,-1.20000005f,-1.20000005f,-0.800000012f,-0.699999988f,-0.699999988f,-0.400000006f,-0.5f}};
+static const float cjd_vd_p64x32[3][8] = {
+  {15358.8984f,-1.02499998f,-0.779999971f,-0.65012002f,-0.19041574f,-0.208193958f,-0.421063989f,-0.327338457f},
+  {5597.36035f,-0.304195821f,-0.363303632f,-0.356603801f,-0.344307452f,-0.336995929f,-0.301808655f,-0.273216844f},
+  {2919.96167f,-1.20000005f,-1.20000005f,-0.800000012f,-0.699999988f,-0.699999988f,-0.400000006f,-0.5f}};
+static const float cjd_vd_p128[3][8] = {
+  {47932.332f,-1.02499998f,-0.779999971f,-0.65012002f,-0.19041574f,-0.208193958f,-0.421063989f,-0.327338457f},
+  {16760.3828f,-0.304195821f,-0.363303632f,-0.356603801f,-0.344307452f,-0.336995929f,-0.301808655f,-0.273216844f},
+  {8986.04785f,-1.20000005f,-1.20000005f,-0.800000012f,-0.699999988f,-0.699999988f,-0.400000006f,-0.5f}};
+static const float cjd_vd_p128x64[3][8] = {
+  {30717.7969f,-1.02499998f,-0.779999971f,-0.65012002f,-0.19041574f,-0.208193958f,-0.421063989f,-0.327338457f},
+  {11194.7207f,-0.304195821f,-0.363303632f,-0.356603801f,-0.344307452f,-0.336995929f,-0.301808655f,-0.273216844f},
+  {5839.92334f,-1.20000005f,-1.20000005f,-0.800000012f,-0.699999988f,-0.699999988f,-0.400000006f,-0.5f}};
+static const float cjd_vd_p256[3][8] = {
+  {95864.6641f,-1.02499998f,-0.779999971f,-0.65012002f,-0.19041574f,-0.208193958f,-0.421063989f,-0.327338457f},
+  {33520.7656f,-0.304195821f,-0.363303632f,-0.356603801f,-0.344307452f,-0.336995929f,-0.301808655f,-0.273216844f},
+  {17972.0957f,-1.20000005f,-1.20000005f,-0.800000012f,-0.699999988f,-0.699999988f,-0.400000006f,-0.5f}};
+static const float cjd_vd_p256x128[3][8] = {
+  {61435.5938f,-1.02499998f,-0.779999971f,-0.65012002f,-0.19041574f,-0.208193958f,-0.421063989f,-0.327338457f},
+  {22389.4414f,-0.304195821f,-0.363303632f,-0.356603801f,-0.344307452f,-0.336995929f,-0.301808655f,-0.273216844f},
+  {11679.8467f,-1.20000005f,-1.20000005f,-0.800000012f,-0.699999988f,-0.699999988f,-0.400000006f,-0.5f}};
+static const float cjd_vd_p4x8[3][4] = {
+  {2198.05054f,-0.962696254f,-0.761942506f,-0.655114055f},
+  {764.36554f,-0.926302016f,-0.967522979f,-0.278452903f},
+  {527.107544f,-1.45943856f,-1.45008206f,-1.58437228f}};
+
+/* DCT4X4 and the 4x4 part of AFV: three bands per channel, band 0 first */
+static const float cjd_vd_p4x4[3][4] = {
+  {2200.0f,0.0f,0.0f,0.0f},
+  {392.0f,0.0f,0.0f,0.0f},
+  {112.0f,-0.25f,-0.25f,-0.5f}};
+/* AFV: weights of the three low-frequency positions and two further AFV coefficients, then a 4-band curve
+ * (band 0 followed by three ratios) used for the rest of the 16 AFV coefficients */
+static const float cjd_vd_afvw[3][9] = {
+  {3072.0f,3072.0f,256.0f,256.0f,256.0f,414.0f,0.0f,0.0f,0.0f},
+  {1024.0f,1024.0f,50.0f,50.0f,50.0f,58.0f,0.0f,0.0f,0.0f},
+  {384.0f,384.0f,12.0f,12.0f,12.0f,22.0f,-0.25f,-0.25f,-0.25f}};
+/* frequency of each AFV coefficient (0 = no frequency band, weight given explicitly) */
+#ifndef CJD_AFV_MAXF
+#define CJD_AFV_MAXF 12.97166202570235f
+#endif
+static const float cjd_vd_afv_freq[16] = {
+  0.0f,0.0f,0.8517778890324296f,5.37778436506804f,0.0f,0.0f,4.734747904497923f,5.449245381693219f,
+  1.6598270267479331f,4.0f,7.275749096817861f,10.423227632456525f,2.662932286148962f,7.630657783650829f,
+  8.962388608184032f,12.97166202570235f};
+/* AFV basis: row k is the k-th basis function over the 4x4 pixels (row-major); the rows are orthonormal */
+static const float cjd_vd_afv_basis[16][16] = {
+  {0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f},
+  {0.876902938f, 0.220651805f, -0.101400502f, -0.101400502f, 0.220651805f, -0.101400502f, -0.101400502f, -0.101400502f, -0.101400502f, -0.101400502f, -0.101400502f, -0.101400502f, -0.101400502f, -0.101400502f, -0.101400502f, -0.101400502f},
+  {0.0f, 0.0f, 0.40670076f, 0.444448173f, 0.0f, 0.0f, 0.195743993f, 0.29291001f, -0.40670076f, -0.195743993f, 0.0f, 0.113790743f, -0.444448173f, -0.29291001f, -0.113790743f, 0.0f},
+  {0.0f, 0.0f, -0.21255748f, 0.308549702f, 0.0f, 0.470670223f, -0.162120521f, 0.0f, -0.21255748f, -0.162120521f, -0.470670223f, -0.146429181f, 0.308549702f, 0.0f, -0.146429181f, 0.425114959f},
+  {0.0f, -0.707106769f, 0.0f, 0.0f, 0.707106769f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+  {-0.41053775f, 0.623548508f, -0.0643507168f, -0.0643507168f, 0.623548508f, -0.0643507168f, -0.0643507168f, -0.0643507168f, -0.0643507168f, -0.0643507168f, -0.0643507168f, -0.0643507168f, -0.0643507168f, -0.0643507168f, -0.0643507168f, -0.0643507168f},
+  {0.0f, 0.0f, -0.451755673f, 0.158545032f, 0.0f, -0.0403851531f, 0.00741822645f, 0.393510342f, -0.451755673f, 0.00741822645f, 0.11074166f, 0.0829816312f, 0.158545032f, 0.393510342f, 0.0829816312f, -0.451755673f},
+  {0.0f, 0.0f, -0.304684758f, 0.511261642f, 0.0f, 0.0f, -0.290480137f, -0.0657870173f, 0.304684758f, 0.290480137f, 0.0f, -0.238897741f, -0.511261642f, 0.0657870173f, 0.238897741f, 0.0f},
+  {0.0f, 0.0f, 0.301792949f, 0.257923633f, 0.0f, 0.162723407f, 0.0952002257f, 0.0f, 0.301792949f, 0.0952002257f, -0.162723407f, -0.353123844f, 0.257923633f, 0.0f, -0.353123844f, -0.603585899f},
+  {0.0f, 0.0f, 0.408248305f, 0.0f, 0.0f, 0.0f, 0.0f, -0.408248305f, -0.408248305f, 0.0f, 0.0f, -0.408248305f, 0.0f, 0.408248305f, 0.408248305f, 0.0f},
+  {0.0f, 0.0f, 0.174786702f, 0.0812611207f, 0.0f, 0.0f, -0.367539793f, -0.30788222f, -0.174786702f, 0.367539793f, 0.0f, 0.482668906f, -0.0812611207f, 0.30788222f, -0.482668906f, 0.0f},
+  {0.0f, 0.0f, -0.211056009f, 0.185671806f, 0.0f, 0.0f, 0.492158592f, -0.385250151f, 0.211056009f, -0.492158592f, 0.0f, 0.174194127f, -0.185671806f, 0.385250151f, -0.174194127f, 0.0f},
+  {0.0f, 0.0f, -0.142660841f, -0.341644675f, 0.0f, 0.736749768f, 0.246271074f, -0.0857401937f, -0.142660841f, 0.246271074f, 0.14883399f, -0.0476868041f, -0.341644675f, -0.0857401937f, -0.0476868041f, -0.142660841f},
+  {0.0f, 0.0f, -0.138135403f, 0.330228269f, 0.0f, 0.0875511467f, -0.0794670656f, -0.461337477f, -0.138135403f, -0.0794670656f, 0.497246474f, 0.125380591f, 0.330228269f, -0.461337477f, 0.125380591f, -0.138135403f},
+  {0.0f, 0.0f, -0.174376026f, 0.0702790692f, 0.0f, -0.292102665f, 0.362381727f, 0.0f, -0.174376026f, 0.362381727f, 0.292102665f, -0.432660788f, 0.0702790692f, 0.0f, -0.432660788f, 0.348752052f},
+  {0.0f, 0.0f, 0.113549873f, -0.0741750449f, 0.0f, 0.194028929f, -0.435190499f, 0.219186842f, 0.113549873f, -0.435190499f, 0.555044353f, -0.254682779f, -0.0741750449f, 0.219186842f, -0.254682779f, 0.113549873f},
+};
+
+typedef struct {
+  const float (*p)[8]; /* unused placeholder to keep rows aligned */
+} cjd_vd_unused;
+
+/* parameter table for a transform type: bands per channel, rows of floats */
+typedef struct {
+  const float *row[3];
+  int nb;
+} cjd_vd_dqset;
+
+#define CJD_VD_SET(tab, n) {{tab[0], tab[1], tab[2]}, n}
+
+static int cjd_vd_dqset_of(int strat, cjd_vd_dqset *s)
+{
+  switch (strat) {
+  case 0: *s = (cjd_vd_dqset)CJD_VD_SET(cjd_vd_p8, 6); return 0;
+  case 4: *s = (cjd_vd_dqset)CJD_VD_SET(cjd_vd_p16, 7); return 0;
+  case 5: *s = (cjd_vd_dqset)CJD_VD_SET(cjd_vd_p32, 8); return 0;
+  case 6: case 7: *s = (cjd_vd_dqset)CJD_VD_SET(cjd_vd_p8x16, 7); return 0;
+  case 8: case 9: *s = (cjd_vd_dqset)CJD_VD_SET(cjd_vd_p8x32, 8); return 0;
+  case 10: case 11: *s = (cjd_vd_dqset)CJD_VD_SET(cjd_vd_p16x32, 8); return 0;
+  case 18: *s = (cjd_vd_dqset)CJD_VD_SET(cjd_vd_p64, 8); return 0;
+  case 19: case 20: *s = (cjd_vd_dqset)CJD_VD_SET(cjd_vd_p64x32, 8); return 0;
+  case 21: *s = (cjd_vd_dqset)CJD_VD_SET(cjd_vd_p128, 8); return 0;
+  case 22: case 23: *s = (cjd_vd_dqset)CJD_VD_SET(cjd_vd_p128x64, 8); return 0;
+  case 24: *s = (cjd_vd_dqset)CJD_VD_SET(cjd_vd_p256, 8); return 0;
+  case 25: case 26: *s = (cjd_vd_dqset)CJD_VD_SET(cjd_vd_p256x128, 8); return 0;
+  default: if (CJD_ENV("CJD_DBG")) fprintf(stderr, "no dqset for type %d\n", strat); return -3;
+  }
+}
+
+/* weights (reciprocal dequantization matrix) for one channel of a DCT-mode type; H rows (vertical), W columns */
+static void cjd_vd_band_weights(const float *p, int nb, int H, int W, float *out)
+{
+  float bands[8];
+  bands[0] = p[0];
+  for (int i = 1; i < nb; i++) {
+    float v = p[i];
+    bands[i] = bands[i - 1] * (v > 0 ? 1.0f + v : 1.0f / (1.0f - v));
+  }
+  if (nb == 1) {
+    for (int i = 0; i < H * W; i++) {
+      out[i] = bands[0];
+    }
+    return;
+  }
+  for (int y = 0; y < H; y++) {
+    for (int x = 0; x < W; x++) {
+      float dx = (float)x / (float)(W - 1), dy = (float)y / (float)(H - 1);
+      float pos = sqrtf(dx * dx + dy * dy) * (float)(nb - 1) / (1.41421356237f + 1e-6f);
+      int idx = (int)pos;
+      float fr = pos - (float)idx;
+      if (idx >= nb - 1) {
+        idx = nb - 2;
+        fr = 1.0f;
+      }
+      out[y * W + x] = bands[idx] * powf(bands[idx + 1] / bands[idx], fr);
+    }
+  }
+}
+
+typedef struct {
+  uint32_t W8, H8, PW, PH, ndcg, ng, gx, gy, ep;
+  int32_t *lfq[3];       /* quantized LF in decoded order (Y, X, B) */
+  float *dc[3];          /* dequantized LF per channel X,Y,B */
+  uint8_t *stype;        /* per 8x8 cell: 0xFF = none yet, 0xFE = covered, else transform type of the block starting here */
+  int32_t *squant;       /* raw quant of the block starting here */
+  int32_t *qcell;        /* raw quant of the block covering each 8x8 cell */
+  int32_t *ytox, *ytob;  /* per 64x64 tile */
+  int32_t *sharp;        /* EPF sharpness per 8x8 cell */
+  uint32_t tw, th;       /* tile grid */
+  int32_t *coef[3];      /* quantized AC, per cell offset (cell index * 64 slots, block uses its covered cells) */
+  uint32_t *order_p[11][13][3]; /* coefficient order position tables per pass (NULL = default) */
+  uint32_t *tr_p[11][27][3];    /* transposed-shape orders per pass */
+  uint32_t cur_pass;
+  float *dq[27][3];      /* reciprocal weights per type/channel (physical H x W layout) */
+  float *idct_table[6];  /* one basis per block dimension, from 8 to 256 */
+  float *idct_work;
+  size_t idct_capacity;
+  float rawdq[3][64];    /* custom (raw) DCT8 dequantization matrix */
+  float cdct[17][3][8];  /* custom DCT-mode band parameters per quant table index */
+  uint8_t cnb[17];       /* number of custom bands (0 = default) */
+  int have_raw;
+} cjd_vd;
+
+static void cjd_vd_free(cjd_vd *v)
+{
+  for (int c = 0; c < 3; c++) {
+    free(v->lfq[c]);
+    free(v->dc[c]);
+    free(v->coef[c]);
+    for (int q = 0; q < 11; q++) {
+      for (int o = 0; o < 13; o++) {
+        free(v->order_p[q][o][c]);
+      }
+      for (int t = 0; t < 27; t++) {
+        free(v->tr_p[q][t][c]);
+      }
+    }
+    for (int t = 0; t < 27; t++) {
+      free(v->dq[t][c]);
+    }
+  }
+  for (size_t i = 0; i < sizeof v->idct_table / sizeof v->idct_table[0]; i++) {
+    free(v->idct_table[i]);
+  }
+  free(v->idct_work);
+  free(v->stype);
+  free(v->squant);
+  free(v->qcell);
+  free(v->ytox);
+  free(v->ytob);
+  free(v->sharp);
+}
+
+/* natural coefficient order of an H x W block (pos = v * W + u): the low-frequency (LLF) corner first, then all
+ * other positions sorted along anti-diagonals normalized by the block shape, alternating the direction like a zig-zag */
+static int cjd_vd_natural(uint32_t H, uint32_t W, uint32_t *out)
+{
+  uint32_t cy = H / 8, cx = W / 8, n = 0, m = 0;
+  typedef struct {
+    uint32_t pos;
+    uint64_t key;
+  } pk;
+  pk *a = (pk *)malloc(sizeof(pk) * (size_t)H * W);
+  if (!a) {
+    return -5;
+  }
+  for (uint32_t r = 0; r < cy; r++) {
+    for (uint32_t c = 0; c < cx; c++) {
+      out[n++] = r * W + c;
+    }
+  }
+  uint32_t g = cx > cy ? cy : cx;
+  for (uint32_t r = 0; r < H; r++) {
+    for (uint32_t c = 0; c < W; c++) {
+      if (r < cy && c < cx) {
+        continue;
+      }
+      uint64_t diag = (uint64_t)c * H + (uint64_t)r * W, k8 = (uint64_t)c * cy + (uint64_t)r * cx;
+      uint64_t par = (k8 / g) & 1;
+      a[m].pos = r * W + c;
+      a[m].key = (diag << 24) | (par ? (uint64_t)(H - 1 - r) : (uint64_t)r);
+      m++;
+    }
+  }
+  for (uint32_t gap = m / 2; gap > 0; gap /= 2) {
+    for (uint32_t i = gap; i < m; i++) {
+      pk t = a[i];
+      uint32_t j = i;
+      while (j >= gap && a[j - gap].key > t.key) {
+        a[j] = a[j - gap];
+        j -= gap;
+      }
+      a[j] = t;
+    }
+  }
+  for (uint32_t i = 0; i < m; i++) {
+    out[n++] = a[i].pos;
+  }
+  free(a);
+  return 0;
+}
+
+#ifndef CJD_DQ_B0
+#define CJD_DQ_B0 64.0f
+#endif
+static int cjd_vd_alloc_weights(cjd_vd *v, int t)
+{
+  if (v->dq[t][0]) {
+    return 0;
+  }
+  cjd_vd_dqset s;
+  if ((t >= 1 && t <= 3) || (t >= 12 && t <= 17)) {
+    int qi = t <= 3 ? t : t <= 13 ? 9 : 10;
+    if (v->cnb[qi]) { /* custom DCT-mode parameters on an 8x8 physical block */
+      for (int c = 0; c < 3; c++) {
+        float *w = v->dq[t][c] = (float *)malloc(sizeof(float) * 64);
+        if (!w) {
+          return -5;
+        }
+        cjd_vd_band_weights(v->cdct[qi][c], v->cnb[qi], 8, 8, w);
+        for (int i = 0; i < 64; i++) {
+          w[i] = 1.0f / w[i];
+        }
+      }
+      return 0;
+    }
+  }
+  if (t == 0 && v->have_raw) {
+    for (int c = 0; c < 3; c++) {
+      float *w = v->dq[t][c] = (float *)malloc(sizeof(float) * 64);
+      if (!w) {
+        return -5;
+      }
+      memcpy(w, v->rawdq[c], sizeof(float) * 64);
+    }
+    return 0;
+  }
+  if (t == 1) {
+    static const float p1[3][3] = {{280.0f, 3160.0f, 3160.0f}, {60.0f, 864.0f, 864.0f}, {18.0f, 200.0f, 200.0f}};
+    for (int c = 0; c < 3; c++) {
+      float *w = v->dq[t][c] = (float *)malloc(sizeof(float) * 64);
+      if (!w) {
+        return -5;
+      }
+      for (int i = 0; i < 64; i++) {
+        w[i] = 1.0f / p1[c][0];
+      }
+      w[1] = w[8] = 1.0f / p1[c][1];
+      w[9] = 1.0f / p1[c][2];
+      w[0] = 1.0f;
+    }
+    return 0;
+  }
+  if (t == 2) {
+    static const float p2[3][6] = {{3840.0f, 2560.0f, 1280.0f, 640.0f, 480.0f, 300.0f},
+                                   {960.0f, 640.0f, 320.0f, 180.0f, 140.0f, 120.0f},
+                                   {640.0f, 320.0f, 128.0f, 64.0f, 32.0f, 16.0f}};
+    for (int c = 0; c < 3; c++) {
+      float *w = v->dq[t][c] = (float *)malloc(sizeof(float) * 64);
+      if (!w) {
+        return -5;
+      }
+      const float *p = p2[c];
+      for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+          float a;
+          int lv = (y >= 4 || x >= 4) ? 2 : (y >= 2 || x >= 2) ? 1 : 0;
+          int mn = y < x ? y : x, nn = 1 << lv;
+          a = p[2 * lv + (mn >= nn ? 1 : 0)];
+          if (!x && !y) {
+            a = 1.0f;
+          }
+          w[y * 8 + x] = 1.0f / a;
+        }
+      }
+    }
+    return 0;
+  }
+  if (t == 12 || t == 13) {
+    /* DCT4X8 / DCT8X4: weights of a 4x8 DCT, rows interleaved over the two halves, stored transposed */
+    for (int c = 0; c < 3; c++) {
+      float *w = v->dq[t][c] = (float *)malloc(sizeof(float) * 64);
+      float t4[32];
+      if (!w) {
+        return -5;
+      }
+      cjd_vd_band_weights(cjd_vd_p4x8[c], 4, 4, 8, t4);
+      for (int r = 0; r < 8; r++) {
+        for (int cl = 0; cl < 8; cl++) {
+          w[cl * 8 + r] = 1.0f / t4[(r / 2) * 8 + cl];
+        }
+      }
+    }
+    return 0;
+  }
+  if (t == 3 || (t >= 14 && t <= 17)) {
+    /* DCT4X4 and AFV: coefficient positions of the three sub-transforms are interleaved in the 8x8 block */
+    for (int c = 0; c < 3; c++) {
+      float *w = v->dq[t][c] = (float *)malloc(sizeof(float) * 64);
+      float t44[16], t48[32];
+      if (!w) {
+        return -5;
+      }
+      cjd_vd_band_weights(cjd_vd_p4x4[c], 4, 4, 4, t44);
+      if (t == 3) {
+        for (int y = 0; y < 8; y++) {
+          for (int x = 0; x < 8; x++) {
+            w[y * 8 + x] = 1.0f / t44[(y >> 1) * 4 + (x >> 1)];
+          }
+        }
+        w[0] = 1.0f;
+        continue;
+      }
+      const float *a = cjd_vd_afvw[c];
+      float bands[4];
+      bands[0] = a[5];
+      for (int i = 1; i < 4; i++) {
+        bands[i] = bands[i - 1] * (a[5 + i] > 0 ? 1.0f + a[5 + i] : 1.0f / (1.0f - a[5 + i]));
+      }
+      cjd_vd_band_weights(cjd_vd_p4x8[c], 4, 4, 8, t48);
+      for (int v4 = 0; v4 < 4; v4++) {
+        for (int u = 0; u < 4; u++) {
+          w[(2 * v4 + 1) * 8 + 2 * u] = 1.0f / t44[v4 * 4 + u];
+        }
+        for (int u = 0; u < 8; u++) {
+          w[u * 8 + 2 * v4 + 1] = 1.0f / t48[v4 * 8 + u];
+        }
+      }
+      for (int k = 0; k < 16; k++) {
+        float val;
+        if (k == 1 || k == 4 || k == 5) {
+          val = a[k == 1 ? 2 : k == 4 ? 3 : 4];
+        } else {
+          float pos = cjd_vd_afv_freq[k] * 3.0f / CJD_AFV_MAXF;
+          int idx = (int)pos;
+          float fr = pos - (float)idx;
+          if (idx > 2) {
+            idx = 2;
+            fr = 1.0f;
+          }
+          val = bands[idx] * powf(bands[idx + 1] / bands[idx], fr);
+        }
+        w[(2 * (k & 3)) * 8 + 2 * (k >> 2)] = 1.0f / val;
+      }
+      w[0] = 1.0f;
+      w[1] = 1.0f / a[0];
+      w[8] = 1.0f / a[1];
+    }
+    return 0;
+  }
+  if (CJD_ENV("CJD_UNK") && t != 0 && !(t >= 4 && t <= 11) && t < 18 && t != 1 && t != 2) {
+    for (int c = 0; c < 3; c++) {
+      float *w = v->dq[t][c] = (float *)malloc(sizeof(float) * 64);
+      for (int i = 0; i < 64; i++) {
+        w[i] = 1.0f / 100.0f;
+      }
+    }
+    return 0;
+  }
+  if (cjd_vd_dqset_of(t, &s)) {
+    return -3;
+  }
+  {
+    static const int8_t qi_of[27] = {0, -1, -1, -1, 4, 5, 6, 6, 7, 7, 8, 8, -1, -1, -1, -1, -1, -1, 11, 12, 12, 13, 14, 14, 15, 16, 16};
+    int qi = qi_of[t];
+    if (qi >= 0 && v->cnb[qi]) {
+      s.nb = v->cnb[qi];
+      for (int c = 0; c < 3; c++) {
+        s.row[c] = v->cdct[qi][c];
+      }
+    }
+  }
+  int H = cjd_vd_cby[t] * 8, W = cjd_vd_cbx[t] * 8;
+  for (int c = 0; c < 3; c++) {
+    v->dq[t][c] = (float *)malloc(sizeof(float) * (size_t)H * W);
+    if (!v->dq[t][c]) {
+      return -5;
+    }
+    cjd_vd_band_weights(s.row[c], s.nb, H, W, v->dq[t][c]);
+    for (int i = 0; i < H * W; i++) {
+      v->dq[t][c][i] = 1.0f / v->dq[t][c][i];
+    }
+  }
+  return 0;
+}
+
+static const float *cjd_vd_idct_basis(cjd_vd *state, int n)
+{
+  unsigned index = cjd_ceil_log2((uint32_t)n) - 3;
+  float *table = state->idct_table[index];
+  if (!table) {
+    table = (float *)malloc(sizeof(float) * (size_t)n * n);
+    if (!table) {
+      return NULL;
+    }
+    for (int k = 0; k < n; k++) {
+      for (int x = 0; x < n; x++) {
+        table[k * n + x] = (float)((k ? 1.41421356237309505 : 1.0) *
+                                  cos((2 * x + 1) * k * 3.14159265358979323846 / (2.0 * n)));
+      }
+    }
+    state->idct_table[index] = table;
+  }
+  return table;
+}
+
+/* Inverse DCT of a physical H x W block (index v * W + u), with mean-normalized coefficients. */
+static int cjd_vd_idct(cjd_vd *state, const float *co, int H, int W, float *px)
+{
+  const float *th = cjd_vd_idct_basis(state, H), *tw = cjd_vd_idct_basis(state, W);
+  if (!th || !tw) {
+    return -5;
+  }
+  const size_t count = (size_t)H * W;
+  if (count > state->idct_capacity) {
+    float *tmp = (float *)realloc(state->idct_work, count * sizeof(float));
+    if (!tmp) {
+      return -5;
+    }
+    state->idct_work = tmp;
+    state->idct_capacity = count;
+  }
+  float *tmp = state->idct_work;
+  /* horizontal: for each coefficient row v, pixels x */
+  for (int vv = 0; vv < H; vv++) {
+    for (int x = 0; x < W; x++) {
+      float a = 0;
+      for (int u = 0; u < W; u++) {
+        a += co[vv * W + u] * tw[u * W + x];
+      }
+      tmp[vv * W + x] = a;
+    }
+  }
+  for (int x = 0; x < W; x++) {
+    for (int y = 0; y < H; y++) {
+      float a = 0;
+      for (int vv = 0; vv < H; vv++) {
+        a += tmp[vv * W + x] * th[vv * H + y];
+      }
+      px[y * W + x] = a;
+    }
+  }
+  return 0;
+}
+
+/* LF coefficients of a larger block from the (smoothed) DC samples of the cells it covers */
+static void cjd_vd_lf_from_dc(const float *dcs, int cx, int cy, int stride, float *lf /* cy x cx */)
+{
+  /* DCT of the cx x cy DC samples, mean-normalized */
+  for (int v = 0; v < cy; v++) {
+    for (int u = 0; u < cx; u++) {
+      double a = 0;
+      for (int y = 0; y < cy; y++) {
+        for (int x = 0; x < cx; x++) {
+          a += dcs[y * stride + x] * cos((2 * y + 1) * v * 3.14159265358979323846 / (2.0 * cy)) *
+               cos((2 * x + 1) * u * 3.14159265358979323846 / (2.0 * cx));
+        }
+      }
+      a /= (double)cx * cy;
+      double sv = 1.0, su = 1.0;
+      if (v) {
+        a *= 1.41421356237309505;
+        sv = sin(v * 3.14159265358979323846 / (2.0 * cy)) / (8.0 * sin(v * 3.14159265358979323846 / (16.0 * cy)));
+      }
+      if (u) {
+        a *= 1.41421356237309505;
+        su = sin(u * 3.14159265358979323846 / (2.0 * cx)) / (8.0 * sin(u * 3.14159265358979323846 / (16.0 * cx)));
+      }
+      lf[v * cx + u] = (float)(a / (sv * su));
+    }
+  }
+}
+
+static const uint8_t cjd_vd_default_ctxmap[39] = {0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 6, 6, 6, 7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14,
+                                                  7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14};
+/* representative (first) transform type of every coefficient order, and whether dims are (H,W) of that type */
+static const uint8_t cjd_vd_order_rep[13] = {0, 1, 4, 5, 6, 8, 10, 18, 19, 21, 22, 24, 25};
+
+typedef struct {
+  const uint8_t *cs;
+  const uint64_t *soff;
+  const uint32_t *ssz;
+  int single;
+  cjd_br *g0;
+  cjd_br tmp;
+} cjd_vd_secs;
+
+static cjd_br *cjd_vd_sec(cjd_vd_secs *s, uint32_t i)
+{
+  if (s->single) {
+    return s->g0;
+  }
+  s->tmp.d = s->cs + s->soff[i];
+  s->tmp.n = s->ssz[i];
+  s->tmp.pos = 0;
+  s->tmp.err = 0;
+  return &s->tmp;
+}
+
+/* order positions for (order, channel) in the physical layout of transform type t */
+static int cjd_vd_order_for(cjd_vd *v, int t, int c, const uint32_t **out)
+{
+  int o = cjd_vd_order_of[t];
+  int rt = cjd_vd_order_rep[o];
+  if (!v->order_p[v->cur_pass][o][c]) {
+    uint32_t H = cjd_vd_cby[rt] * 8u, W = cjd_vd_cbx[rt] * 8u;
+    uint32_t *a = (uint32_t *)malloc(sizeof(uint32_t) * H * W);
+    if (!a) {
+      return -5;
+    }
+    int rc = cjd_vd_natural(H, W, a);
+    if (rc) {
+      free(a);
+      return rc;
+    }
+    v->order_p[v->cur_pass][o][c] = a;
+  }
+  if (cjd_vd_cbx[t] == cjd_vd_cbx[rt] && cjd_vd_cby[t] == cjd_vd_cby[rt]) {
+    *out = v->order_p[v->cur_pass][o][c];
+    return 0;
+  }
+  /* transposed shape */
+  uint32_t Hc = cjd_vd_cby[rt] * 8u, Wc = cjd_vd_cbx[rt] * 8u, n = Hc * Wc;
+  if (!v->tr_p[v->cur_pass][t][c]) {
+    v->tr_p[v->cur_pass][t][c] = (uint32_t *)malloc(sizeof(uint32_t) * n);
+    if (!v->tr_p[v->cur_pass][t][c]) {
+      return -5;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+      uint32_t p = v->order_p[v->cur_pass][o][c][i], vv = p / Wc, u = p % Wc;
+      v->tr_p[v->cur_pass][t][c][i] = u * Hc + vv; /* physical width of the transposed block is Hc */
+    }
+  }
+  *out = v->tr_p[v->cur_pass][t][c];
+  return 0;
+}
+
+static int cjd_vd_read_orders(cjd_vd *v, cjd_br *g, uint32_t used)
+{
+  cjd_ec oec;
+  cjd_ecrt ort;
+  memset(&ort, 0, sizeof ort);
+  int rc = cjd_ec_read(g, &oec, 8);
+  if (rc) {
+    return rc;
+  }
+  for (int o = 0; o < 13 && !rc; o++) {
+    if (!(used >> o & 1)) {
+      continue;
+    }
+    int rt = cjd_vd_order_rep[o];
+    uint32_t H = cjd_vd_cby[rt] * 8u, W = cjd_vd_cbx[rt] * 8u, size = H * W, skip = (uint32_t)cjd_vd_cbx[rt] * cjd_vd_cby[rt];
+    uint32_t *nat = (uint32_t *)malloc(sizeof(uint32_t) * size);
+    if (!nat) {
+      rc = -5;
+      break;
+    }
+    rc = cjd_vd_natural(H, W, nat);
+    for (int c = 0; c < 3 && !rc; c++) {
+      uint32_t *lehmer = (uint32_t *)calloc(size, sizeof(uint32_t));
+      uint32_t *tmp = (uint32_t *)malloc(sizeof(uint32_t) * size);
+      uint32_t *res = (uint32_t *)malloc(sizeof(uint32_t) * size);
+      if (!lehmer || !tmp || !res) {
+        rc = -5;
+      } else {
+        unsigned bits = 0;
+        while ((1u << bits) <= size) {
+          bits++;
+        }
+        uint32_t end = cjd_ec_symbol(&oec, &ort, g, bits < 7 ? bits : 7) + skip, last = 0;
+        if (end > size || g->err) {
+          rc = -2;
+        }
+        for (uint32_t i = skip; i < end && !rc; i++) {
+          unsigned lb = 0;
+          while (lb < 32 && (last >> lb)) {
+            lb++;
+          }
+          uint32_t val = cjd_ec_symbol(&oec, &ort, g, lb < 7 ? lb : 7);
+          last = val;
+          if (val + i >= size || g->err) {
+            rc = -2;
+            break;
+          }
+          lehmer[i] = val;
+        }
+        if (!rc) {
+          uint32_t n = size - skip;
+          for (uint32_t i = 0; i < n; i++) {
+            tmp[i] = i;
+          }
+          for (uint32_t i = 0; i < skip; i++) {
+            res[i] = nat[i];
+          }
+          for (uint32_t i = 0; i < n; i++) {
+            uint32_t li = lehmer[skip + i];
+            res[skip + i] = nat[skip + tmp[li]];
+            memmove(&tmp[li], &tmp[li + 1], (n - i - li - 1) * sizeof(uint32_t));
+          }
+          free(v->order_p[v->cur_pass][o][c]);
+          v->order_p[v->cur_pass][o][c] = res;
+          res = NULL;
+        }
+      }
+      free(lehmer);
+      free(tmp);
+      free(res);
+    }
+    free(nat);
+  }
+  cjd_ec_free(&oec);
+  free(ort.win);
+  return rc;
+}
+
+/* small inverse DCT (H x W, mean-normalized coefficients cf[v * W + u]) written to out with the given row stride */
+static void cjd_vd_dct_small(const float *cf, int H, int W, float *out, int stride)
+{
+  static float t4[16], t8[64];
+  static int ready;
+  if (!ready) {
+    for (int k = 0; k < 4; k++) {
+      for (int x = 0; x < 4; x++) {
+        t4[k * 4 + x] = (float)((k ? 1.41421356237309505 : 1.0) * cos((2 * x + 1) * k * 3.14159265358979323846 / 8.0));
+      }
+    }
+    for (int k = 0; k < 8; k++) {
+      for (int x = 0; x < 8; x++) {
+        t8[k * 8 + x] = (float)((k ? 1.41421356237309505 : 1.0) * cos((2 * x + 1) * k * 3.14159265358979323846 / 16.0));
+      }
+    }
+    ready = 1;
+  }
+  const float *th = t4, *tw = W == 4 ? t4 : t8;
+  float tmp[32];
+  for (int v = 0; v < H; v++) {
+    for (int x = 0; x < W; x++) {
+      float a = 0;
+      for (int u = 0; u < W; u++) {
+        a += cf[v * W + u] * tw[u * W + x];
+      }
+      tmp[v * W + x] = a;
+    }
+  }
+  for (int y = 0; y < H; y++) {
+    for (int x = 0; x < W; x++) {
+      float a = 0;
+      for (int v = 0; v < H; v++) {
+        a += tmp[v * W + x] * th[v * 4 + y];
+      }
+      out[y * stride + x] = a;
+    }
+  }
+}
+
+/* DCT4X4: four 4x4 DCTs; quadrant (qy, qx) coefficient (v, u) sits at row 2v+qx, column 2u+qy, and the quadrant
+ * DC values are the 2x2 Haar synthesis of the four low coefficients */
+static void cjd_vd_dct4x4(const float *co, float *px)
+{
+  float a = co[0], b = co[1], cc = co[8], d = co[9];
+  float dq[4] = {a + b + cc + d, a - b + cc - d, a + b - cc - d, a - b - cc + d};
+  for (int qy = 0; qy < 2; qy++) {
+    for (int qx = 0; qx < 2; qx++) {
+      float cf[16];
+      for (int v = 0; v < 4; v++) {
+        for (int u = 0; u < 4; u++) {
+          cf[v * 4 + u] = co[(2 * v + qx) * 8 + 2 * u + qy];
+        }
+      }
+      cf[0] = dq[qy * 2 + qx];
+      cjd_vd_dct_small(cf, 4, 4, px + qy * 4 * 8 + qx * 4, 8);
+    }
+  }
+}
+
+/* AFV0..AFV3 (kind 0..3): the block splits into a 4x4 AFV part, a 4x4 DCT and a 4x8 DCT. The AFV part sits in the
+ * corner (kind bit 0: right, bit 1: bottom) with its basis mirrored accordingly; the 4x4 DCT is beside it and the
+ * 4x8 DCT fills the other half, both without mirroring. The three low coefficients (0,0), (0,1), (1,0) give the
+ * part means */
+static void cjd_vd_afv(const float *co, int kind, float *px)
+{
+  float b00 = co[0], b01 = co[1], b10 = co[8];
+  float a[16], c44[16], c48[32];
+  int fx = kind & 1, fy = kind >> 1;
+  a[0] = 4.0f * (b00 + b01 + b10);
+  for (int j = 0; j < 4; j++) {
+    for (int i = 0; i < 4; i++) {
+      if (i | j) {
+        a[4 * j + i] = co[(2 * i) * 8 + 2 * j];
+      }
+    }
+  }
+  for (int v = 0; v < 4; v++) {
+    for (int u = 0; u < 4; u++) {
+      c44[v * 4 + u] = co[(2 * v + 1) * 8 + 2 * u];
+    }
+    for (int u = 0; u < 8; u++) {
+      c48[v * 8 + u] = co[u * 8 + 2 * v + 1];
+    }
+  }
+  c44[0] = b00 + b01 - b10;
+  c48[0] = b00 - b01;
+  for (int p = 0; p < 16; p++) {
+    float acc = 0;
+    for (int k = 0; k < 16; k++) {
+      acc += a[k] * cjd_vd_afv_basis[k][p];
+    }
+    int y = p >> 2, x = p & 3;
+    px[(fy ? 7 - y : y) * 8 + (fx ? 7 - x : x)] = acc;
+  }
+  cjd_vd_dct_small(c44, 4, 4, px + (fy ? 4 : 0) * 8 + (fx ? 0 : 4), 8);
+  cjd_vd_dct_small(c48, 4, 8, px + (fy ? 0 : 4) * 8, 8);
+}
+
+typedef struct {
+  float *pl[3];          /* X, Y, B planes (PW x PH) */
+  float cfl_x, cfl_b;    /* unused placeholders */
+} cjd_vd_pix;
+
+/* reconstruct one block: coefficients q[3][size] in order positions already resolved to (v*W+u) */
+static int cjd_vd_block(cjd_vd *v, const cjd_frame *f, int t, uint32_t bx, uint32_t by, int32_t raw, int32_t *const q[3],
+                        float inv_gs, float colour_factor, float base_x, float base_b, float *const pl[3], uint32_t PW)
+{
+  int cx = cjd_vd_cbx[t], cy = cjd_vd_cby[t], H = cy * 8, W = cx * 8;
+  int rc = cjd_vd_alloc_weights(v, t);
+  if (rc) {
+    return rc;
+  }
+  static const float qb[3] = {1.0f - 0.05465007330715401f, 1.0f - 0.07005449891748593f, 1.0f - 0.049935103337343655f};
+  float cmul[3] = {powf(0.8f, (float)f->xqm - 2.0f), 1.0f, powf(0.8f, (float)f->bqm - 2.0f)};
+  float iq = inv_gs / (float)raw;
+  size_t n = (size_t)H * W;
+  float *co[3], *px = (float *)malloc(sizeof(float) * n);
+  int act[3];
+  uint32_t dcx[3], dcy[3];
+  for (int c = 0; c < 3; c++) {
+    co[c] = (float *)malloc(sizeof(float) * n);
+    act[c] = !((bx & ((1u << f->hs[c]) - 1)) | (by & ((1u << f->vs[c]) - 1)));
+    dcx[c] = bx >> f->hs[c];
+    dcy[c] = by >> f->vs[c];
+  }
+  if (!px || !co[0] || !co[1] || !co[2]) {
+    free(px);
+    for (int c = 0; c < 3; c++) {
+      free(co[c]);
+    }
+    return -5;
+  }
+  uint32_t tile = (by / 8) * v->tw + bx / 8;
+  float fx = base_x + (float)v->ytox[tile] / colour_factor, fb = base_b + (float)v->ytob[tile] / colour_factor;
+  for (int c = 0; c < 3; c++) {
+    if (!act[c]) {
+      continue;
+    }
+    for (size_t i = 0; i < n; i++) {
+      int32_t qv = q[c][i];
+      float r = f->ycc ? (float)qv : qv == 0 ? 0.0f : (qv == 1 || qv == -1) ? (float)qv * qb[c] : (float)qv - 0.145f / (float)qv;
+      co[c][i] = r * iq * v->dq[t][c][i] * cmul[c];
+    }
+  }
+  for (size_t i = 0; i < n; i++) {
+    co[0][i] += fx * co[1][i];
+    co[2][i] += fb * co[1][i];
+  }
+  if (f->ycc && (f->hs[0] | f->vs[0] | f->hs[2] | f->vs[2])) {
+    /* with subsampled chroma the luma block does not sit on the chroma grid: no cross-channel prediction here */
+    for (size_t i = 0; i < n; i++) {
+      co[0][i] -= fx * co[1][i];
+      co[2][i] -= fb * co[1][i];
+    }
+  }
+#ifdef CJD_VD_DEBUG
+  if (CJD_ENV("CJD_DUMPALL") && t == atoi(CJD_ENV("CJD_DT"))) {
+    FILE *df = fopen(CJD_ENV("CJD_DUMPALL"), "ab");
+    int32_t hd[2] = {(int32_t)bx, (int32_t)by};
+    fwrite(hd, 4, 2, df);
+    for (int c = 0; c < 3; c++) {
+      fwrite(co[c], 4, n, df);
+      fwrite(&v->dc[c][by * v->W8 + bx], 4, 1, df);
+    }
+    fclose(df);
+  }
+#endif
+  /* LF coefficients from the DC image */
+  for (int c = 0; c < 3; c++) {
+    float lf[1024];
+    if (!act[c]) {
+      continue;
+    }
+    if (cx == 1 && cy == 1) {
+      lf[0] = v->dc[c][dcy[c] * v->W8 + dcx[c]];
+    } else {
+      cjd_vd_lf_from_dc(&v->dc[c][by * v->W8 + bx], cx, cy, (int)v->W8, lf);
+    }
+    for (int y = 0; y < cy; y++) {
+      for (int x = 0; x < cx; x++) {
+        co[c][y * W + x] = lf[y * cx + x];
+      }
+    }
+  }
+  for (int c = 0; c < 3; c++) {
+    if (!act[c]) {
+      continue;
+    }
+    if (t == 1) {
+      /* IDENTITY: 4x4 quadrants; coefficient (r, c) is the pixel (y, x) with r = 2 lx + qx, c = 2 ly + qy;
+         the quadrant corner pixels exchange places with their (1,1) neighbours, and the four LLF
+         coefficients are the 2x2 Haar transform of the quadrant means */
+      float a = co[c][0], b = co[c][1], cc = co[c][8], d = co[c][9];
+      float dq[4] = {a + b + cc + d, a - b + cc - d, a + b - cc - d, a - b - cc + d};
+      float qs[4] = {0, 0, 0, 0}, e[64];
+      for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+          int ly = y & 3, lx = x & 3, qy = y >> 2, qx = x >> 2;
+          if (ly == 0 && lx == 0) {
+            ly = lx = 1;
+          } else if (ly == 1 && lx == 1) {
+            ly = lx = 0;
+          }
+          int r = 2 * lx + qx, cl = 2 * ly + qy;
+          e[y * 8 + x] = (r < 2 && cl < 2) ? 0.0f : co[c][r * 8 + cl];
+          qs[(y >> 2) * 2 + (x >> 2)] += e[y * 8 + x];
+        }
+      }
+      for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+          int qi = (y >> 2) * 2 + (x >> 2);
+          px[y * 8 + x] = e[y * 8 + x] + dq[qi] - qs[qi] / 16.0f;
+        }
+      }
+    } else if (t == 2) {
+      float cur[64], nx[64];
+      cur[0] = co[c][0];
+      for (int nn = 1; nn < 8; nn *= 2) {
+        for (int i = 0; i < nn; i++) {
+          for (int j = 0; j < nn; j++) {
+            int hv = 1;
+            int ii = (hv & 1) ? j : i, jj = (hv & 1) ? i : j;
+            float a = cur[i * 8 + j], b = co[c][ii * 8 + jj + nn], cc = co[c][(ii + nn) * 8 + jj], d = co[c][(ii + nn) * 8 + jj + nn];
+            if (hv & 2) { float tt = b; b = cc; cc = tt; }
+            if (hv & 4) { d = -d; }
+            nx[(2 * i) * 8 + 2 * j] = a + b + cc + d;
+            nx[(2 * i) * 8 + 2 * j + 1] = a - b + cc - d;
+            nx[(2 * i + 1) * 8 + 2 * j] = a + b - cc - d;
+            nx[(2 * i + 1) * 8 + 2 * j + 1] = a - b - cc + d;
+          }
+        }
+        for (int i = 0; i < 2 * nn; i++) {
+          for (int j = 0; j < 2 * nn; j++) {
+            cur[i * 8 + j] = nx[i * 8 + j];
+          }
+        }
+      }
+      memcpy(px, cur, sizeof(float) * 64);
+    } else if (t == 3) {
+      cjd_vd_dct4x4(co[c], px);
+    } else if (t >= 14 && t <= 17) {
+      cjd_vd_afv(co[c], t - 14, px);
+    } else if (t == 12 || t == 13) {
+      /* two 4x8 halves (t == 12 stacked vertically, t == 13 side by side), coefficients stored transposed with
+         the halves' rows interleaved; coefficients (0,0) and (1,0) are the Haar transform of the two DC values */
+      float lo[8][8], half[2][32];
+      for (int r = 0; r < 8; r++) {
+        for (int cl = 0; cl < 8; cl++) {
+          lo[r][cl] = co[c][cl * 8 + r];
+        }
+      }
+      float dcs[2] = {lo[0][0] + lo[1][0], lo[0][0] - lo[1][0]};
+      for (int h = 0; h < 2; h++) {
+        float cf[32];
+        for (int i = 0; i < 4; i++) {
+          for (int j = 0; j < 8; j++) {
+            cf[i * 8 + j] = lo[2 * i + h][j];
+          }
+        }
+        cf[0] = dcs[h];
+        for (int y = 0; y < 4; y++) {
+          for (int x = 0; x < 8; x++) {
+            double acc = 0;
+            for (int i = 0; i < 4; i++) {
+              for (int j = 0; j < 8; j++) {
+                acc += cf[i * 8 + j] * (i ? 1.41421356237309505 : 1.0) * cos((2 * y + 1) * i * 3.14159265358979323846 / 8.0) *
+                       (j ? 1.41421356237309505 : 1.0) * cos((2 * x + 1) * j * 3.14159265358979323846 / 16.0);
+              }
+            }
+            half[h][y * 8 + x] = (float)acc;
+          }
+        }
+      }
+      for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+          px[y * 8 + x] = t == 12 ? half[y >> 2][(y & 3) * 8 + x] : half[x >> 2][(x & 3) * 8 + y];
+        }
+      }
+    } else {
+      rc = cjd_vd_idct(v, co[c], H, W, px);
+      if (rc) {
+        break;
+      }
+    }
+    for (int y = 0; y < H; y++) {
+      memcpy(pl[c] + (size_t)((dcy[c]) * 8 + y) * PW + dcx[c] * 8, px + (size_t)y * W, sizeof(float) * W);
+    }
+  }
+  free(px);
+  for (int c = 0; c < 3; c++) {
+    free(co[c]);
+  }
+  return rc;
+}
+
+/* adaptive smoothing of the LF image: a 3x3 low-pass, fully blended in where it moves a sample by at most half an LF
+ * quantization step in every channel and faded out up to three quarters of a step; the border cells are not touched */
+static int cjd_vd_smooth_dc(cjd_vd *v, const float step[3])
+{
+  const float w1 = 0.20345139757231578f, w2 = 0.0334829185968739f, w0 = 1.0f - 4.0f * (w1 + w2);
+  int W = (int)v->W8, H = (int)v->H8;
+  if (W < 3 || H < 3 || 0) {
+    return 0;
+  }
+  float *out[3];
+  for (int c = 0; c < 3; c++) {
+    out[c] = (float *)malloc(sizeof(float) * (size_t)W * H);
+    if (!out[c]) {
+      for (int k = 0; k < c; k++) {
+        free(out[k]);
+      }
+      return -5;
+    }
+  }
+  for (int y = 0; y < H; y++) {
+    int ym = y ? y - 1 : 0, yp = y + 1 < H ? y + 1 : y;
+    for (int x = 0; x < W; x++) {
+      int xm = x ? x - 1 : 0, xp = x + 1 < W ? x + 1 : x;
+      float sm[3], gap = 0.5f;
+      for (int c = 0; c < 3; c++) {
+        const float *d = v->dc[c];
+        float ce = d[y * W + x];
+        sm[c] = w0 * ce + w1 * (d[ym * W + x] + d[yp * W + x] + d[y * W + xm] + d[y * W + xp]) +
+                w2 * (d[ym * W + xm] + d[ym * W + xp] + d[yp * W + xm] + d[yp * W + xp]);
+        float g = fabsf(sm[c] - ce) / step[c];
+        if (g > gap) {
+          gap = g;
+        }
+      }
+      float mix = 3.0f - 4.0f * gap;
+      if (x == 0 || y == 0 || x == W - 1 || y == H - 1) {
+        mix = 0.0f; /* the outermost cells are left as they are */
+      }
+      mix = mix < 0 ? 0 : mix > 1 ? 1 : mix;
+      for (int c = 0; c < 3; c++) {
+        float ce = v->dc[c][y * W + x];
+        out[c][y * W + x] = ce + (sm[c] - ce) * mix;
+      }
+    }
+  }
+  for (int c = 0; c < 3; c++) {
+    memcpy(v->dc[c], out[c], sizeof(float) * (size_t)W * H);
+    free(out[c]);
+  }
+  return 0;
+}
+
+/* edge-preserving filter: up to three passes of a SAD-weighted average. Pass 0 uses the 12 samples within a
+ * diamond of radius 2, pass 1 the 4 direct neighbours, pass 2 the same 4 with the SAD of single samples. The SAD
+ * of the first two passes runs over a plus-shaped patch. inv holds the per-8x8-cell (negative) inverse sigma of
+ * pass 1, 0 where the filter is off */
+static int cjd_vd_epf(float *const pl[3], uint32_t PW, uint32_t W, uint32_t H, uint32_t W8, const float *inv, const cjd_frame *f)
+{
+  static const int8_t o12[12][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {-1, 1}, {1, -1}, {1, 1},
+                                    {-2, 0}, {2, 0}, {0, -2}, {0, 2}};
+  static const int8_t plus[5][2] = {{0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+  const uint32_t PD = 4, SW = W + 2 * PD, SH = H + 2 * PD;
+  float *src[3], *dst[3];
+  int rc = 0;
+  for (int c = 0; c < 3; c++) {
+    src[c] = (float *)malloc(sizeof(float) * (size_t)SW * SH);
+    dst[c] = (float *)malloc(sizeof(float) * (size_t)W * H);
+    if (!src[c] || !dst[c]) {
+      rc = -5;
+    }
+  }
+  for (int pass = f->epf == 3 ? 0 : 1; pass < 3 && !rc; pass++) {
+    if (pass == 2 && f->epf < 2) {
+      break;
+    }
+    float pscale = pass == 0 ? f->epf_p0 : pass == 2 ? f->epf_p2 : 1.0f;
+    int nn = pass == 0 ? 12 : 4, patch = pass != 2;
+    for (int c = 0; c < 3; c++) {
+      for (uint32_t y = 0; y < SH; y++) {
+        int sy = (int)y - (int)PD;
+        sy = sy < 0 ? 0 : sy >= (int)H ? (int)H - 1 : sy;
+        for (uint32_t x = 0; x < SW; x++) {
+          int sx = (int)x - (int)PD;
+          sx = sx < 0 ? 0 : sx >= (int)W ? (int)W - 1 : sx;
+          src[c][(size_t)y * SW + x] = pl[c][(size_t)sy * PW + sx];
+        }
+      }
+    }
+    for (uint32_t y = 0; y < H; y++) {
+      for (uint32_t x = 0; x < W; x++) {
+        float is = inv[(size_t)(y >> 3) * W8 + (x >> 3)] * pscale;
+        size_t sp = (size_t)(y + PD) * SW + x + PD;
+        if (is == 0.0f) {
+          for (int c = 0; c < 3; c++) {
+            dst[c][(size_t)y * W + x] = src[c][sp];
+          }
+          continue;
+        }
+        float sadmul = ((x & 7) == 0 || (x & 7) == 7 || (y & 7) == 0 || (y & 7) == 7) ? f->epf_border : 1.0f;
+        float acc[3] = {src[0][sp], src[1][sp], src[2][sp]}, wsum = 1.0f;
+        for (int k = 0; k < nn; k++) {
+          ptrdiff_t off = (ptrdiff_t)o12[k][0] * (ptrdiff_t)SW + o12[k][1];
+          float sad = 0;
+          if (patch) {
+            for (int q = 0; q < 5; q++) {
+              ptrdiff_t po = (ptrdiff_t)plus[q][0] * (ptrdiff_t)SW + plus[q][1];
+              for (int c = 0; c < 3; c++) {
+                sad += f->epf_ch[c] * fabsf(src[c][sp + po + off] - src[c][sp + po]);
+              }
+            }
+          } else {
+            for (int c = 0; c < 3; c++) {
+              sad += f->epf_ch[c] * fabsf(src[c][sp + off] - src[c][sp]);
+            }
+          }
+          float w = 1.0f + sad * sadmul * is;
+          if (w > 0.0f) {
+            wsum += w;
+            for (int c = 0; c < 3; c++) {
+              acc[c] += w * src[c][sp + off];
+            }
+          }
+        }
+        for (int c = 0; c < 3; c++) {
+          dst[c][(size_t)y * W + x] = acc[c] / wsum;
+        }
+      }
+    }
+    for (int c = 0; c < 3; c++) {
+      for (uint32_t y = 0; y < H; y++) {
+        memcpy(pl[c] + (size_t)y * PW, dst[c] + (size_t)y * W, sizeof(float) * W);
+      }
+    }
+  }
+  for (int c = 0; c < 3; c++) {
+    free(src[c]);
+    free(dst[c]);
+  }
+  return rc;
+}
+
+/* ---- frame upsampling (2x / 4x / 8x) with the default 5x5 kernels ---- */
+/* weights are the upper triangle (row-major) of a symmetric (5N/2)x(5N/2) table */
+static const float cjd_up2_w[15] = {
+  -0.0171620008f, -0.0345230289f, -0.0402217396f, -0.0292101409f, -0.00624644989f, 0.141110912f,
+  0.28896755f, 0.00278718001f, -0.0161026698f, 0.566615522f, 0.0377760716f, -0.0198669396f,
+  -0.03144731f, -0.0118506802f, -0.00213538995f,
+};
+static const float cjd_up4_w[55] = {
+  -0.0241906699f, -0.0349198692f, -0.0369335115f, -0.0309428498f, -0.00529784989f, -0.0166343208f,
+  -0.0355686285f, -0.0388890505f, -0.0351684988f, -0.00989468955f, 0.236519575f, 0.333929449f,
+  -0.0107354298f, -0.0131318104f, -0.0355669409f, 0.13048175f, 0.401030242f, 0.0395115018f,
+  -0.0207758397f, 0.46914199f, -0.00209269999f, -0.01484589f, -0.0406480618f, 0.189425305f,
+  0.562798917f, 0.0667439997f, -0.0233549401f, -0.0355168208f, -0.00754830008f, -0.0226791892f,
+  -0.0236357804f, 0.00315804011f, -0.0339909792f, -0.0135951899f, -0.000916530029f, -0.00335467001f,
+  -0.0116329398f, -0.0161029398f, -0.00974087976f, -0.00191621995f, -0.0109544601f, -0.0319846384f,
+  -0.0445512086f, -0.0279978998f, -0.0064591202f, 0.0639059916f, 0.229638875f, 0.00630981009f,
+  -0.0189734902f, 0.67537266f, 0.084833689f, -0.0253499392f, -0.0220519695f, -0.0166799892f,
+  -0.00384442997f,
+};
+static const float cjd_up8_w[210] = {
+  -0.0292861294f, -0.0370635316f, -0.03783812f, -0.0332455784f, -0.00447632f, -0.0251940601f,
+  -0.0375260115f, -0.0390150808f, -0.0366328508f, -0.00646649022f, -0.0206640698f, -0.03838633f,
+  -0.0400210097f, -0.039000351f, -0.00901972968f, -0.0162639301f, -0.0395414792f, -0.0404662006f,
+  -0.0397962108f, -0.0122448504f, 0.298953295f, 0.357577085f, -0.0244755205f, -0.0108174803f,
+  -0.0431459397f, 0.239032194f, 0.411193013f, -0.00573045993f, -0.0145023903f, -0.042468451f,
+  0.175676182f, 0.452206433f, 0.0228775702f, -0.0193678308f, -0.0358325504f, 0.11572472f,
+  0.474167317f, 0.0628444031f, -0.0268506594f, 0.427200496f, -0.0224893894f, -0.0115527296f,
+  -0.0456275493f, 0.286894947f, 0.490938693f, -7.89100013e-05f, -0.01545926f, -0.0456265882f,
+  0.212389201f, 0.539809346f, 0.0336947404f, -0.0207021106f, -0.0386698805f, 0.142295495f,
+  0.565934002f, 0.0804518089f, -0.0288829803f, -0.0368091799f, -0.00542228995f, -0.0292047709f,
+  -0.0278857406f, -0.0211817995f, -0.0394240208f, -0.00775547f, -0.0243361406f, -0.0319394283f,
+  -0.0203082804f, -0.0404401384f, -0.01074016f, -0.0193082206f, -0.0362039916f, -0.0197412502f,
+  -0.0391954482f, -0.0145609304f, -0.000450719992f, -0.00360110006f, -0.0102020698f, -0.0123190703f,
+  -0.00638988009f, -0.000715920003f, -0.00279122009f, -0.00957114995f, -0.0128832702f, -0.00730937021f,
+  -0.00107782998f, -0.00210155989f, -0.00890704989f, -0.0131766796f, -0.00813894998f, -0.00153491006f,
+  -0.0212848093f, -0.0417304412f, -0.0483148694f, -0.0329319015f, -0.00525260018f, -0.0172032192f,
+  -0.0405273587f, -0.0504570603f, -0.0360731706f, -0.0073803002f, -0.0134176398f, -0.0396562889f,
+  -0.0515161604f, -0.0381488614f, -0.0100581897f, 0.189682737f, 0.330636829f, -0.0130010499f,
+  -0.0137294997f, -0.0401746482f, 0.137278318f, 0.364022344f, 0.0102789002f, -0.0183210708f,
+  -0.0336507186f, 0.0873450637f, 0.381942958f, 0.0433822796f, -0.0252599306f, 0.564081252f,
+  0.00458351988f, -0.0164822694f, -0.0488786809f, 0.245855197f, 0.620261371f, 0.0431480706f,
+  -0.02213737f, -0.0415801406f, 0.166372895f, 0.650270224f, 0.0962163582f, -0.0310138799f,
+  -0.0408274196f, -0.00904519018f, -0.0279092193f, -0.0211781804f, 0.00798662007f, -0.0399571098f,
+  -0.0124342702f, -0.02231705f, -0.0294626597f, 0.00992054958f, -0.0360028297f, -0.0168491993f,
+  -0.00111684005f, -0.00411204016f, -0.0129712997f, -0.0172372498f, -0.0102254497f, -0.00165305997f,
+  -0.00313109998f, -0.0121801598f, -0.0176326595f, -0.0112562003f, -0.00231662998f, -0.0137414904f,
+  -0.0379762016f, -0.0514293686f, -0.0311730709f, -0.00581914f, -0.0106400298f, -0.0360808894f,
+  -0.0527216792f, -0.0337566994f, -0.00795586035f, 0.0962810367f, 0.271299899f, -0.00353778992f,
+  -0.0173415095f, -0.031539809f, 0.0568622984f, 0.28500998f, 0.0223059393f, -0.0237495508f,
+  0.682143271f, 0.0501804799f, -0.0232085194f, -0.0438361615f, 0.184594736f, 0.715179741f,
+  0.108056128f, -0.0326367691f, -0.0363763906f, -0.0139437299f, -0.0251120292f, -0.0172863603f,
+  0.0540733114f, -0.0286756791f, -0.0189313106f, -0.00240854011f, -0.00446511013f, -0.0163618699f,
+  -0.0237705298f, -0.0152284801f, -0.00333333993f, -0.00819975045f, -0.0296416897f, -0.0449928716f,
+  -0.0274535008f, -0.00612408016f, 0.0272741597f, 0.194465995f, 0.00159831997f, -0.0223247297f,
+  0.74982506f, 0.114526197f, -0.0334804803f, -0.0160568096f, -0.0207033902f, -0.00458223f,
+};
+
+/* upsample a W x H float plane (stride ss) by N into dst (dw x dh = N*W x N*H cropped, stride dw) */
+static int cjd_upsample(const float *src, size_t ss, uint32_t sw, uint32_t sh, uint32_t N, float *dst, uint32_t dw, uint32_t dh)
+{
+  const float *tab = N == 2 ? cjd_up2_w : N == 4 ? cjd_up4_w : N == 8 ? cjd_up8_w : NULL;
+  if (!tab) {
+    return -3;
+  }
+  uint32_t D = 5 * N / 2, hN = N / 2;
+  float *k = (float *)malloc(sizeof(float) * N * N * 25);
+  if (!k) {
+    return -5;
+  }
+  for (uint32_t iy = 0; iy < N; iy++) {
+    for (uint32_t ix = 0; ix < N; ix++) {
+      for (uint32_t ty = 0; ty < 5; ty++) {
+        for (uint32_t tx = 0; tx < 5; tx++) {
+          uint32_t py = iy < hN ? ty : 4 - ty, qy = iy < hN ? iy : N - 1 - iy;
+          uint32_t px = ix < hN ? tx : 4 - tx, qx = ix < hN ? ix : N - 1 - ix;
+          uint32_t i = qy * 5 + py, j = qx * 5 + px, a = i < j ? i : j, b = i < j ? j : i;
+          k[((iy * N + ix) * 5 + ty) * 5 + tx] = tab[D * a - a * (a - 1) / 2 + b - a];
+        }
+      }
+    }
+  }
+  for (uint32_t y = 0; y < sh; y++) {
+    for (uint32_t x = 0; x < sw; x++) {
+      float nb[25];
+      for (int dy = -2; dy <= 2; dy++) {
+        int yy = (int)y + dy;
+        yy = yy < 0 ? -yy - 1 : yy >= (int)sh ? 2 * (int)sh - 1 - yy : yy;
+        yy = yy < 0 ? 0 : yy >= (int)sh ? (int)sh - 1 : yy;
+        for (int dx = -2; dx <= 2; dx++) {
+          int xx = (int)x + dx;
+          xx = xx < 0 ? -xx - 1 : xx >= (int)sw ? 2 * (int)sw - 1 - xx : xx;
+          xx = xx < 0 ? 0 : xx >= (int)sw ? (int)sw - 1 : xx;
+          nb[(dy + 2) * 5 + dx + 2] = src[(size_t)yy * ss + xx];
+        }
+      }
+      float mn = nb[0], mx = nb[0];
+      for (int q = 1; q < 25; q++) {
+        mn = nb[q] < mn ? nb[q] : mn;
+        mx = nb[q] > mx ? nb[q] : mx;
+      }
+      for (uint32_t iy = 0; iy < N; iy++) {
+        uint32_t oy = y * N + iy;
+        if (oy >= dh) {
+          break;
+        }
+        for (uint32_t ix = 0; ix < N; ix++) {
+          uint32_t ox = x * N + ix;
+          if (ox >= dw) {
+            break;
+          }
+          const float *kk = &k[(iy * N + ix) * 25];
+          float s = 0.0f;
+          for (int q = 0; q < 25; q++) {
+            s += kk[q] * nb[q];
+          }
+          s = s < mn ? mn : s > mx ? mx : s; /* never leaves the range of the 5x5 neighbourhood */
+          dst[(size_t)oy * dw + ox] = s;
+        }
+      }
+    }
+  }
+  free(k);
+  return 0;
+}
+
+/* ---- reference frames and patches ---- */
+typedef struct {
+  float *pl[4][3]; /* saved XYB planes per reference slot */
+  uint32_t w[4], h[4];
+  float *lf[3];    /* LF frame (progressive DC): XYB planes of the 1:8 image */
+  uint32_t lfw, lfh;
+  uint32_t visible_frames, hidden_frames;
+  float *pixels[4]; /* Display-space RGBA reference canvases. */
+  unsigned unavailable_canvas;
+} cjd_refs;
+
+static void cjd_refs_free(cjd_refs *R)
+{
+  for (int i = 0; i < 4; i++) {
+    free(R->pixels[i]);
+    R->pixels[i] = NULL;
+    for (int c = 0; c < 3; c++) {
+      free(R->pl[i][c]);
+      R->pl[i][c] = NULL;
+    }
+  }
+  for (int c = 0; c < 3; c++) {
+    free(R->lf[c]);
+    R->lf[c] = NULL;
+  }
+}
+
+typedef struct {
+  uint32_t ref, rx, ry, w, h, mode;
+  int32_t x, y;
+} cjd_patch;
+
+/* patch dictionary of LfGlobal: one entropy-coded stream with 10 contexts */
+static int cjd_vd_read_patches(cjd_br *g, uint32_t nec, cjd_patch **out, uint32_t *nout)
+{
+  cjd_ec ec;
+  cjd_ecrt rt;
+  memset(&ec, 0, sizeof ec);
+  memset(&rt, 0, sizeof rt);
+  int rc = cjd_ec_read(g, &ec, 10);
+  cjd_patch *P = NULL;
+  uint32_t n = 0, cap = 0;
+  if (rc) {
+    cjd_ec_free(&ec);
+    return rc;
+  }
+  uint32_t nref = cjd_ec_symbol(&ec, &rt, g, 0);
+  if (nref > (1u << 20)) {
+    rc = -2;
+  }
+  for (uint32_t id = 0; id < nref && !rc && !g->err; id++) {
+    cjd_patch t;
+    memset(&t, 0, sizeof t);
+    t.ref = cjd_ec_symbol(&ec, &rt, g, 1);
+    t.rx = cjd_ec_symbol(&ec, &rt, g, 3);
+    t.ry = cjd_ec_symbol(&ec, &rt, g, 3);
+    t.w = cjd_ec_symbol(&ec, &rt, g, 2) + 1;
+    t.h = cjd_ec_symbol(&ec, &rt, g, 2) + 1;
+    uint32_t cnt = cjd_ec_symbol(&ec, &rt, g, 7) + 1;
+    if (t.ref > 3 || cnt > (1u << 24)) {
+      rc = -2;
+      break;
+    }
+    int32_t px = 0, py = 0;
+    for (uint32_t i = 0; i < cnt && !g->err; i++) {
+      if (i == 0) {
+        px = (int32_t)cjd_ec_symbol(&ec, &rt, g, 4);
+        py = (int32_t)cjd_ec_symbol(&ec, &rt, g, 4);
+      } else {
+        px += cjd_unpack_signed(cjd_ec_symbol(&ec, &rt, g, 6));
+        py += cjd_unpack_signed(cjd_ec_symbol(&ec, &rt, g, 6));
+      }
+      for (uint32_t j = 0; j <= nec; j++) {
+        uint32_t mode = cjd_ec_symbol(&ec, &rt, g, 5);
+        if (mode >= 8) {
+          rc = -2;
+          break;
+        }
+        if (mode >= 4 && nec > 0) {
+          cjd_ec_symbol(&ec, &rt, g, 8);
+        }
+        if (mode >= 3) {
+          cjd_ec_symbol(&ec, &rt, g, 9);
+        }
+        if (j == 0) {
+          t.mode = mode;
+        }
+      }
+      if (rc) {
+        break;
+      }
+      if (n == cap) {
+        cap = cap ? cap * 2 : 64;
+        cjd_patch *q = (cjd_patch *)realloc(P, sizeof(cjd_patch) * cap);
+        if (!q) {
+          rc = -5;
+          break;
+        }
+        P = q;
+      }
+      P[n] = t;
+      P[n].x = px;
+      P[n].y = py;
+      n++;
+    }
+  }
+  free(rt.win);
+  cjd_ec_free(&ec);
+  if (rc || g->err) {
+    free(P);
+    return rc ? rc : -2;
+  }
+  *out = P;
+  *nout = n;
+  return 0;
+}
+
+static int cjd_vd_apply_patches(float *const pl[3], uint32_t PW, uint32_t W, uint32_t H, const cjd_refs *R, const cjd_patch *P,
+                                uint32_t n)
+{
+  for (uint32_t i = 0; i < n; i++) {
+    const cjd_patch *p = &P[i];
+    if (p->mode != 1 && p->mode != 2) {
+      return -3; /* alpha-aware blend modes are not supported */
+    }
+    if (!R->pl[p->ref][0] || p->rx + p->w > R->w[p->ref] || p->ry + p->h > R->h[p->ref] || p->x < 0 || p->y < 0 ||
+        (uint32_t)p->x + p->w > W || (uint32_t)p->y + p->h > H) {
+      return -2;
+    }
+    for (int c = 0; c < 3; c++) {
+      const float *src = R->pl[p->ref][c];
+      uint32_t sw = R->w[p->ref];
+      for (uint32_t y = 0; y < p->h; y++) {
+        float *d = &pl[c][(size_t)(p->y + y) * PW + p->x];
+        const float *r = &src[(size_t)(p->ry + y) * sw + p->rx];
+        if (p->mode == 1) {
+          memcpy(d, r, sizeof(float) * p->w);
+        } else {
+          for (uint32_t x = 0; x < p->w; x++) {
+            d[x] += r[x];
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+/* triangle ("fancy") upsampling of a subsampled channel to full resolution; edges replicate */
+static int cjd_vd_chroma_up(float *pl, uint32_t PW, uint32_t W, uint32_t H, uint32_t hs, uint32_t vs)
+{
+  uint32_t cw = (W + (1u << hs) - 1) >> hs, ch = (H + (1u << vs) - 1) >> vs;
+  float *src = (float *)malloc(sizeof(float) * (size_t)cw * ch), *mid = (float *)malloc(sizeof(float) * (size_t)cw * H);
+  if (!src || !mid) {
+    free(src);
+    free(mid);
+    return -5;
+  }
+  for (uint32_t y = 0; y < ch; y++) {
+    memcpy(&src[(size_t)y * cw], &pl[(size_t)y * PW], sizeof(float) * cw);
+  }
+  for (uint32_t y = 0; y < H; y++) { /* vertical */
+    uint32_t ys = y >> vs;
+    for (uint32_t x = 0; x < cw; x++) {
+      float c = src[(size_t)ys * cw + x];
+      if (vs) {
+        uint32_t yn = (y & 1) ? (ys + 1 < ch ? ys + 1 : ys) : (ys ? ys - 1 : 0);
+        c = 0.75f * c + 0.25f * src[(size_t)yn * cw + x];
+      }
+      mid[(size_t)y * cw + x] = c;
+    }
+  }
+  for (uint32_t y = 0; y < H; y++) { /* horizontal */
+    for (uint32_t x = 0; x < W; x++) {
+      uint32_t xs = x >> hs;
+      float c = mid[(size_t)y * cw + xs];
+      if (hs) {
+        uint32_t xn = (x & 1) ? (xs + 1 < cw ? xs + 1 : xs) : (xs ? xs - 1 : 0);
+        c = 0.75f * c + 0.25f * mid[(size_t)y * cw + xn];
+      }
+      pl[(size_t)y * PW + x] = c;
+    }
+  }
+  free(src);
+  free(mid);
+  return 0;
+}
+
+/* The JPEG XL VarDCT noise generator uses eight Xorshift128+ lanes per
+ * output group. Each lane generates two 23-bit samples in [1, 2). */
+static uint64_t cjd_grain_mix(uint64_t value)
+{
+  value = (value ^ (value >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+  value = (value ^ (value >> 27)) * UINT64_C(0x94d049bb133111eb);
+  return value ^ (value >> 31);
+}
+
+static float cjd_grain_sample(uint32_t bits)
+{
+  return 1.0f + (float)(bits >> 9) * (1.0f / 8388608.0f);
+}
+
+static void cjd_grain_fill(float *random, uint32_t width, uint32_t height, uint32_t group, uint64_t frame)
+{
+  const size_t pixels = (size_t)width * height;
+  for (uint32_t y0 = 0; y0 < height; y0 += group) {
+    uint32_t h = height - y0 < group ? height - y0 : group;
+    for (uint32_t x0 = 0; x0 < width; x0 += group) {
+      uint32_t w = width - x0 < group ? width - x0 : group;
+      uint64_t seed[2] = {frame, ((uint64_t)x0 << 32) | y0};
+      uint64_t state[2][8];
+      for (int j = 0; j < 2; j++) {
+        uint64_t s = seed[j] + UINT64_C(0x9e3779b97f4a7c15);
+        for (int lane = 0; lane < 8; lane++) {
+          state[j][lane] = s = cjd_grain_mix(s);
+        }
+      }
+      for (int c = 0; c < 3; c++) {
+        for (uint32_t y = 0; y < h; y++) {
+          float *row = random + (size_t)c * pixels + (size_t)(y0 + y) * width + x0;
+          for (uint32_t x = 0; x < w; x += 16) {
+            for (uint32_t lane = 0; lane < 8; lane++) {
+              uint64_t a = state[0][lane], b = state[1][lane];
+              uint64_t bits = a + b;
+              state[0][lane] = b;
+              a ^= a << 23;
+              state[1][lane] = a ^ (a >> 18) ^ b ^ (b >> 5);
+              uint32_t pos = x + lane * 2;
+              if (pos < w) {
+                row[pos] = cjd_grain_sample((uint32_t)bits);
+              }
+              if (pos + 1 < w) {
+                row[pos + 1] = cjd_grain_sample((uint32_t)(bits >> 32));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+static unsigned cjd_grain_index(int position, unsigned size)
+{
+  if (size == 1) {
+    return 0;
+  }
+  if (position < 0) {
+    return (unsigned)(-1 - position);
+  }
+  if ((unsigned)position >= size) {
+    return 2 * size - 1 - (unsigned)position;
+  }
+  return (unsigned)position;
+}
+
+static float cjd_grain_strength(const float lut[8], float v)
+{
+  float p = fminf(7.0f, fmaxf(0.0f, v * 3.0f));
+  unsigned i = (unsigned)p;
+  if (i == 7) {
+    return lut[7];
+  }
+  return fminf(1.0f, lut[i] + (p - i) * (lut[i + 1] - lut[i]));
+}
+
+static unsigned cjd_read_grain(cjd_br *bits, float lut[8])
+{
+  unsigned present = 0;
+  for (unsigned i = 0; i < 8; i++) {
+    unsigned value = cjd_u(bits, 10);
+    lut[i] = (float)value * (1.0f / 1024.0f);
+    present |= value;
+  }
+  return present;
+}
+
+static uint64_t cjd_grain_frame_seed(const cjd_refs *refs)
+{
+  return ((uint64_t)refs->visible_frames << 32) | refs->hidden_frames;
+}
+
+static float *cjd_grain_alloc(uint32_t width, uint32_t height, uint32_t group, uint64_t seed)
+{
+  if (height > SIZE_MAX / sizeof(float) / 3 / width) {
+    return NULL;
+  }
+  float *random = (float *)malloc(3 * (size_t)width * height * sizeof(float));
+  if (random) {
+    cjd_grain_fill(random, width, height, group, seed);
+  }
+  return random;
+}
+
+static inline void cjd_grain_pixel(const float *random, uint32_t w, uint32_t h, uint32_t x, uint32_t y,
+                                   const float lut[8], float ytox, float ytob, float *X, float *Y, float *B)
+{
+  size_t rows[5];
+  unsigned column[5];
+  for (int offset = -2; offset <= 2; offset++) {
+    rows[offset + 2] = (size_t)cjd_grain_index((int)y + offset, h) * w;
+    column[offset + 2] = cjd_grain_index((int)x + offset, w);
+  }
+  size_t pixels = (size_t)w * h, center = (size_t)y * w + x;
+  float filtered[3];
+  for (int c = 0; c < 3; c++) {
+    const float *src = random + (size_t)c * pixels;
+    float sum = 0.0f;
+    for (int dy = 0; dy < 5; dy++) {
+      for (int dx = 0; dx < 5; dx++) {
+        sum += src[rows[dy] + column[dx]];
+      }
+    }
+    /* 5x5 kernel with weight -3.84 at the center and 0.16 elsewhere. */
+    filtered[c] = 0.22f * (0.16f * sum - 4.0f * src[center]);
+  }
+  float red = cjd_grain_strength(lut, *Y + *X) *
+              ((filtered[0] + 127.0f * filtered[2]) * (1.0f / 128.0f));
+  float green = cjd_grain_strength(lut, *Y - *X) *
+                ((filtered[1] + 127.0f * filtered[2]) * (1.0f / 128.0f));
+  float combined = red + green;
+  *X += red - green + ytox * combined;
+  *Y += combined;
+  *B += ytob * combined;
+}
+
+static int cjd_apply_grain(float *const plane[3], uint32_t row_stride, uint32_t w, uint32_t h,
+                           uint32_t group, uint64_t frame, const float lut[8], float ytox, float ytob)
+{
+  float *random = cjd_grain_alloc(w, h, group, frame);
+  if (!random) {
+    return -5;
+  }
+  for (uint32_t y = 0; y < h; y++) {
+    for (uint32_t x = 0; x < w; x++) {
+      size_t i = (size_t)y * row_stride + x;
+      cjd_grain_pixel(random, w, h, x, y, lut, ytox, ytob, &plane[0][i], &plane[1][i], &plane[2][i]);
+    }
+  }
+  free(random);
+  return 0;
+}
+
+#define CJD_FRAME_SPLINES 16u
+
+/* JPEG XL spline overlays in LfGlobal. */
+typedef struct {
+  float x, y;
+} cjd_spline_point;
+
+typedef struct {
+  cjd_spline_point start;
+  cjd_spline_point *points;
+  uint32_t count;
+  uint64_t manhattan;
+  int32_t coefficients[4][32];
+} cjd_spline;
+
+typedef struct {
+  cjd_spline *curves;
+  uint32_t count;
+  int32_t quantization;
+} cjd_splines;
+
+static void cjd_splines_free(cjd_splines *splines)
+{
+  for (uint32_t i = 0; i < splines->count; i++) {
+    free(splines->curves[i].points);
+  }
+  free(splines->curves);
+}
+
+static int32_t cjd_spline_signed(uint32_t value)
+{
+  /* The largest odd token represents INT32_MIN. */
+  return (value & 1) ? -1 - (int32_t)(value >> 1) : (int32_t)(value >> 1);
+}
+
+static int cjd_spline_coordinate(int64_t value)
+{
+  return value > -(INT64_C(1) << 23) && value < (INT64_C(1) << 23);
+}
+
+static int cjd_read_splines(cjd_br *g, uint64_t pixels, cjd_splines *splines)
+{
+  enum { QUANTIZATION, START, SPLINE_COUNT, POINT_COUNT, POINT_DELTA, COEFFICIENT, CONTEXTS };
+  cjd_ec ec = {0};
+  cjd_ecrt rt = {0};
+  rt.linear_distances = 1;
+  int rc = cjd_ec_read(g, &ec, CONTEXTS);
+  if (rc) {
+    goto out;
+  }
+  const uint64_t max_points = pixels / 2 < (1u << 20) ? pixels / 2 : (1u << 20);
+  const uint32_t count_minus_one = cjd_ec_symbol(&ec, &rt, g, SPLINE_COUNT);
+  rc = -2;
+  if (g->err || count_minus_one >= max_points) {
+    goto out;
+  }
+  const uint32_t count = count_minus_one + 1;
+  splines->curves = (cjd_spline *)calloc(count, sizeof(*splines->curves));
+  if (!splines->curves) {
+    rc = -5;
+    goto out;
+  }
+  splines->count = count;
+  int64_t x = 0, y = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    const uint32_t ux = cjd_ec_symbol(&ec, &rt, g, START);
+    const uint32_t uy = cjd_ec_symbol(&ec, &rt, g, START);
+    x = i ? x + cjd_spline_signed(ux) : (int64_t)ux;
+    y = i ? y + cjd_spline_signed(uy) : (int64_t)uy;
+    if (g->err || !cjd_spline_coordinate(x) || !cjd_spline_coordinate(y)) {
+      goto out;
+    }
+    splines->curves[i].start = (cjd_spline_point){(float)x, (float)y};
+  }
+  splines->quantization = cjd_spline_signed(cjd_ec_symbol(&ec, &rt, g, QUANTIZATION));
+  uint64_t total_points = count;
+  for (uint32_t i = 0; i < count; i++) {
+    cjd_spline *s = &splines->curves[i];
+    const uint32_t extra_points = cjd_ec_symbol(&ec, &rt, g, POINT_COUNT);
+    total_points += extra_points;
+    if (g->err || total_points > max_points) {
+      goto out;
+    }
+    s->count = extra_points + 1;
+    if (extra_points) {
+      s->points = (cjd_spline_point *)malloc(s->count * sizeof(*s->points));
+      if (!s->points) {
+        rc = -5;
+        goto out;
+      }
+      s->points[0] = s->start;
+    }
+    x = (int64_t)s->start.x;
+    y = (int64_t)s->start.y;
+    int64_t dx = 0, dy = 0;
+    for (uint32_t j = 1; j <= extra_points; j++) {
+      dx += cjd_spline_signed(cjd_ec_symbol(&ec, &rt, g, POINT_DELTA));
+      dy += cjd_spline_signed(cjd_ec_symbol(&ec, &rt, g, POINT_DELTA));
+      x += dx;
+      y += dy;
+      if (g->err || (!dx && !dy) || !cjd_spline_coordinate(dx) || !cjd_spline_coordinate(dy) ||
+          !cjd_spline_coordinate(x) || !cjd_spline_coordinate(y)) {
+        goto out;
+      }
+      s->manhattan += (uint64_t)(llabs(dx) + llabs(dy));
+      s->points[j] = (cjd_spline_point){(float)x, (float)y};
+    }
+    for (int c = 0; c < 4; c++) {
+      for (int j = 0; j < 32; j++) {
+        int32_t coeff = cjd_spline_signed(cjd_ec_symbol(&ec, &rt, g, COEFFICIENT));
+        if (g->err || coeff == INT32_MIN) {
+          goto out;
+        }
+        s->coefficients[c][j] = coeff;
+      }
+    }
+  }
+  if (!rt.to_copy && (!rt.ans_init || rt.ans_state == CATS_JXL_ANS_FINAL_STATE)) {
+    rc = 0;
+  }
+out:
+  free(rt.win);
+  cjd_ec_free(&ec);
+  return rc;
+}
+
+static cjd_spline_point cjd_spline_lerp(cjd_spline_point a, cjd_spline_point b, float t)
+{
+  return (cjd_spline_point){a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)};
+}
+
+/* Sample each centripetal Catmull–Rom span at 1/16 intervals in knot space. */
+static void cjd_spline_polyline(const cjd_spline *s, cjd_spline_point *line)
+{
+  for (uint32_t i = 0; i + 1 < s->count; i++) {
+    cjd_spline_point p[4];
+    p[1] = s->points[i];
+    p[2] = s->points[i + 1];
+    p[0] = i ? s->points[i - 1] : cjd_spline_lerp(p[1], p[2], -1);
+    p[3] = i + 2 < s->count ? s->points[i + 2] : cjd_spline_lerp(p[2], p[1], -1);
+    float d[3], knot[3] = {0};
+    for (int k = 0; k < 3; k++) {
+      d[k] = sqrtf(hypotf(p[k + 1].x - p[k].x, p[k + 1].y - p[k].y));
+      if (k < 2) {
+        knot[k + 1] = knot[k] + d[k];
+      }
+    }
+    line[i * 16] = p[1];
+    for (int j = 1; j < 16; j++) {
+      float t = knot[1] + (j / 16.0f) * d[1];
+      cjd_spline_point a[3], b[2];
+      for (int k = 0; k < 3; k++) {
+        a[k] = cjd_spline_lerp(p[k], p[k + 1], (t - knot[k]) / d[k]);
+      }
+      for (int k = 0; k < 2; k++) {
+        b[k] = cjd_spline_lerp(a[k], a[k + 1], (t - knot[k]) / (d[k] + d[k + 1]));
+      }
+      line[i * 16 + j] = cjd_spline_lerp(b[0], b[1], (t - knot[1]) / d[1]);
+    }
+  }
+  line[(s->count - 1) * 16] = s->points[s->count - 1];
+}
+
+typedef struct {
+  float *const *planes;
+  uint32_t stride, width, height;
+  float dct[4][32];
+  uint64_t budget;
+} cjd_spline_render;
+
+static void cjd_spline_bounds(float center, float radius, uint32_t size, uint32_t *start, uint32_t *end)
+{
+  *start = (uint32_t)fmax(0, fmin(size, roundf(center - radius)));
+  *end = (uint32_t)fmax(0, fmin(size, (double)roundf(center + radius) + 1));
+}
+
+static int cjd_spline_splat(cjd_spline_render *dst, cjd_spline_point p, float progress, float length)
+{
+  float value[4];
+  for (int c = 0; c < 4; c++) {
+    value[c] = dst->dct[c][0];
+  }
+  const float angle = (31 * progress + 0.5f) * (3.14159265358979323846f / 32.0f);
+  for (int k = 1; k < 32; k++) {
+    if (dst->dct[0][k] || dst->dct[1][k] || dst->dct[2][k] || dst->dct[3][k]) {
+      float basis = cosf(angle * k);
+      for (int c = 0; c < 4; c++) {
+        value[c] += basis * dst->dct[c][k];
+      }
+    }
+  }
+  float sigma = value[3];
+  if (!length || !sigma || !isfinite(1.0f / sigma)) {
+    return 0;
+  }
+  const float peak = fmaxf(0.01f, length * fmaxf(fabsf(value[0]), fmaxf(fabsf(value[1]), fabsf(value[2]))));
+  /* The radius is where the Gaussian falls below 1e-5 at the strongest channel. */
+  const float radius = (float)(fabs(sigma) * sqrt(2.0 * log((double)peak * 100000.0)));
+  if (!isfinite(radius)) {
+    return -2;
+  }
+  uint32_t left, right, top, bottom;
+  cjd_spline_bounds(p.x, radius, dst->width, &left, &right);
+  cjd_spline_bounds(p.y, radius, dst->height, &top, &bottom);
+  uint64_t area = (uint64_t)(right - left) * (bottom - top);
+  if (area > dst->budget) {
+    return -2;
+  }
+  dst->budget -= area;
+  const float inv_sigma = 1.0f / sigma;
+  const float spread = 0.3535533905932738f;
+  for (uint32_t y = top; y < bottom; y++) {
+    const float dy = y - p.y;
+    for (uint32_t x = left; x < right; x++) {
+      const float dx = x - p.x;
+      const float half_dist = 0.5f * sqrtf(dx * dx + dy * dy);
+      const float e = erff((half_dist + spread) * inv_sigma) - erff((half_dist - spread) * inv_sigma);
+      const float weight = (0.25f * sigma * length) * (e * e);
+      const size_t pos = (size_t)y * dst->stride + x;
+      for (int c = 0; c < 3; c++) {
+        dst->planes[c][pos] += value[c] * weight;
+      }
+    }
+  }
+  return 0;
+}
+
+/* The first pass supplies the arc length for the DCT interpolation in the second. */
+static int cjd_spline_walk(cjd_spline_render *dst, const cjd_spline_point *line, size_t count,
+                           float *arc_length, int draw)
+{
+  cjd_spline_point current = line[0], previous = current;
+  size_t next = 1;
+  uint64_t samples = 0;
+  float partial = 0;
+  if (draw && cjd_spline_splat(dst, current, 0, 1)) {
+    return -2;
+  }
+  while (next < count) {
+    const float dx = line[next].x - previous.x, dy = line[next].y - previous.y;
+    const float length = sqrtf(dx * dx + dy * dy);
+    if (partial + length < 1.0f) {
+      partial += length;
+      previous = line[next++];
+      continue;
+    }
+    cjd_spline_point point = cjd_spline_lerp(previous, line[next], (1.0f - partial) / length);
+    if (point.x == current.x && point.y == current.y) {
+      return -2;
+    }
+    samples++;
+    current = previous = point;
+    if (draw) {
+      if (cjd_spline_splat(dst, current, fminf(1.0f, (float)samples / *arc_length), 1)) {
+        return -2;
+      }
+    } else {
+      if (!dst->budget) {
+        return -2;
+      }
+      dst->budget--;
+    }
+    partial = 0;
+  }
+  if (draw) {
+    return cjd_spline_splat(dst, previous, fminf(1.0f, ((float)samples + 1.0f) / *arc_length), partial);
+  }
+  *arc_length = (float)samples + partial;
+  return 0;
+}
+
+static int cjd_draw_splines(const cjd_splines *splines, float *const pl[3], uint32_t stride,
+                            uint32_t width, uint32_t height, float ytox, float ytob)
+{
+  if (!splines->count) {
+    return 0;
+  }
+  if (!isfinite(ytox) || !isfinite(ytob) || !width || !height) {
+    return -2;
+  }
+  const uint64_t pixels = (uint64_t)width * height;
+  /* Limit the number of arc samples and the total number of splatted pixels. */
+  const uint64_t area_cap = UINT64_C(1) << 42;
+  const uint64_t area_limit = pixels < (area_cap >> 10) ? (pixels << 10) + (UINT64_C(1) << 32) : area_cap;
+  cjd_spline_render dst = {pl, stride, width, height, {{0}}, area_limit < area_cap ? area_limit : area_cap};
+  const int32_t q = splines->quantization;
+  const float inv_quant = q >= 0 ? 1.0f / (1.0f + 0.125f * q) : 1.0f - 0.125f * q;
+  static const float weights[4] = {0.0042f, 0.075f, 0.07f, 0.3333f};
+  for (uint32_t k = 0; k < splines->count; k++) {
+    const cjd_spline *s = &splines->curves[k];
+    if (s->count == 1) {
+      continue;
+    }
+    if (s->manhattan > dst.budget) {
+      return -2;
+    }
+    for (int c = 0; c < 4; c++) {
+      for (int i = 0; i < 32; i++) {
+        dst.dct[c][i] = (float)s->coefficients[c][i] * (weights[c] * inv_quant) * (i ? 1.4142135623730950f : 1.0f);
+      }
+    }
+    for (int i = 0; i < 32; i++) {
+      dst.dct[0][i] += ytox * dst.dct[1][i];
+      dst.dct[2][i] += ytob * dst.dct[1][i];
+    }
+    const size_t count = 16 * (size_t)(s->count - 1) + 1;
+    cjd_spline_point *line = (cjd_spline_point *)malloc(count * sizeof(*line));
+    if (!line) {
+      return -5;
+    }
+    cjd_spline_polyline(s, line);
+    float arc_length = 0;
+    int rc = cjd_spline_walk(&dst, line, count, &arc_length, 0);
+    if (!rc && arc_length > 0) {
+      rc = cjd_spline_walk(&dst, line, count, &arc_length, 1);
+    }
+    free(line);
+    if (rc) {
+      return rc;
+    }
+  }
+  return 0;
+}
+
+static void cjd_xyb_to_srgb(float x, float y, float b, float bias_root, int gray, float rgb[3])
+{
+  static const float inv[3][3] = {
+    {11.031566901960783f, -9.866943921568629f, -0.16462299647058826f},
+    {-3.254147380392157f, 4.418770392156863f, -0.16462299647058826f},
+    {-3.6588512862745097f, 2.7129230470588235f, 1.9459282392156863f}
+  };
+  const float bias = 0.0037930732552754493f;
+  float l = y + x + bias_root, m = y - x + bias_root, s = b + bias_root;
+  l = l * l * l - bias;
+  m = m * m * m - bias;
+  s = s * s * s - bias;
+  float linear[3];
+  for (int k = 0; k < 3; k++) {
+    linear[k] = inv[k][0] * l + inv[k][1] * m + inv[k][2] * s;
+  }
+  if (gray) {
+    linear[0] = linear[1] = linear[2] = 0.2126f * linear[0] + 0.7152f * linear[1] + 0.0722f * linear[2];
+  }
+  for (int k = 0; k < 3; k++) {
+    float o = fabsf(linear[k]);
+    o = o <= 0.0031308f ? o * 12.92f : 1.055f * powf(o, 1.0f / 2.4f) - 0.055f;
+    rgb[k] = copysignf(o, linear[k]);
+  }
+}
+
+static uint8_t cjd_unit8(float value)
+{
+  return (uint8_t)(fminf(1.f, fmaxf(0.f, value)) * 255.f + 0.5f);
+}
+
+static void cjd_xyb_to_rgb8(float x, float y, float b, float bias_root, int gray, uint8_t rgb[3])
+{
+  float samples[3];
+  cjd_xyb_to_srgb(x, y, b, bias_root, gray, samples);
+  for (unsigned c = 0; c < 3; c++) rgb[c] = cjd_unit8(samples[c]);
+}
+
+static int cjd_composite_frame(const cjd_frame *f, const cjd_meta *m, cjd_refs *refs,
+                               const cjd_clist *layer, const cjd_chan *alpha_plane, uint32_t max,
+                               float *const xyb[3], uint32_t stride, int save, uint8_t **out);
+
+static int cjd_vd_frame(const uint8_t *cs, const uint64_t *soff, const uint32_t *ssz, const cjd_frame *f, const cjd_meta *m,
+                        cjd_br *g0, uint8_t **out, cjd_refs *R, int composite, int save)
+{
+  uint8_t *rgba = *out;
+  static const uint32_t gsq[4][2] = {{11, 1}, {11, 2049}, {12, 4097}, {16, 8193}};
+  static const uint32_t qlq[4][2] = {{0, 16}, {5, 1}, {8, 1}, {16, 1}};
+  static const uint32_t cfq[4][2] = {{0, 84}, {0, 256}, {8, 2}, {16, 258}};
+  static const uint32_t nbq[4][2] = {{0, 0}, {0, 1}, {4, 2}, {8, 18}};
+  static const uint32_t uoq[4][2] = {{0, 0x5F}, {0, 0x13}, {0, 0}, {13, 0}};
+  int rc = -3;
+  cjd_vd v;
+  memset(&v, 0, sizeof v);
+  cjd_tree gt;
+  cjd_ec gec, hecs[11], *hec = &hecs[0];
+  memset(&gt, 0, sizeof gt);
+  memset(&gec, 0, sizeof gec);
+  memset(hecs, 0, sizeof hecs);
+  float *pl[3] = {NULL, NULL, NULL};
+  cjd_vd_secs ss = {cs, soff, ssz, f->nsections == 1, g0, {0, 0, 0, 0}};
+  cjd_patch *patches = NULL;
+  cjd_splines splines = {0};
+  uint8_t *cmap_heap = NULL;
+  cjd_clist *EL = NULL;
+  cjd_mod M;
+  memset(&M, 0, sizeof M);
+  uint32_t npatch = 0;
+  for (uint32_t i = 0; i < m->nec; i++) {
+    if (m->ec[i].dim_shift || f->ecup[i] > 1) {
+      return -3;
+    }
+  }
+  if ((f->flags & ~(0xA3u | CJD_FRAME_SPLINES)) || ((f->flags & 1u) && !m->xyb) || f->passes > 11 || (f->upsampling != 1 && (f->ycc || m->nec || (f->flags & 2u) || f->type != 0 || !m->xyb)) || (f->passes > 1 && (m->nec || f->hs[0] | f->hs[1] | f->hs[2] | f->vs[0] | f->vs[1] | f->vs[2])) || (f->have_crop && f->type != 2 && !composite) ||
+      (!f->is_last && f->type != 2 && f->type != 1 && !m->animation) || (f->type == 2 && !f->save_bct && !composite)) {
+    return -3;
+  }
+  const uint32_t lwid = (f->width + f->upsampling - 1) / f->upsampling, lhei = (f->height + f->upsampling - 1) / f->upsampling;
+  v.W8 = (lwid + 7) / 8;
+  v.H8 = (lhei + 7) / 8;
+  {
+    /* subsampled chroma: the block grid is padded to whole chroma blocks */
+    uint32_t mh = f->hs[0] | f->hs[1] | f->hs[2] ? 1u : 0u, mv = f->vs[0] | f->vs[1] | f->vs[2] ? 1u : 0u;
+    v.W8 = ((v.W8 + (1u << mh) - 1) >> mh) << mh;
+    v.H8 = ((v.H8 + (1u << mv) - 1) >> mv) << mv;
+  }
+  v.PW = v.W8 * 8;
+  v.PH = v.H8 * 8;
+  uint32_t gdim = 256, nxg = (lwid + gdim - 1) / gdim, nyg = (lhei + gdim - 1) / gdim;
+  v.ng = nxg * nyg;
+  uint32_t lgx = (v.W8 + 255) / 256, lgy = (v.H8 + 255) / 256;
+  v.ndcg = lgx * lgy;
+  size_t ncell = (size_t)v.W8 * v.H8;
+  v.tw = (v.W8 + 7) / 8;
+  v.th = (v.H8 + 7) / 8;
+  v.stype = (uint8_t *)malloc(ncell);
+  v.squant = (int32_t *)calloc(ncell, 4);
+  v.qcell = (int32_t *)calloc(ncell, 4);
+  v.sharp = (int32_t *)calloc(ncell, 4);
+  v.ytox = (int32_t *)calloc((size_t)v.tw * v.th, 4);
+  v.ytob = (int32_t *)calloc((size_t)v.tw * v.th, 4);
+  for (int c = 0; c < 3; c++) {
+    v.lfq[c] = (int32_t *)calloc(ncell, 4);
+    v.dc[c] = (float *)calloc(ncell, 4);
+    pl[c] = (float *)calloc((size_t)v.PW * v.PH, 4);
+  }
+  if (!v.stype || !v.squant || !v.qcell || !v.sharp || !v.ytox || !v.ytob || !pl[0] || !pl[1] || !pl[2] || !v.lfq[2] || !v.dc[2]) {
+    rc = -5;
+    goto out;
+  }
+  memset(v.stype, 0xFF, ncell);
+  /* ---- LfGlobal ---- */
+  cjd_br *g = cjd_vd_sec(&ss, 0);
+  if (f->flags & 2u) {
+    rc = cjd_vd_read_patches(g, m->nec, &patches, &npatch);
+    if (rc) {
+      goto out;
+    }
+  }
+  if (f->flags & CJD_FRAME_SPLINES) {
+    rc = cjd_read_splines(g, (uint64_t)lwid * lhei, &splines);
+    if (rc) {
+      goto out;
+    }
+  }
+  float grain[8];
+  unsigned grain_present = (f->flags & 1u) ? cjd_read_grain(g, grain) : 0;
+  float mx = 1.0f / 32, my = 1.0f / 4, mb = 1.0f / 2;
+  if (!cjd_bool(g)) {
+    mx = cjd_f16(cjd_u(g, 16));
+    my = cjd_f16(cjd_u(g, 16));
+    mb = cjd_f16(cjd_u(g, 16));
+  }
+  uint32_t gscale = cjd_u32(g, gsq), qlf = cjd_u32(g, qlq);
+  uint8_t cmap_def[39];
+  uint8_t *cmap = cmap_def;
+  memcpy(cmap_def, cjd_vd_default_ctxmap, 39);
+  uint32_t nbc = 15;
+  int32_t lft[3][16];
+  uint32_t nlft[3] = {0, 0, 0}, qfth[16], nqf = 0, ndcctx = 1;
+  if (!cjd_bool(g)) {
+    static const uint32_t dct[4][2] = {{4, 0}, {8, 16}, {16, 272}, {32, 65808}};
+    static const uint32_t qft[4][2] = {{2, 0}, {3, 4}, {5, 12}, {8, 44}};
+    for (int j = 0; j < 3; j++) {
+      nlft[j] = cjd_u(g, 4);
+      for (uint32_t i = 0; i < nlft[j]; i++) {
+        lft[j][i] = cjd_unpack_signed(cjd_u32(g, dct));
+      }
+      ndcctx *= nlft[j] + 1;
+    }
+    nqf = cjd_u(g, 4);
+    for (uint32_t i = 0; i < nqf; i++) {
+      qfth[i] = cjd_u32(g, qft) + 1;
+    }
+    uint32_t nmap = 39 * (nqf + 1) * ndcctx;
+    if (g->err || nmap > (1u << 16)) {
+      rc = -2;
+      goto out;
+    }
+    cmap_heap = (uint8_t *)malloc(nmap);
+    if (!cmap_heap) {
+      rc = -5;
+      goto out;
+    }
+    cmap = cmap_heap;
+    rc = cjd_context_map(g, cmap, nmap);
+    if (rc) {
+      goto out;
+    }
+    if (CJD_ENV("CJD_DBGCM")) {
+      fprintf(stderr, "ctxmap nlft=%u,%u,%u nqf=%u\n", nlft[0], nlft[1], nlft[2], nqf);
+    }
+    nbc = 0;
+    for (uint32_t i = 0; i < nmap; i++) {
+      if (cmap[i] + 1u > nbc) {
+        nbc = cmap[i] + 1u;
+      }
+    }
+  }
+  float colour_factor = 84.0f, base_x = 0.0f, base_b = 1.0f, lfx = 0.0f, lfb = 0.0f;
+  if (!cjd_bool(g)) {
+    colour_factor = (float)cjd_u32(g, cfq);
+    base_x = cjd_f16(cjd_u(g, 16));
+    base_b = cjd_f16(cjd_u(g, 16));
+    lfx = (float)(int8_t)cjd_u(g, 8);
+    lfb = (float)(int8_t)cjd_u(g, 8);
+  }
+  if (CJD_ENV("CJD_DBGQ")) {
+    fprintf(stderr, "cfl factor=%g base_x=%g base_b=%g lfx=%g lfb=%g\n", colour_factor, base_x, base_b, lfx, lfb);
+  }
+  if (f->ycc) { /* LF chroma-from-luma is not applied to YCbCr frames */
+    lfx = lfb = 0.0f;
+  }
+  cjd_tree *gtp = &gt;
+  cjd_ec *gecp = &gec;
+  if (m->nec) {
+    /* GlobalModular carries the extra channels (alpha etc.) */
+    EL = (cjd_clist *)calloc(1, sizeof(cjd_clist));
+    if (!EL) {
+      rc = -5;
+      goto out;
+    }
+    EL->n = m->nec;
+    for (uint32_t i = 0; i < m->nec; i++) {
+      EL->c[i].w = f->width;
+      EL->c[i].h = f->height;
+    }
+    cjd_mod_init(&M, EL, 256);
+    rc = cjd_mod_global(&M, g, f);
+    if (rc) {
+      goto out;
+    }
+    gtp = &M.gtree;
+    gecp = &M.gec;
+  } else if (cjd_bool(g)) { /* global modular: has_tree */
+    rc = cjd_tree_read(g, &gt, 1u << 22);
+    if (!rc) {
+      rc = cjd_ec_read(g, &gec, gt.leaves);
+    }
+    if (rc) {
+      goto out;
+    }
+  }
+  if (g->err) {
+    rc = -2;
+    goto out;
+  }
+  if (f->nsections == 1) {
+    /* single section: keep reading sequentially */
+  }
+  cjd_wp wp = {16, 10, {7, 7, 7, 0, 0}, {13, 12, 12, 12}};
+  cjd_mshared glob = {gtp, gecp, &wp, 0, {0}, {0}};
+  float inv_gs = 65536.0f / (float)gscale;
+  /* ---- LfGroups ---- */
+  for (uint32_t lg = 0; lg < v.ndcg; lg++) {
+    uint32_t lx = lg % lgx, ly = lg / lgx, x0 = lx * 256, y0 = ly * 256;
+    uint32_t lw = v.W8 - x0 < 256 ? v.W8 - x0 : 256, lh = v.H8 - y0 < 256 ? v.H8 - y0 : 256;
+    g = cjd_vd_sec(&ss, 1 + lg);
+    int use_lf = (f->flags & 0x20u) != 0;
+    uint32_t ep = use_lf ? 0 : cjd_u(g, 2);
+    cjd_mshared sh;
+    cjd_tree lt;
+    cjd_ec le;
+    cjd_wp w2;
+    memset(&lt, 0, sizeof lt);
+    memset(&le, 0, sizeof le);
+    if (!use_lf) {
+      rc = cjd_group_header(g, &glob, &sh, &lt, &le, &w2);
+      if (!rc && sh.nrct) {
+        rc = -3;
+      }
+    }
+    cjd_chan ch[3];
+    memset(ch, 0, sizeof ch);
+    uint32_t lcw[3], lch[3];
+    for (int c = 0; c < 3 && !rc; c++) {
+      /* chroma-subsampled JPEG frames carry a smaller LF image for the subsampled channels */
+      int xc = c == 0 ? 1 : c == 1 ? 0 : 2; /* coded channel c holds Y, X, B => frame channel xc */
+      lcw[c] = (lw + (1u << f->hs[xc]) - 1) >> f->hs[xc];
+      lch[c] = (lh + (1u << f->vs[xc]) - 1) >> f->vs[xc];
+      ch[c].w = lcw[c];
+      ch[c].h = lch[c];
+      ch[c].hs = ch[c].vs = 3;
+      rc = cjd_alloc_chan(&ch[c]);
+    }
+    if (!rc && !use_lf) {
+      uint32_t ids[3] = {0, 1, 2};
+      rc = cjd_run_channels(g, &sh, ch, ids, 3, 1 + lg, lw);
+    }
+    if (!rc && !use_lf) {
+      for (int c = 0; c < 3; c++) {
+        int xc = c == 0 ? 1 : c == 1 ? 0 : 2;
+        uint32_t ox = x0 >> f->hs[xc], oy = y0 >> f->vs[xc];
+        for (uint32_t y = 0; y < lch[c]; y++) {
+          for (uint32_t x = 0; x < lcw[c]; x++) {
+            v.lfq[c][(size_t)(oy + y) * v.W8 + ox + x] = ch[c].d[(size_t)y * lcw[c] + x];
+          }
+        }
+      }
+    }
+    for (int c = 0; c < 3; c++) {
+      free(ch[c].d);
+    }
+    cjd_tree_free(&lt);
+    cjd_ec_free(&le);
+    if (rc) {
+      goto out;
+    }
+    v.ep = ep;
+    /* HF metadata */
+    uint32_t nb = cjd_u(g, cjd_ceil_log2(lw * lh)) + 1;
+    memset(&lt, 0, sizeof lt);
+    memset(&le, 0, sizeof le);
+    rc = cjd_group_header(g, &glob, &sh, &lt, &le, &w2);
+    if (!rc && sh.nrct) {
+      rc = -3;
+    }
+    cjd_chan mc[4];
+    memset(mc, 0, sizeof mc);
+    uint32_t ctw = (lw + 7) / 8, cth = (lh + 7) / 8;
+    uint32_t mw[4] = {ctw, ctw, nb, lw}, mh[4] = {cth, cth, 2, lh};
+    for (int c = 0; c < 4 && !rc; c++) {
+      mc[c].w = mw[c];
+      mc[c].h = mh[c];
+      rc = cjd_alloc_chan(&mc[c]);
+    }
+    if (!rc) {
+      uint32_t ids[4] = {0, 1, 2, 3};
+      rc = cjd_run_channels(g, &sh, mc, ids, 4, 1 + 2 * v.ndcg + lg, lw);
+    }
+    if (!rc) {
+      for (uint32_t y = 0; y < cth; y++) {
+        for (uint32_t x = 0; x < ctw; x++) {
+          size_t di = (size_t)((y0 / 8) + y) * v.tw + (x0 / 8) + x;
+          v.ytox[di] = mc[0].d[(size_t)y * ctw + x];
+          v.ytob[di] = mc[1].d[(size_t)y * ctw + x];
+        }
+      }
+      for (uint32_t y = 0; y < lh; y++) {
+        for (uint32_t x = 0; x < lw; x++) {
+          v.sharp[(size_t)(y0 + y) * v.W8 + x0 + x] = mc[3].d[(size_t)y * lw + x];
+        }
+      }
+      uint32_t bi = 0;
+      for (uint32_t y = 0; y < lh && !rc; y++) {
+        for (uint32_t x = 0; x < lw && !rc; x++) {
+          size_t ci = (size_t)(y0 + y) * v.W8 + x0 + x;
+          if (v.stype[ci] != 0xFF) {
+            continue;
+          }
+          if (bi >= nb) {
+            rc = -2;
+            break;
+          }
+          uint32_t t = (uint32_t)mc[2].d[bi];
+          if (t > 26) {
+            rc = -2;
+            break;
+          }
+          if (CJD_ENV("CJD_DBG")) fprintf(stderr, "blk %u,%u type %u q %d\n", x0 + x, y0 + y, t, mc[2].d[nb + bi] + 1);
+          v.stype[ci] = (uint8_t)t;
+          v.squant[ci] = mc[2].d[nb + bi] + 1;
+          for (uint32_t yy = 0; yy < cjd_vd_cby[t]; yy++) {
+            for (uint32_t xx = 0; xx < cjd_vd_cbx[t]; xx++) {
+              if (x + xx >= lw || y + yy >= lh) {
+                rc = -2;
+                break;
+              }
+              v.qcell[(size_t)(y0 + y + yy) * v.W8 + x0 + x + xx] = v.squant[ci];
+              if (xx || yy) {
+                v.stype[(size_t)(y0 + y + yy) * v.W8 + x0 + x + xx] = 0xFE;
+              }
+            }
+          }
+          bi++;
+        }
+      }
+    }
+    for (int c = 0; c < 4; c++) {
+      free(mc[c].d);
+    }
+    cjd_tree_free(&lt);
+    cjd_ec_free(&le);
+    if (rc) {
+      goto out;
+    }
+    if (f->nsections == 1 && lg + 1 < v.ndcg) {
+      cjd_align(g);
+    }
+  }
+  /* ---- dequantize the LF image ---- */
+  float dstep[3];
+  {
+    float dcm[3] = {mx, my, mb};
+    for (int c = 0; c < 3; c++) {
+      dstep[c] = dcm[c] * inv_gs / (float)qlf / 128.0f; /* LF step without the extra precision bits */
+    }
+    int src[3] = {1, 0, 2}; /* X <- decoded channel 1, Y <- 0, B <- 2 */
+    for (size_t i = 0; i < ncell; i++) {
+      float y = (float)v.lfq[0][i] * dcm[1] * inv_gs / (float)qlf / (float)(128u << v.ep);
+      float x = (float)v.lfq[1][i] * dcm[0] * inv_gs / (float)qlf / (float)(128u << v.ep);
+      float b = (float)v.lfq[2][i] * dcm[2] * inv_gs / (float)qlf / (float)(128u << v.ep);
+      v.dc[1][i] = y;
+      v.dc[0][i] = x + (base_x + lfx / colour_factor) * y;
+      v.dc[2][i] = b + (base_b + lfb / colour_factor) * y;
+    }
+    (void)src;
+    if (f->flags & 0x20u) { /* LF image comes from a preceding LF frame */
+      if (!R || !R->lf[2]) {
+        rc = -3;
+        goto out;
+      }
+      for (uint32_t y = 0; y < v.H8; y++) {
+        uint32_t sy = y < R->lfh ? y : R->lfh - 1;
+        for (uint32_t x = 0; x < v.W8; x++) {
+          uint32_t sx = x < R->lfw ? x : R->lfw - 1;
+          for (int c = 0; c < 3; c++) {
+            v.dc[c][(size_t)y * v.W8 + x] = R->lf[c][(size_t)sy * R->lfw + sx];
+          }
+        }
+      }
+    }
+  }
+  if (!(f->flags & 0x80u)) {
+    rc = cjd_vd_smooth_dc(&v, dstep);
+    if (rc) {
+      goto out;
+    }
+  }
+  /* ---- HfGlobal ---- */
+  g = cjd_vd_sec(&ss, 1 + v.ndcg);
+  if (!cjd_bool(g)) { /* custom dequantization matrices: only the raw DCT8 table is supported */
+    for (int qi = 0; qi < 17; qi++) {
+      uint32_t md = cjd_u(g, 3);
+      if (md == 0) {
+        continue;
+      }
+      if (md == 6) {
+        uint32_t nb = cjd_u(g, 4) + 1;
+        if (nb > 8) {
+          rc = -3;
+          goto out;
+        }
+        for (int c = 0; c < 3; c++) {
+          for (uint32_t i = 0; i < nb; i++) {
+            v.cdct[qi][c][i] = cjd_f16(cjd_u(g, 16)) * (i == 0 ? CJD_DQ_B0 : 1.0f);
+          }
+        }
+        v.cnb[qi] = (uint8_t)nb;
+        continue;
+      }
+      if (md != 7 || qi != 0) {
+        rc = -3;
+        goto out;
+      }
+      float den = cjd_f16(cjd_u(g, 16));
+      cjd_mshared sh;
+      cjd_tree lt;
+      cjd_ec le;
+      cjd_wp w2;
+      memset(&lt, 0, sizeof lt);
+      memset(&le, 0, sizeof le);
+      rc = cjd_group_header(g, &glob, &sh, &lt, &le, &w2);
+      cjd_chan qc[3];
+      memset(qc, 0, sizeof qc);
+      for (int c = 0; c < 3 && !rc; c++) {
+        qc[c].w = qc[c].h = 8;
+        rc = cjd_alloc_chan(&qc[c]);
+      }
+      if (!rc) {
+        uint32_t ids[3] = {0, 1, 2};
+        rc = cjd_run_channels(g, &sh, qc, ids, 3, 1 + 3 * v.ndcg, 8);
+        rc = rc ? rc : cjd_group_inv(&sh, qc, 3);
+      }
+      if (!rc) {
+        /* channel order in the table is X, Y, B */
+        for (int c = 0; c < 3; c++) {
+          for (int i = 0; i < 64; i++) {
+            v.rawdq[c][(i & 7) * 8 + (i >> 3)] = (float)qc[c].d[i] * den;
+          }
+        }
+        v.have_raw = 1;
+        if (CJD_ENV("CJD_DBGQ")) {
+          for (int c = 0; c < 3; c++) {
+            fprintf(stderr, "raw[%d]:", c);
+            for (int i = 0; i < 64; i++) {
+              fprintf(stderr, " %d", qc[c].d[i]);
+            }
+            fprintf(stderr, "\n");
+          }
+        }
+      }
+      for (int c = 0; c < 3; c++) {
+        free(qc[c].d);
+      }
+      cjd_tree_free(&lt);
+      cjd_ec_free(&le);
+      if (rc) {
+        goto out;
+      }
+    }
+  }
+  {
+    unsigned pb = cjd_ceil_log2(v.ng);
+    uint32_t npre = cjd_u(g, pb) + 1;
+    if (npre != 1) {
+      rc = -3;
+      goto out;
+    }
+    for (uint32_t pp = 0; pp < f->passes; pp++) {
+      v.cur_pass = pp;
+      uint32_t used = cjd_u32(g, uoq);
+      if (used) {
+        rc = cjd_vd_read_orders(&v, g, used);
+        if (rc) {
+          goto out;
+        }
+      }
+      rc = cjd_ec_read(g, &hecs[pp], nbc * 495);
+      if (rc) {
+        goto out;
+      }
+    }
+  }
+  (void)nbq;
+  /* ---- pass groups ---- */
+  {
+    cjd_ecrt rt;
+    memset(&rt, 0, sizeof rt);
+    int32_t *nzmap[3];
+    for (int c = 0; c < 3; c++) {
+      nzmap[c] = (int32_t *)calloc(ncell, 4);
+    }
+    int32_t *qb[3] = {NULL, NULL, NULL};
+    for (int c = 0; c < 3; c++) {
+      qb[c] = (int32_t *)malloc(sizeof(int32_t) * 65536);
+    }
+    if (!nzmap[0] || !nzmap[1] || !nzmap[2] || !qb[0] || !qb[1] || !qb[2]) {
+      rc = -5;
+    }
+    int32_t *acc[3] = {NULL, NULL, NULL};
+    size_t *aoff = NULL;
+    if (!rc && f->passes > 1) {
+      size_t tot = 0;
+      aoff = (size_t *)calloc(ncell, sizeof(size_t));
+      if (!aoff) {
+        rc = -5;
+      }
+      for (size_t q = 0; q < ncell && !rc; q++) {
+        if (v.stype[q] < 0xFE) {
+          aoff[q] = tot;
+          tot += (size_t)cjd_vd_cbx[v.stype[q]] * cjd_vd_cby[v.stype[q]] * 64;
+        }
+      }
+      for (int c = 0; c < 3 && !rc; c++) {
+        acc[c] = (int32_t *)calloc(tot ? tot : 1, 4);
+        if (!acc[c]) {
+          rc = -5;
+        }
+      }
+    }
+    for (uint32_t pgi = 0; pgi < v.ng * f->passes && !rc; pgi++) {
+      uint32_t gi = pgi % v.ng, pp = pgi / v.ng;
+      uint32_t gxi = gi % nxg, gyi = gi / nxg;
+      v.cur_pass = pp;
+      hec = &hecs[pp];
+      g = cjd_vd_sec(&ss, 2 + v.ndcg + pgi);
+      if (!ss.single) {
+        memset(&rt, 0, sizeof rt);
+      }
+      uint32_t bx0 = gxi * 32, by0 = gyi * 32, bx1 = bx0 + 32 < v.W8 ? bx0 + 32 : v.W8, by1 = by0 + 32 < v.H8 ? by0 + 32 : v.H8;
+      for (uint32_t by = by0; by < by1 && !rc; by++) {
+        for (uint32_t bx = bx0; bx < bx1 && !rc; bx++) {
+          size_t ci = (size_t)by * v.W8 + bx;
+          uint32_t t = v.stype[ci];
+          if (t == 0xFE) {
+            continue;
+          }
+          if (t == 0xFF) {
+            rc = -2;
+            break;
+          }
+          uint32_t cbx = cjd_vd_cbx[t], cby = cjd_vd_cby[t], cov = cbx * cby, lg2 = 0, ord = cjd_vd_order_of[t];
+          while ((1u << lg2) < cov) {
+            lg2++;
+          }
+          uint32_t size = cov * 64;
+          static const int corder[3] = {1, 0, 2};
+          for (int ci2 = 0; ci2 < 3 && !rc; ci2++) {
+            int c = corder[ci2], cc = c < 2 ? c ^ 1 : 2;
+            uint32_t hsc = f->hs[c], vsc = f->vs[c];
+            if ((hsc | vsc) && (t != 0 || ((bx & ((1u << hsc) - 1)) | (by & ((1u << vsc) - 1))))) {
+              if (t != 0) {
+                rc = -3; /* subsampled JPEG frames use DCT8 only */
+              }
+              continue; /* chroma block not on this channel's grid */
+            }
+            uint32_t sx = bx >> hsc, sy = by >> vsc, sx0 = bx0 >> hsc, sy0 = by0 >> vsc;
+            uint32_t bctx;
+            if (!cmap_heap) {
+              bctx = cmap[cc * 13 + ord];
+            } else {
+              uint32_t qi = 0, di = 0;
+              for (uint32_t k = 0; k < nqf; k++) {
+                qi += (uint32_t)v.squant[ci] > qfth[k];
+              }
+              for (int k = 0; k < 3; k++) {
+                static const int dco[3] = {0, 2, 1}; /* X, B, Y */
+                int d = dco[k];
+                uint32_t ix = 0;
+                for (uint32_t q = 0; q < nlft[d]; q++) {
+                  ix += v.lfq[d][ci] > lft[d][q];
+                }
+                di = di * (nlft[d] + 1) + ix;
+              }
+              bctx = cmap[(((uint32_t)cc * 13 + ord) * (nqf + 1) + qi) * ndcctx + di];
+            }
+            int has_t = sy > sy0, has_l = sx > sx0;
+            size_t nci = (size_t)sy * v.W8 + sx;
+            int32_t tv = has_t ? nzmap[c][nci - v.W8] : 0, lv = has_l ? nzmap[c][nci - 1] : 0, pred;
+            if (!has_t && !has_l) {
+              pred = 32;
+            } else if (!has_t) {
+              pred = lv;
+            } else if (!has_l) {
+              pred = tv;
+            } else {
+              pred = (tv + lv + 1) >> 1;
+            }
+            uint32_t cxn = pred < 8 ? (uint32_t)pred : pred < 64 ? 4 + (uint32_t)pred / 2 : 36;
+            uint32_t nzeros = cjd_ec_symbol(hec, &rt, g, cxn * nbc + bctx);
+            if (nzeros > size - cov || g->err) {
+              rc = -2;
+              break;
+            }
+            for (uint32_t yy = 0; yy < cby; yy++) {
+              for (uint32_t xx = 0; xx < cbx; xx++) {
+                if (sx + xx < v.W8 && sy + yy < v.H8) {
+                  nzmap[c][(size_t)(sy + yy) * v.W8 + sx + xx] = (int32_t)((nzeros + cov - 1) >> lg2);
+                }
+              }
+            }
+            const uint32_t *op;
+            rc = cjd_vd_order_for(&v, (int)t, c, &op);
+            if (rc) {
+              break;
+            }
+            memset(qb[c], 0, sizeof(int32_t) * size);
+            uint32_t prev = nzeros > size / 16 ? 0 : 1, hoff = nbc * 37 + 458 * bctx, left = nzeros;
+            for (uint32_t k = cov; k < size && left; k++) {
+              uint32_t nl = (left + cov - 1) >> lg2, kk = k >> lg2;
+              uint32_t zc = ((uint32_t)cjd_vd_nzctx[nl > 33 ? 33 : nl] + cjd_vd_freqctx[kk]) * 2 + prev;
+              uint32_t u = cjd_ec_symbol(hec, &rt, g, hoff + zc);
+              if (g->err) {
+                rc = -2;
+                break;
+              }
+              qb[c][op[k]] = cjd_unpack_signed(u);
+              prev = u != 0;
+              left -= prev;
+            }
+            if (!rc && left) {
+              rc = -2;
+            }
+            if (!rc && f->passes > 1) {
+              int32_t *a = acc[c] + aoff[ci];
+              for (uint32_t i = 0; i < size; i++) {
+                a[i] += (int32_t)((uint32_t)qb[c][i] << f->shift[pp]);
+              }
+            }
+          }
+          if (!rc && f->passes > 1) {
+            if (pp + 1 < f->passes) {
+              continue;
+            }
+            uint32_t sz = cjd_vd_cbx[t] * cjd_vd_cby[t] * 64;
+            for (int c = 0; c < 3; c++) {
+              memcpy(qb[c], acc[c] + aoff[ci], sizeof(int32_t) * sz);
+            }
+          }
+          if (!rc) {
+            rc = cjd_vd_block(&v, f, (int)t, bx, by, v.squant[ci], qb, inv_gs, colour_factor, base_x, base_b, pl, v.PW);
+          }
+        }
+      }
+      if (!rc && m->nec && M.first_rem < EL->n) {
+        rc = cjd_mod_pass(&M, f, g, gi);
+      }
+    }
+    for (int c = 0; c < 3; c++) {
+      free(nzmap[c]);
+      free(qb[c]);
+      free(acc[c]);
+    }
+    free(aoff);
+    free(rt.win);
+    if (rc) {
+      goto out;
+    }
+  }
+  for (int c = 0; c < 3 && f->ycc; c++) {
+    if (f->hs[c] | f->vs[c]) {
+      rc = cjd_vd_chroma_up(pl[c], v.PW, f->width, f->height, f->hs[c], f->vs[c]);
+      if (rc) {
+        goto out;
+      }
+    }
+  }
+  /* ---- gaborish (3x3 smoothing, mirrored edges) ---- */
+  if (f->gab && !CJD_ENV("CJD_NOGAB")) {
+    int W = (int)lwid, H = (int)lhei;
+    float *t = (float *)malloc(sizeof(float) * (size_t)W * H);
+    if (!t) {
+      rc = -5;
+      goto out;
+    }
+    for (int c = 0; c < 3; c++) {
+      const float w1 = f->gab_w[2 * c], w2 = f->gab_w[2 * c + 1], nrm = 1.0f / (1.0f + 4.0f * w1 + 4.0f * w2);
+      for (int y = 0; y < H; y++) {
+        int ym = y ? y - 1 : 0, yp = y + 1 < H ? y + 1 : H - 1;
+        for (int x = 0; x < W; x++) {
+          int xm = x ? x - 1 : 0, xp = x + 1 < W ? x + 1 : W - 1;
+#define P(yy, xx) pl[c][(size_t)(yy) * v.PW + (xx)]
+          t[(size_t)y * W + x] = nrm * (P(y, x) + w1 * (P(ym, x) + P(yp, x) + P(y, xm) + P(y, xp)) +
+                                        w2 * (P(ym, xm) + P(ym, xp) + P(yp, xm) + P(yp, xp)));
+#undef P
+        }
+      }
+      for (int y = 0; y < H; y++) {
+        memcpy(&pl[c][(size_t)y * v.PW], &t[(size_t)y * W], sizeof(float) * W);
+      }
+    }
+    free(t);
+  }
+  /* ---- edge-preserving filter ---- */
+  if (f->epf && !CJD_ENV("CJD_NOEPF")) {
+    float *ig = (float *)malloc(sizeof(float) * ncell);
+    if (!ig) {
+      rc = -5;
+      goto out;
+    }
+    float sq = f->epf_qm * 0.61967f * inv_gs;
+    for (size_t i = 0; i < ncell; i++) {
+      int sh = v.sharp[i] < 0 ? 0 : v.sharp[i] > 7 ? 7 : v.sharp[i];
+      float sig = sq / (float)v.qcell[i] * f->epf_sharp[sh];
+      ig[i] = sig > 0.0f ? fminf(-1e-4f, -1.1715728752538099f / sig) : 0.0f;
+    }
+    rc = cjd_vd_epf(pl, v.PW, lwid, lhei, v.W8, ig, f);
+    free(ig);
+    if (rc) {
+      goto out;
+    }
+  }
+  if (npatch) {
+    rc = cjd_vd_apply_patches(pl, v.PW, f->width, f->height, R, patches, npatch);
+    if (rc) {
+      goto out;
+    }
+  }
+  rc = cjd_draw_splines(&splines, pl, v.PW, lwid, lhei, base_x, base_b);
+  if (rc) {
+    goto out;
+  }
+  if (f->upsampling > 1) {
+    for (int c = 0; c < 3 && !rc; c++) {
+      float *nu = (float *)malloc(sizeof(float) * (size_t)f->width * f->height);
+      if (!nu) {
+        rc = -5;
+        break;
+      }
+      rc = cjd_upsample(pl[c], v.PW, lwid, lhei, f->upsampling, nu, f->width, f->height);
+      if (rc) {
+        free(nu);
+        break;
+      }
+      free(pl[c]);
+      pl[c] = nu;
+    }
+    if (rc) {
+      goto out;
+    }
+    v.PW = f->width;
+    v.PH = f->height;
+  }
+  if (m->nec) {
+    if (M.first_rem < EL->n) {
+      /* LF-level modular channels are not supported */
+      for (uint32_t i = M.first_rem; i < EL->n; i++) {
+        if (EL->c[i].hs >= 3 && EL->c[i].vs >= 3) {
+          rc = -3;
+          goto out;
+        }
+      }
+    }
+    rc = cjd_mod_finish(&M, m->ec[0].bits);
+    if (rc) {
+      goto out;
+    }
+  }
+  if (grain_present) {
+    uint64_t seed = cjd_grain_frame_seed(R);
+    rc = cjd_apply_grain(pl, v.PW, f->width, f->height, gdim, seed, grain, base_x, base_b);
+    if (rc) {
+      goto out;
+    }
+  }
+  if (composite) {
+    const cjd_chan *alpha = EL && EL->n ? &EL->c[0] : NULL;
+    rc = cjd_composite_frame(f, m, R, NULL, alpha, 0, pl, v.PW, save, out);
+    goto out;
+  }
+  if (f->type == 2 || f->type == 1) { /* reference-only or LF frame: keep the XYB planes */
+    uint32_t slot = f->save_ref;
+    for (int c = 0; c < 3; c++) {
+      float **dstp = f->type == 1 ? &R->lf[c] : &R->pl[slot][c];
+      free(*dstp);
+      *dstp = (float *)malloc(sizeof(float) * (size_t)f->width * f->height);
+      if (!*dstp) {
+        rc = -5;
+        goto out;
+      }
+      for (uint32_t y = 0; y < f->height; y++) {
+        memcpy(&(*dstp)[(size_t)y * f->width], &pl[c][(size_t)y * v.PW], sizeof(float) * f->width);
+      }
+    }
+    if (f->type == 1) {
+      R->lfw = f->width;
+      R->lfh = f->height;
+    } else {
+      R->w[slot] = f->width;
+      R->h[slot] = f->height;
+    }
+    rc = 0;
+    goto out;
+  }
+  if (CJD_ENV("CJD_PLDUMP")) {
+    FILE *df = fopen(CJD_ENV("CJD_PLDUMP"), "wb");
+    int32_t hd[2] = {(int32_t)v.PW, (int32_t)v.PH};
+    fwrite(hd, 4, 2, df);
+    for (int c = 0; c < 3; c++) {
+      fwrite(pl[c], 4, (size_t)v.PW * v.PH, df);
+    }
+    fclose(df);
+  }
+  if (f->ycc) { /* YCbCr (JPEG transcode): channels are stored as Cb, Y, Cr */
+    for (uint32_t y = 0; y < f->height; y++) {
+      for (uint32_t x = 0; x < f->width; x++) {
+        size_t i = (size_t)y * v.PW + x;
+        int pm = CJD_ENV("CJD_PM") ? atoi(CJD_ENV("CJD_PM")) : 12;
+        float cb = pl[pm / 100 % 3][i], yy = pl[pm / 10 % 10 % 3][i] + 128.0f / 255.0f, cr = pl[pm % 10 % 3][i];
+        float o[3] = {yy + 1.402f * cr, yy - 0.344136f * cb - 0.714136f * cr, yy + 1.772f * cb};
+        for (int k = 0; k < 3; k++) {
+          float t = o[k] < 0 ? 0 : o[k] > 1 ? 1 : o[k];
+          rgba[((size_t)y * f->width + x) * 4 + k] = (uint8_t)(t * 255.0f + 0.5f);
+        }
+        rgba[((size_t)y * f->width + x) * 4 + 3] = 255;
+      }
+    }
+    rc = 0;
+    goto out;
+  }
+  /* ---- XYB -> sRGB ---- */
+  {
+    const float bias_root = cbrtf(0.0037930732552754493f);
+    for (uint32_t y = 0; y < f->height; y++) {
+      for (uint32_t x = 0; x < f->width; x++) {
+        size_t i = (size_t)y * v.PW + x;
+        cjd_xyb_to_rgb8(pl[0][i], pl[1][i], pl[2][i], bias_root, m->gray, rgba + ((size_t)y * f->width + x) * 4);
+        uint8_t a8 = 255;
+        if (m->nec && m->ec[0].type == 0 && EL->n) {
+          uint32_t ab = m->ec[0].bits;
+          int64_t av = EL->c[0].d[(size_t)y * f->width + x], amax = ab >= 31 ? 0x7fffffff : (1ll << ab) - 1;
+          av = av < 0 ? 0 : av > amax ? amax : av;
+          a8 = (uint8_t)((av * 255 + amax / 2) / amax);
+        }
+        rgba[((size_t)y * f->width + x) * 4 + 3] = a8;
+      }
+    }
+  }
+  rc = 0;
+out:
+  cjd_mod_free(&M);
+  if (EL) {
+    cjd_clist_free(EL);
+  }
+  free(EL);
+  free(cmap_heap);
+  free(patches);
+  cjd_splines_free(&splines);
+  cjd_vd_free(&v);
+  for (int c = 0; c < 3; c++) {
+    free(pl[c]);
+  }
+  cjd_tree_free(&gt);
+  cjd_ec_free(&gec);
+  for (int q = 0; q < 11; q++) {
+    cjd_ec_free(&hecs[q]);
+  }
+  return rc;
+}
+
+#endif /* CATS_JXL_VD_H */
+
+/* Expand Modular samples to the working color space before overlays and upsampling. */
+static int cjd_mod_render_planes(const cjd_frame *f, const cjd_meta *m, const cjd_clist *L, const float lfm[3],
+                                const cjd_splines *splines, uint32_t maxv, float *planes[3])
+{
+  const uint32_t w = L->c[0].w, h = L->c[0].h;
+  const float scale = 1.0f / maxv;
+  for (int c = 0; c < 3; c++) {
+    uint32_t input = m->xyb ? (c < 2 ? (uint32_t)(1 - c) : 2u) : m->gray ? 0u : (uint32_t)c;
+    const cjd_chan *ch = &L->c[input];
+    if (ch->w != w || ch->h != h) {
+      return -2;
+    }
+    planes[c] = (float *)malloc((size_t)w * h * sizeof(float));
+    if (!planes[c]) {
+      return -5;
+    }
+    const float factor = m->xyb ? lfm[c] / 128.0f : scale;
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+      planes[c][i] = (float)ch->d[i] * factor;
+      if (m->xyb && c == 2) {
+        planes[c][i] += planes[1][i];
+      }
+    }
+  }
+  int rc = cjd_draw_splines(splines, planes, w, w, h, 0.0f, 1.0f);
+  if (rc || f->upsampling == 1) {
+    return rc;
+  }
+  for (int c = 0; c < 3; c++) {
+    float *upsampled = (float *)malloc((size_t)f->width * f->height * sizeof(float));
+    if (!upsampled) {
+      return -5;
+    }
+    rc = cjd_upsample(planes[c], w, w, h, f->upsampling, upsampled, f->width, f->height);
+    if (rc) {
+      free(upsampled);
+      return rc;
+    }
+    free(planes[c]);
+    planes[c] = upsampled;
+  }
+  return 0;
+}
+
+/* Modular XYB frame (lossy Modular): scale the Y, X, B - Y channels and convert to sRGB */
+static int cjd_mod_xyb_rgb(uint8_t *px, const cjd_frame *f, const cjd_clist *L, const float lfm[3],
+                           const float *grain, uint64_t seed, float *const rendered[3], int gray)
+{
+  float *random = grain ? cjd_grain_alloc(f->width, f->height, f->group_dim, seed) : NULL;
+  if (grain && !random) {
+    return -5;
+  }
+  const float bias_root = cbrtf(0.0037930732552754493f);
+  for (size_t i = 0; i < (size_t)f->width * f->height; i++) {
+    float X, Y, B;
+    if (rendered[0]) {
+      X = rendered[0][i];
+      Y = rendered[1][i];
+      B = rendered[2][i];
+    } else {
+      Y = (float)L->c[0].d[i] * lfm[1] / 128.0f;
+      X = (float)L->c[1].d[i] * lfm[0] / 128.0f;
+      B = (float)L->c[2].d[i] * lfm[2] / 128.0f + Y;
+    }
+    if (random) {
+      uint32_t x = (uint32_t)(i % f->width), y = (uint32_t)(i / f->width);
+      cjd_grain_pixel(random, f->width, f->height, x, y, grain, 0.0f, 1.0f, &X, &Y, &B);
+    }
+    cjd_xyb_to_rgb8(X, Y, B, bias_root, gray, px + i * 4);
+  }
+  free(random);
+  return 0;
+}
+
+static int cjd_frame_uses_canvas(const cjd_frame *f, uint32_t nec)
+{
+  if (f->have_crop) return 1;
+  for (uint32_t c = 0; c <= nec; c++)
+    if (f->blend[c].mode != CJD_REPLACE) return 1;
+  return 0;
+}
+
+static float cjd_sample_unit(int32_t value, uint32_t max)
+{
+  if (value < 0) return 0.f;
+  if ((uint32_t)value >= max) return 1.f;
+  return (float)value / (float)max;
+}
+
+static float cjd_blend_channel(uint32_t mode, float fg, float bg, float alpha,
+                               float bg_weight, float combined_alpha, int premul)
+{
+  switch (mode) {
+    case CJD_ADD: return bg + fg;
+    case CJD_BLEND:
+      if (premul) return fg + bg * (1.f - alpha);
+      return combined_alpha > 0.f ? (fg * alpha + bg * bg_weight) / combined_alpha : 0.f;
+    case CJD_ALPHA_WEIGHTED_ADD: return bg + fg * alpha;
+    case CJD_MUL: return bg * fg;
+    default: return fg;
+  }
+}
+
+/* The canvas is in the original encoding. For XYB, transform to sRGB before
+ * blending. Keep reference samples in float, with quantization on output. */
+static int cjd_composite_frame(const cjd_frame *f, const cjd_meta *m, cjd_refs *refs,
+                               const cjd_clist *layer, const cjd_chan *alpha_plane, uint32_t max,
+                               float *const xyb[3], uint32_t stride, int save, uint8_t **out)
+{
+  const int alpha = m->nec == 1;
+  if (alpha && (!alpha_plane || !alpha_plane->d || alpha_plane->w != f->width ||
+                alpha_plane->h != f->height)) return -3;
+  if (!xyb) {
+    for (unsigned c = 0; c < (m->gray ? 1u : 3u); c++)
+      if (!layer->c[c].d || layer->c[c].w != f->width || layer->c[c].h != f->height) return -3;
+  }
+  const float bias_root = cbrtf(0.0037930732552754493f);
+  const uint32_t bits = alpha ? m->ec[0].bits : 0;
+  const uint32_t max_alpha = bits >= 31 ? 0x7fffffffu : (1u << bits) - 1;
+  const float *rgb_bg = refs->pixels[f->blend[0].source];
+  const float *alpha_bg = refs->pixels[f->blend[1].source];
+  const int premul = alpha && m->ec[0].alpha_assoc;
+  const uint64_t count = (uint64_t)m->xsize * m->ysize;
+  if (count > SIZE_MAX / (4u * sizeof(float))) return -5;
+  int partial = cjd_frame_is_partial(f, m);
+  unsigned unavailable = refs->unavailable_canvas;
+  if (((unavailable & (1u << f->blend[0].source)) && (partial || f->blend[0].mode)) ||
+      (alpha && (unavailable & (1u << f->blend[1].source)) && (partial || f->blend[1].mode)))
+    return -3;
+
+  float *saved = save ? (float *)malloc((size_t)count * 4 * sizeof(float)) : NULL;
+  uint8_t *rgba = (uint8_t *)malloc((size_t)count * 4);
+  if (!rgba || (save && !saved)) {
+    free(rgba);
+    free(saved);
+    return -5;
+  }
+  for (uint32_t y = 0; y < m->ysize; y++) {
+    int64_t ly = (int64_t)y - f->y0;
+    for (uint32_t x = 0; x < m->xsize; x++) {
+      size_t index = ((size_t)y * m->xsize + x) * 4;
+      float p[4] = {0.f, 0.f, 0.f, alpha ? 0.f : 1.f};
+      if (rgb_bg) memcpy(p, rgb_bg + index, 3 * sizeof(float));
+      if (alpha && alpha_bg) p[3] = alpha_bg[index + 3];
+      int64_t lx = (int64_t)x - f->x0;
+      if (lx >= 0 && lx < f->width && ly >= 0 && ly < f->height) {
+        size_t at = (size_t)ly * f->width + (size_t)lx;
+        float a = alpha ? cjd_sample_unit(alpha_plane->d[at], max_alpha) : 1.f;
+        float bg_weight = p[3] * (1.f - a);
+        float over = a + bg_weight;
+        uint32_t mode = f->blend[0].mode;
+        float fg[3];
+        if (xyb) {
+          size_t sample = (size_t)ly * stride + (size_t)lx;
+          cjd_xyb_to_srgb(xyb[0][sample], xyb[1][sample], xyb[2][sample], bias_root, m->gray, fg);
+        } else {
+          for (unsigned c = 0; c < 3; c++)
+            fg[c] = cjd_sample_unit(layer->c[m->gray ? 0 : c].d[at], max);
+        }
+        for (unsigned c = 0; c < 3; c++) {
+          float value = mode == CJD_MUL && f->blend[0].clamp ? fminf(1.f, fmaxf(0.f, fg[c])) : fg[c];
+          p[c] = cjd_blend_channel(mode, value, p[c], a, bg_weight, over, premul);
+        }
+        if (alpha) {
+          uint32_t am = f->blend[1].mode;
+          if (mode == CJD_BLEND || am == CJD_BLEND) p[3] = over;
+          else if (am != CJD_ALPHA_WEIGHTED_ADD)
+            p[3] = cjd_blend_channel(am, a, p[3], a, bg_weight, over, premul);
+        }
+      }
+      if (saved) memcpy(saved + index, p, sizeof p);
+      for (unsigned c = 0; c < 4; c++)
+        rgba[index + c] = cjd_unit8(p[c]);
+    }
+  }
+  if (saved) {
+    unsigned slot = f->save_ref;
+    free(refs->pixels[slot]);
+    refs->pixels[slot] = saved;
+    refs->unavailable_canvas &= ~(1u << slot);
+    for (unsigned c = 0; c < 3; c++) {
+      free(refs->pl[slot][c]);
+      refs->pl[slot][c] = NULL;
+    }
+    refs->w[slot] = refs->h[slot] = 0;
+  }
+  *out = rgba;
+  return 0;
+}
+
+typedef struct {
+  uint32_t duration, timecode, name_length;
+  int is_last, displayed;
+  size_t name_base, name_bit;
+} cjd_frame_event;
+
+/* Decode one frame. A zero offset starts at the first frame after the image header.
+ * A return value of 1 indicates a frame that only updates decoder state. */
+static int cjd_decode_one(const uint8_t *cs, size_t csn, size_t fbase, cjd_refs *R, size_t *next, uint32_t *ow, uint32_t *oh,
+                          uint8_t **orgba, cjd_frame_event *event)
+{
+  int rc = -3;
+  int unavailable_slot = -1;
+  cjd_clist *L = (cjd_clist *)calloc(1, sizeof(cjd_clist));
+  cjd_splines splines = {0};
+  float *rendered[3] = {NULL, NULL, NULL};
+  cjd_mod M;
+  memset(&M, 0, sizeof M);
+  cjd_br b = {cs, csn, 0, 0};
+  cjd_meta m;
+  cjd_frame f;
+  if (!L) {
+    rc = -5;
+    goto out;
+  }
+  if (cjd_u(&b, 16) != 0x0aff) {
+    rc = -2;
+    goto out;
+  }
+  int custom_up = 0;
+  rc = cjd_read_meta(&b, &m);
+  if (!rc) {
+    rc = cjd_read_transform_data(&b, &custom_up);
+  }
+  if (rc) {
+    goto out;
+  }
+  CJD_LOG("meta %ux%u bits=%u nec=%u xyb=%d icc=%d gray=%d\n", m.xsize, m.ysize, m.bits, m.nec, m.xyb, m.want_icc, m.gray);
+  rc = -3;
+  if (m.is_float) {
+    goto out;
+  }
+  if (m.want_icc) {
+    rc = cjd_read_icc(&b, NULL, NULL);
+    if (rc) {
+      goto out;
+    }
+  }
+  cjd_align(&b);
+  if (fbase >= csn) {
+    rc = -2;
+    goto out;
+  }
+  if (fbase) {
+    b.d = cs + fbase;
+    b.n = csn - fbase;
+    b.pos = 0;
+    b.err = 0;
+  }
+  rc = cjd_read_frame_header(&b, &m, &f);
+  if (rc) {
+    goto out;
+  }
+  if (f.data_start > b.n || f.section_total > b.n - f.data_start) {
+    rc = -2;
+    goto out;
+  }
+  int regular = f.type == 0 || f.type == 3;
+  int displayed = regular && (f.is_last || f.duration);
+  int uses_canvas = regular && cjd_frame_uses_canvas(&f, m.nec);
+  int canvas = m.animation && f.upsampling == 1 && !f.ycc &&
+               (!m.xyb ? f.encoding == 1 : m.srgb) &&
+               (regular || f.type == 2) && !f.save_bct &&
+               (!m.nec || (m.nec == 1 && !m.ec[0].type && !m.ec[0].dim_shift && !m.ec[0].float_bits));
+  int referenced = m.animation && f.type != 1 && !f.is_last && (!f.duration || f.save_ref);
+  int save_canvas = canvas && referenced;
+  int composite = canvas && (uses_canvas || save_canvas);
+  if (referenced && !save_canvas) unavailable_slot = (int)f.save_ref;
+  if ((m.animation && uses_canvas && !canvas) ||
+      (canvas && f.type == 2 && (f.x0 || f.y0 || f.width != m.xsize || f.height != m.ysize))) {
+    rc = -3;
+    goto out;
+  }
+  if (displayed) {
+    R->visible_frames++;
+    R->hidden_frames = 0;
+  } else {
+    R->hidden_frames++;
+  }
+  f.data_start += fbase;
+  *next = f.data_start + (size_t)f.section_total;
+  *event = (cjd_frame_event){f.duration, f.timecode, f.name_length, f.is_last,
+                             displayed, fbase, f.name_bit};
+  CJD_LOG("frame %ux%u\n", f.width, f.height);
+  CJD_LOG("frame type=%u enc=%u flags=%x gss=%u passes=%u nsec=%u crop=%d ycc=%d last=%d up=%u start=%zu size0=%u\n", f.type, f.encoding, f.flags, f.gss, f.passes, f.nsections, f.have_crop, f.ycc, f.is_last, f.upsampling, f.data_start, f.section_size[0]);
+  if (f.encoding == 0 && (regular || f.type == 1 || f.type == 2) && (m.xyb || f.ycc)) {
+    uint64_t *so = (uint64_t *)malloc(sizeof(uint64_t) * (f.nsections + 1));
+    uint8_t *px = regular && !composite ? (uint8_t *)malloc((size_t)f.width * f.height * 4) : NULL;
+    if (!so || (regular && !composite && !px)) {
+      free(so);
+      free(px);
+      rc = -5;
+      goto out;
+    }
+    uint64_t o = f.data_start + f.section_total;
+    for (uint32_t i = 0; i < f.nsections; i++) {
+      so[i] = f.data_start + f.section_pos[i];
+    }
+    if (o > csn) {
+      free(so);
+      free(px);
+      rc = -2;
+      goto out;
+    }
+    cjd_br gb = {cs + so[0], f.section_size[0], 0, 0};
+    rc = cjd_vd_frame(cs, so, f.section_size, &f, &m, &gb, &px, R, composite, save_canvas);
+    free(so);
+    if (rc) {
+      free(px);
+      goto out;
+    }
+    if (!regular) {
+      free(px);
+      *next = (size_t)o;
+      rc = 1;
+      goto out;
+    }
+    *ow = composite ? m.xsize : f.width;
+    *oh = composite ? m.ysize : f.height;
+    *orgba = px;
+    goto out;
+  }
+  rc = -3;
+  if ((f.type != 0 && !canvas && !((f.type == 2 || f.type == 1) && m.xyb)) || f.encoding != 1 ||
+      (f.upsampling != 1 && (custom_up || f.type != 0 || m.nec)) || (f.have_crop && f.type != 2 && !canvas) ||
+      (f.flags & ~(0x81u | CJD_FRAME_SPLINES)) || ((f.flags & 1u) && !m.xyb) || f.passes != 1 || (f.ycc && f.encoding == 1) || (f.type == 0 && !f.is_last && !m.animation) || (f.type == 2 && !f.save_bct && !canvas)) {
+    goto out;
+  }
+  uint32_t ncolor = m.gray && !m.xyb ? 1 : 3, nch = ncolor + m.nec;
+  for (uint32_t i = 0; i < nch; i++) {
+    if (i >= ncolor && m.ec[i - ncolor].dim_shift) {
+      goto out;
+    }
+    L->c[i].w = (f.width + f.upsampling - 1) / f.upsampling;
+    L->c[i].h = (f.height + f.upsampling - 1) / f.upsampling;
+  }
+  L->n = nch;
+  /* section table */
+  uint64_t *soff = (uint64_t *)malloc(sizeof(uint64_t) * (f.nsections + 1));
+  if (!soff) {
+    rc = -5;
+    goto out;
+  }
+  {
+    uint64_t o = f.data_start + f.section_total;
+    for (uint32_t i = 0; i < f.nsections; i++) {
+      soff[i] = f.data_start + f.section_pos[i];
+    }
+    soff[f.nsections] = o;
+    if (o > csn) {
+      free(soff);
+      rc = -2;
+      goto out;
+    }
+  }
+  uint32_t gd = f.group_dim, ng = f.nxg * f.nyg;
+  cjd_br gbr = {cs + soff[0], f.section_size[0], 0, 0};
+  cjd_br *g = &gbr;
+  float lfm[3] = {1.0f / 32, 1.0f / 4, 1.0f / 2}; /* LF channel dequantization (also scales Modular XYB) */
+  cjd_mod_init(&M, L, gd);
+  if (f.flags & CJD_FRAME_SPLINES) {
+    rc = cjd_read_splines(g, (uint64_t)L->c[0].w * L->c[0].h, &splines);
+    if (rc) {
+      goto fail_soff;
+    }
+  }
+  float grain[8];
+  unsigned grain_present = (f.flags & 1u) ? cjd_read_grain(g, grain) : 0;
+  {
+    if (!cjd_bool(g)) { /* LF channel dequantization */
+      lfm[0] = cjd_f16(cjd_u(g, 16));
+      lfm[1] = cjd_f16(cjd_u(g, 16));
+      lfm[2] = cjd_f16(cjd_u(g, 16));
+    }
+    rc = cjd_mod_global(&M, g, &f);
+    if (rc) {
+      goto fail_soff;
+    }
+    if (M.first_rem < L->n) {
+      rc = cjd_mod_lf(&M, cs, soff, &f, g);
+      if (rc) {
+        goto fail_soff;
+      }
+      for (uint32_t pg = 0; pg < ng; pg++) {
+        uint32_t si = 2 + f.ndcg + pg;
+        cjd_br pbr = {cs + (f.nsections > 1 ? soff[si] : 0), f.nsections > 1 ? f.section_size[si] : 0, 0, 0};
+        cjd_br *pb = f.nsections > 1 ? &pbr : g;
+        rc = cjd_mod_pass(&M, &f, pb, pg);
+        if (rc) {
+          goto fail_soff;
+        }
+        if (f.nsections == 1) {
+          cjd_align(g);
+        }
+      }
+    }
+#if CATS_JXL_DEC_DEBUG
+    if (getenv("CJD_DUMPCH")) {
+      for (uint32_t i = 0; i < L->n; i++) {
+        fprintf(stderr, "CH%u %ux%u hs=%u vs=%u:", i, L->c[i].w, L->c[i].h, L->c[i].hs, L->c[i].vs);
+        for (size_t k = 0; k < (size_t)L->c[i].w * L->c[i].h && k < 400; k++) {
+          fprintf(stderr, " %d", L->c[i].d[k]);
+        }
+        fprintf(stderr, "\n");
+      }
+    }
+#endif
+    rc = cjd_mod_finish(&M, m.bits);
+    if (rc) {
+      goto fail_soff;
+    }
+    if (L->n != nch) {
+      rc = -2;
+      goto fail_soff;
+    }
+    const int save_reference = f.type == 1 || (f.type == 2 && f.save_bct);
+    uint32_t maxv = m.bits >= 31 ? 0x7fffffffu : (1u << m.bits) - 1;
+    if (composite && ((splines.count && !m.xyb) ||
+                      (m.xyb && (L->c[0].w != f.width || L->c[0].h != f.height)))) {
+      rc = -3;
+      goto fail_soff;
+    }
+    if (splines.count || f.upsampling > 1 || save_reference || (composite && m.xyb)) {
+      rc = cjd_mod_render_planes(&f, &m, L, lfm, &splines, maxv, rendered);
+      if (rc) goto fail_soff;
+    }
+    if (composite) {
+      if (grain_present) {
+        rc = cjd_apply_grain(rendered, f.width, f.width, f.height, f.group_dim,
+                             cjd_grain_frame_seed(R), grain, 0.0f, 1.0f);
+        if (rc) goto fail_soff;
+      }
+      const cjd_chan *alpha = m.nec ? &L->c[ncolor] : NULL;
+      rc = cjd_composite_frame(&f, &m, R, L, alpha, maxv, m.xyb ? rendered : NULL, f.width, save_canvas, orgba);
+      if (!rc) {
+        *ow = m.xsize;
+        *oh = m.ysize;
+      }
+      goto fail_soff;
+    }
+    if (save_reference) {
+      if (grain_present) {
+        rc = cjd_apply_grain(rendered, f.width, f.width, f.height, f.group_dim,
+                             cjd_grain_frame_seed(R), grain, 0.0f, 1.0f);
+        if (rc) {
+          goto fail_soff;
+        }
+      }
+      float **planes;
+      if (f.type == 1) {
+        planes = R->lf;
+        R->lfw = f.width;
+        R->lfh = f.height;
+      } else {
+        planes = R->pl[f.save_ref];
+        R->w[f.save_ref] = f.width;
+        R->h[f.save_ref] = f.height;
+      }
+      for (int c = 0; c < 3; c++) {
+        free(planes[c]);
+        planes[c] = rendered[c];
+        rendered[c] = NULL;
+      }
+      *next = (size_t)soff[f.nsections];
+      rc = 1;
+      goto fail_soff;
+    }
+    uint8_t *px = (uint8_t *)malloc((size_t)f.width * f.height * 4);
+    if (!px) {
+      rc = -5;
+      goto fail_soff;
+    }
+    uint32_t ab = m.nec ? m.ec[0].bits : 0;
+    uint32_t amax = ab >= 31 ? 0x7fffffffu : (1u << ab) - 1;
+    int has_alpha = m.nec && m.ec[0].type == 0;
+    if (m.xyb) {
+      rc = cjd_mod_xyb_rgb(px, &f, L, lfm, grain_present ? grain : NULL, cjd_grain_frame_seed(R), rendered, m.gray);
+      if (rc) {
+        free(px);
+        goto fail_soff;
+      }
+    }
+    for (size_t i = 0; i < (size_t)f.width * f.height; i++) {
+      for (uint32_t k = 0; k < 3 && !m.xyb; k++) {
+        if (rendered[0]) {
+          float v = fmaxf(0.0f, fminf(1.0f, rendered[k][i]));
+          px[i * 4 + k] = (uint8_t)(v * 255.0f + 0.5f);
+          continue;
+        }
+        int64_t v = L->c[ncolor == 1 ? 0 : k].d[i];
+        v = v < 0 ? 0 : (v > (int64_t)maxv ? maxv : v);
+        px[i * 4 + k] = (uint8_t)((v * 255 + maxv / 2) / maxv);
+      }
+      if (has_alpha) {
+        int64_t v = L->c[ncolor].d[i];
+        v = v < 0 ? 0 : (v > (int64_t)amax ? amax : v);
+        px[i * 4 + 3] = (uint8_t)((v * 255 + amax / 2) / amax);
+      } else {
+        px[i * 4 + 3] = 255;
+      }
+    }
+    *ow = f.width;
+    *oh = f.height;
+    *orgba = px;
+    rc = 0;
+  }
+fail_soff:
+  free(soff);
+out:
+  if (rc >= 0 && unavailable_slot >= 0) {
+    free(R->pixels[unavailable_slot]);
+    R->pixels[unavailable_slot] = NULL;
+    R->unavailable_canvas |= 1u << unavailable_slot;
+  }
+  cjd_splines_free(&splines);
+  for (int c = 0; c < 3; c++) {
+    free(rendered[c]);
+  }
+  if (L) {
+    cjd_clist_free(L);
+  }
+  free(L);
+  cjd_mod_free(&M);
+  return rc;
+}
+
+/* Advance past internal frames to the next displayed frame. On input exhaustion,
+ * offset and references retain all the complete frames processed so far. */
+static int cjd_decode_display(const uint8_t *src, size_t n, size_t *offset, cjd_refs *refs,
+                              cats_image *image, cjd_frame_event *event)
+{
+  const uint8_t *cs;
+  size_t csn;
+  int owned = cjd_codestream(src, n, &cs, &csn);
+  if (owned < 0) return owned == -1 ? -5 : -7;
+
+  int rc = -3;
+  for (unsigned guard = 0; guard < 64; guard++) {
+    size_t next = 0;
+    rc = cjd_decode_one(cs, csn, *offset, refs, &next, &image->width, &image->height,
+                        &image->rgba, event);
+    if (rc < 0) {
+      if (rc == -2 && !next) rc = -7;
+      break;
+    }
+    *offset = next;
+    if (rc == 0 && event->displayed) break;
+    cats_image_free(image);
+    rc = -3;
+  }
+  if (owned) free((void *)cs);
+  return rc;
+}
+
+static int cjd_decode(const uint8_t *src, size_t n, uint32_t *ow, uint32_t *oh, uint8_t **orgba)
+{
+  cjd_refs refs = {0};
+  size_t offset = 0;
+  cats_image image = {0};
+  cjd_frame_event event;
+  int rc = cjd_decode_display(src, n, &offset, &refs, &image, &event);
+  cjd_refs_free(&refs);
+  if (rc == 0) {
+    *ow = image.width;
+    *oh = image.height;
+    *orgba = image.rgba;
+  }
+  return rc == -7 ? -2 : rc;
+}
+
+/* Extract the embedded ICC profile. The caller frees *profile. A successful
+ * result with size zero indicates an image using a compact color description. */
+static int cjd_read_file_meta(const uint8_t *src, size_t size, cjd_meta *meta,
+                              uint8_t **profile, size_t *profile_size)
+{
+  if (!src || !profile || !profile_size) {
+    return -1;
+  }
+  *profile = NULL;
+  *profile_size = 0;
+  const uint8_t *cs;
+  size_t cs_size;
+  int owned = cjd_codestream(src, size, &cs, &cs_size);
+  if (owned < 0) {
+    return owned == -1 ? -5 : -2;
+  }
+  cjd_br bits = {cs, cs_size, 0, 0};
+  int custom_up;
+  int rc = cjd_u(&bits, 16) == 0x0aff ? cjd_read_meta(&bits, meta) : -2;
+  if (!rc) {
+    rc = cjd_read_transform_data(&bits, &custom_up);
+  }
+  if (!rc && bits.err) {
+    rc = -2;
+  }
+  if (!rc && meta->want_icc) {
+    rc = cjd_read_icc(&bits, profile, profile_size);
+  }
+  if (owned) {
+    free((void *)cs);
+  }
+  return rc;
+}
+
+/* The callback can use each RGBA8 frame until it returns. A nonzero
+ * callback result stops decoding and is returned to the caller. */
+static inline int cats_jxl_anim_decode(const uint8_t *src, size_t n,
+                                      int (*frame)(void *, const cats_image *, unsigned, unsigned), void *user)
+{
+  if (!src || !frame) return CATS_ERR_ARG;
+  cjd_meta meta;
+  uint8_t *icc;
+  size_t icc_size;
+  int rc = cjd_read_file_meta(src, n, &meta, &icc, &icc_size);
+  free(icc);
+  if (rc) return rc == -5 ? CATS_ERR_NOMEM : CATS_ERR_DECODE;
+  if (!meta.animation) return CATS_ERR_FORMAT;
+  if (!meta.tps_num || !meta.tps_den) return CATS_ERR_DECODE;
+
+  cjd_refs refs = {0};
+  size_t offset = 0;
+  cjd_frame_event event;
+  cats_image image = {0};
+  do {
+    rc = cjd_decode_display(src, n, &offset, &refs, &image, &event);
+    if (rc) {
+      rc = rc == -5 ? CATS_ERR_NOMEM : rc == -3 ? CATS_ERR_UNSUPPORTED : CATS_ERR_DECODE;
+      break;
+    }
+    double ms = (double)event.duration * meta.tps_den * 1000 / meta.tps_num;
+    unsigned delay = ms >= 2147483647 ? 2147483647u : ms >= 1 ? (unsigned)(ms + 0.5) : 1;
+    rc = frame(user, &image, delay, meta.loops);
+    cats_image_free(&image);
+  } while (!rc && !event.is_last);
+  cjd_refs_free(&refs);
+  return rc;
+}
+
+static inline int cats_jxl_read_icc(const uint8_t *src, size_t size,
+                                    uint8_t **profile, size_t *profile_size, int *xyb)
+{
+  cjd_meta meta;
+  int rc = cjd_read_file_meta(src, size, &meta, profile, profile_size);
+  if (!rc && xyb) *xyb = meta.xyb;
+  return rc;
+}
+
+#endif /* CATS_JXL_DEC_H */
 static inline int cats_jxl_image_encode(const cats_image *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
   (void)opt;
@@ -103918,14 +110341,179 @@ static inline int cats_jxl_image_encode(const cats_image *in, const cats_options
   return cats_jxl_encode_lossless_mixed_alpha(in->rgba, (size_t)in->width * in->height * 4, in->width, in->height,
          (size_t)in->width * 4, 4, 8, 8, 0, out, out_n) ? CATS_ERR_ENCODE : CATS_OK;
 }
+/* ---- colour management: convert decoded 8-bit RGBA to sRGB when the file is not sRGB ----
+ * Handles matrix/TRC ICC profiles (RGB and gray) and enum encodings with sRGB/BT.2020/P3 primaries and
+ * sRGB/linear/BT.709/gamma transfer. LUT-based ICC profiles, PQ and HLG are left untouched. */
+typedef struct { float lut[256]; float m[9]; int matrix; int ok; } cjd_cm;
+
+static float cjd_cm_u16(const uint8_t *p) { return (float)((p[0] << 8) | p[1]); }
+static double cjd_cm_s15(const uint8_t *p) { int32_t v = (int32_t)(((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]); return v / 65536.0; }
+
+static const uint8_t *cjd_cm_tag(const uint8_t *icc, size_t n, const char *sig, size_t *size)
+{
+  if (n < 132) return NULL;
+  uint32_t count = ((uint32_t)icc[128] << 24) | (icc[129] << 16) | (icc[130] << 8) | icc[131];
+  for (uint32_t i = 0; i < count && 132 + (size_t)i * 12 + 12 <= n; i++) {
+    const uint8_t *e = icc + 132 + (size_t)i * 12;
+    if (memcmp(e, sig, 4)) continue;
+    uint32_t off = ((uint32_t)e[4] << 24) | (e[5] << 16) | (e[6] << 8) | e[7];
+    uint32_t sz = ((uint32_t)e[8] << 24) | (e[9] << 16) | (e[10] << 8) | e[11];
+    if (off > n || sz > n - off || sz < 12) return NULL;
+    *size = sz;
+    return icc + off;
+  }
+  return NULL;
+}
+
+/* evaluate a 'curv' or 'para' tag at x in [0,1] */
+static int cjd_cm_curve(const uint8_t *t, size_t sz, double x, double *y)
+{
+  if (!memcmp(t, "curv", 4)) {
+    uint32_t cnt = ((uint32_t)t[8] << 24) | (t[9] << 16) | (t[10] << 8) | t[11];
+    if (cnt == 0) { *y = x; return 0; }
+    if (cnt == 1) { if (sz < 14) return -1; *y = pow(x, cjd_cm_u16(t + 12) / 256.0); return 0; }
+    if ((size_t)cnt * 2 + 12 > sz) return -1;
+    double pos = x * (cnt - 1);
+    uint32_t i0 = (uint32_t)pos, i1 = i0 + 1 < cnt ? i0 + 1 : i0;
+    double f = pos - i0;
+    *y = (cjd_cm_u16(t + 12 + 2 * i0) * (1 - f) + cjd_cm_u16(t + 12 + 2 * i1) * f) / 65535.0;
+    return 0;
+  }
+  if (!memcmp(t, "para", 4)) {
+    unsigned type = (t[8] << 8) | t[9], np[5] = {1, 3, 4, 5, 7};
+    double v[7] = {0};
+    if (type > 4 || sz < 12 + 4 * (size_t)np[type]) return -1;
+    for (unsigned i = 0; i < np[type]; i++) v[i] = cjd_cm_s15(t + 12 + 4 * i);
+    double g = v[0], a = v[1], b = v[2], c = v[3], d = v[4], e = v[5], f = v[6], r;
+    switch (type) {
+      case 0: r = pow(x, g); break;
+      case 1: r = x >= -b / a ? pow(a * x + b, g) : 0; break;
+      case 2: r = x >= -b / a ? pow(a * x + b, g) + c : c; break;
+      case 3: r = x >= d ? pow(a * x + b, g) : c * x; break;
+      default: r = x >= d ? pow(a * x + b, g) + e : c * x + f; break;
+    }
+    *y = r;
+    return 0;
+  }
+  return -1;
+}
+
+static void cjd_cm_mul(const double a[9], const double b[9], double o[9])
+{
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++) o[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
+}
+
+static const double cjd_cm_xyz_to_srgb_d50[9] = {3.1338561, -1.6168667, -0.4906146, -0.9787684, 1.9161415, 0.0334540, 0.0719453, -0.2289914, 1.4052427};
+static const double cjd_cm_xyz_to_srgb_d65[9] = {3.2404542, -1.5371385, -0.4985314, -0.9692660, 1.8760108, 0.0415560, 0.0556434, -0.2040259, 1.0572252};
+
+/* Fills cm for a non-sRGB source. Returns 0 when conversion applies, 1 when nothing needs doing / is unsupported. */
+static int cjd_cm_setup(cjd_cm *cm, const cjd_meta *m, const uint8_t *icc, size_t icc_n, float lut[3][256])
+{
+  double mat[9];
+  memset(cm, 0, sizeof *cm);
+  if (m->want_icc) {
+    size_t sz[7];
+    const uint8_t *rx, *gx, *bx, *rt, *gt, *bt, *kt;
+    if (!icc || icc_n < 132) return 1;
+    if (!memcmp(icc + 16, "GRAY", 4)) {
+      kt = cjd_cm_tag(icc, icc_n, "kTRC", &sz[0]);
+      if (!kt) return 1;
+      for (int i = 0; i < 256; i++) { double y; if (cjd_cm_curve(kt, sz[0], i / 255.0, &y)) return 1; for (int c = 0; c < 3; c++) lut[c][i] = (float)y; }
+      cm->matrix = 0;
+      return 0;
+    }
+    if (memcmp(icc + 16, "RGB ", 4)) return 1;
+    rx = cjd_cm_tag(icc, icc_n, "rXYZ", &sz[0]); gx = cjd_cm_tag(icc, icc_n, "gXYZ", &sz[1]); bx = cjd_cm_tag(icc, icc_n, "bXYZ", &sz[2]);
+    rt = cjd_cm_tag(icc, icc_n, "rTRC", &sz[3]); gt = cjd_cm_tag(icc, icc_n, "gTRC", &sz[4]); bt = cjd_cm_tag(icc, icc_n, "bTRC", &sz[5]);
+    if (!rx || !gx || !bx || !rt || !gt || !bt || sz[0] < 20 || sz[1] < 20 || sz[2] < 20) return 1;
+    const uint8_t *tr[3] = {rt, gt, bt};
+    for (int c = 0; c < 3; c++)
+      for (int i = 0; i < 256; i++) { double y; if (cjd_cm_curve(tr[c], sz[3 + c], i / 255.0, &y)) return 1; lut[c][i] = (float)y; }
+    double src[9];
+    for (int i = 0; i < 3; i++) { src[i * 3] = cjd_cm_s15(rx + 8 + 4 * i); src[i * 3 + 1] = cjd_cm_s15(gx + 8 + 4 * i); src[i * 3 + 2] = cjd_cm_s15(bx + 8 + 4 * i); }
+    cjd_cm_mul(cjd_cm_xyz_to_srgb_d50, src, mat);
+    cm->matrix = 1;
+  } else {
+    static const double p3[9] = {0.4865709, 0.2656677, 0.1982173, 0.2289746, 0.6917385, 0.0792869, 0, 0.0451134, 1.0439444};
+    static const double bt2020[9] = {0.6369580, 0.1446169, 0.1688810, 0.2627002, 0.6779981, 0.0593017, 0, 0.0280727, 1.0609851};
+    static const double srgb[9] = {0.4124564, 0.3575761, 0.1804375, 0.2126729, 0.7151522, 0.0721750, 0.0193339, 0.1191920, 0.9503041};
+    const double *src = srgb;
+    if (m->cwhite != 1) return 1;
+    if (!m->gray) {
+      if (m->cprimaries == 9) src = bt2020; else if (m->cprimaries == 11 || m->cprimaries == 12) src = p3; else if (m->cprimaries != 1) return 1;
+    }
+    for (int i = 0; i < 256; i++) {
+      double v = i / 255.0, l;
+      if (m->ctransfer == 0 && m->cgamma) l = pow(v, 1e7 / m->cgamma);
+      else if (m->ctransfer == 8) l = v;
+      else if (m->ctransfer == 13) l = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+      else if (m->ctransfer == 1 || m->ctransfer == 6 || m->ctransfer == 14 || m->ctransfer == 15) l = v < 0.081 ? v / 4.5 : pow((v + 0.099) / 1.099, 1 / 0.45);
+      else return 1;
+      for (int c = 0; c < 3; c++) lut[c][i] = (float)l;
+    }
+    if (src == srgb && m->ctransfer == 13) return 1;
+    cjd_cm_mul(cjd_cm_xyz_to_srgb_d65, src, mat);
+    cm->matrix = src != srgb;
+  }
+  for (int i = 0; i < 9; i++) cm->m[i] = (float)mat[i];
+  return 0;
+}
+
+static void cjd_to_srgb(uint8_t *rgba, size_t npix, const cjd_meta *m, const uint8_t *icc, size_t icc_n)
+{
+  cjd_cm cm;
+  float lut[3][256];
+  static float enc[4097];
+  if (m->xyb || m->srgb || m->is_float) return; /* XYB decodes to sRGB primaries already */
+  if (cjd_cm_setup(&cm, m, icc, icc_n, lut)) return;
+  if (!enc[4096]) {
+    for (int i = 0; i <= 4096; i++) { double l = i / 4096.0; enc[i] = (float)(l <= 0.0031308 ? 12.92 * l : 1.055 * pow(l, 1 / 2.4) - 0.055); }
+  }
+  for (size_t i = 0; i < npix; i++) {
+    uint8_t *p = rgba + i * 4;
+    float r = lut[0][p[0]], g = lut[1][p[1]], b = lut[2][p[2]], o[3];
+    if (cm.matrix || m->want_icc) {
+      if (cm.matrix) {
+        o[0] = cm.m[0] * r + cm.m[1] * g + cm.m[2] * b; o[1] = cm.m[3] * r + cm.m[4] * g + cm.m[5] * b; o[2] = cm.m[6] * r + cm.m[7] * g + cm.m[8] * b;
+      } else { o[0] = r; o[1] = g; o[2] = b; }
+    } else { o[0] = r; o[1] = g; o[2] = b; }
+    for (int c = 0; c < 3; c++) {
+      float v = o[c] < 0 ? 0 : o[c] > 1 ? 1 : o[c];
+      p[c] = (uint8_t)(enc[(int)(v * 4096 + 0.5f)] * 255.f + 0.5f);
+    }
+  }
+}
+
 static inline int cats_jxl_image_decode(const uint8_t *src, size_t n, cats_image *out)
 {
-  (void)src;
-  (void)n;
-  if (out) {
-    memset(out, 0, sizeof *out);
+  if (!src || !out) {
+    return CATS_ERR_ARG;
   }
-  return CATS_ERR_UNSUPPORTED;
+  memset(out, 0, sizeof *out);
+  uint32_t w, h;
+  uint8_t *rgba;
+  int rc = cjd_decode(src, n, &w, &h, &rgba);
+  if (rc == 0) {
+    cjd_meta cmeta;
+    uint8_t *cicc = NULL;
+    size_t cicc_n = 0;
+#ifdef CATS_JXL_COLOR_MANAGE
+    /* libjxl returns non-XYB (original-profile) images unconverted; converting is opt-in to stay drop-in compatible. */
+    if (cjd_read_file_meta(src, n, &cmeta, &cicc, &cicc_n) == 0) cjd_to_srgb(rgba, (size_t)w * h, &cmeta, cicc, cicc_n);
+#else
+    (void)cmeta; (void)cicc_n;
+#endif
+    free(cicc);
+    out->width = w;
+    out->height = h;
+    out->rgba = rgba;
+    return CATS_OK;
+  }
+  if (rc == -2 && !(n >= 2 && src[0] == 0xff && src[1] == 0x0a) && !cats_jxl_box_signature(src, n)) {
+    return CATS_ERR_FORMAT;
+  }
+  return rc == -5 ? CATS_ERR_NOMEM : (rc == -3 ? CATS_ERR_UNSUPPORTED : CATS_ERR_DECODE);
 }
 #endif /* CATS_JXL_API_V1 */
 

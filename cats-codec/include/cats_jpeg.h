@@ -1987,12 +1987,6 @@ static int cats_jpg_parse_sos(cats_jpg_decoder *d, const unsigned char *p, size_
   /* Baseline sequential Huffman, full spectral scan. */
   return p[n - 3] == 0 && p[n - 2] == 63 && p[n - 1] == 0;
 }
-static unsigned char cats_jpg_sample(const cats_jpg_comp *c, unsigned x, unsigned y,
-                                     unsigned mh, unsigned mv)
-{
-  unsigned sx = x * (unsigned)c->h / mh, sy = y * (unsigned)c->v / mv;
-  return c->blocks[(sy >> 3) * (unsigned)c->h + (sx >> 3)][(sy & 7u) * 8 + (sx & 7u)];
-}
 
 /* Progressive JPEG decoder: multiple DC/AC spectral scans with refinement.
  * Kept in the existing cats_jpeg.h to avoid a second JPEG codec or SDK.
@@ -2199,9 +2193,136 @@ static int cats_jpg_prog_scan(cats_jpg_decoder *d, cats_jpg_prog_comp pc[3],
   return 1;
 }
 
+/* libjpeg-compatible chroma reconstruction: planes are kept at component resolution, then "fancy" (triangle)
+ * upsampling and fixed-point YCbCr->RGB are applied the way libjpeg/libjpeg-turbo do, so pixels match system decoders. */
+typedef struct { unsigned char *p; size_t stride; unsigned w, h; } cats_jpg_plane;
+
+static void cats_jpg_planes_free(cats_jpg_plane pl[3])
+{
+  for (int i = 0; i < 3; i++) { free(pl[i].p); pl[i].p = NULL; }
+}
+
+static int cats_jpg_planes_alloc(const cats_jpg_decoder *d, unsigned mx, unsigned my, cats_jpg_plane pl[3])
+{
+  memset(pl, 0, 3 * sizeof(pl[0]));
+  for (int i = 0; i < (int)d->nc && i < 3; i++) {
+    pl[i].w = mx * (unsigned)d->comp[i].h * 8u;
+    pl[i].h = my * (unsigned)d->comp[i].v * 8u;
+    pl[i].stride = pl[i].w;
+    pl[i].p = (unsigned char *)malloc((size_t)pl[i].w * pl[i].h);
+    if (!pl[i].p) { cats_jpg_planes_free(pl); return 0; }
+  }
+  return 1;
+}
+
+static void cats_jpg_plane_put(cats_jpg_plane *pl, const cats_jpg_comp *c, unsigned mcu_x, unsigned mcu_y)
+{
+  for (unsigned j = 0; j < (unsigned)(c->h * c->v); j++) {
+    unsigned bx = mcu_x * (unsigned)c->h + j % (unsigned)c->h, by = mcu_y * (unsigned)c->v + j / (unsigned)c->h;
+    for (unsigned y = 0; y < 8; y++)
+      memcpy(pl->p + (size_t)(by * 8 + y) * pl->stride + bx * 8, c->blocks[j] + y * 8, 8);
+  }
+}
+
+/* one output row of component plane upsampled to full width; returns pointer into row (length >= w) */
+static void cats_jpg_up_row(const cats_jpg_plane *pl, unsigned dw, unsigned dh, unsigned fh, unsigned fv,
+                            unsigned oy, unsigned w, unsigned char *out, int *tmp)
+{
+  unsigned i;
+  if (fv == 2 && dh > 0) {
+    unsigned r = oy >> 1, nb = (oy & 1) ? r + 1 : (r ? r - 1 : 0);
+    const unsigned char *a, *b;
+    if (nb >= dh) nb = dh - 1;
+    if (r >= dh) r = dh - 1;
+    a = pl->p + (size_t)r * pl->stride; b = pl->p + (size_t)nb * pl->stride;
+    for (i = 0; i < dw; i++) tmp[i] = 3 * a[i] + b[i];
+    if (fh == 2) {
+      for (i = 0; i < dw; i++) {
+        unsigned x0 = 2 * i, x1 = 2 * i + 1;
+        int t = tmp[i];
+        if (x0 < w) out[x0] = (unsigned char)(i == 0 ? (t * 4 + 8) >> 4 : (3 * t + tmp[i - 1] + 8) >> 4);
+        if (x1 < w) out[x1] = (unsigned char)(i == dw - 1 ? (t * 4 + 7) >> 4 : (3 * t + tmp[i + 1] + 7) >> 4);
+      }
+    } else {
+      int bias = (oy & 1) ? 2 : 1;
+      for (i = 0; i < w && i < dw; i++) out[i] = (unsigned char)((tmp[i] + bias) >> 2);
+    }
+  } else {
+    unsigned r = oy / (fv ? fv : 1);
+    const unsigned char *a;
+    if (r >= dh) r = dh - 1;
+    a = pl->p + (size_t)r * pl->stride;
+    if (fh == 2) {
+      for (i = 0; i < dw; i++) {
+        unsigned x0 = 2 * i, x1 = 2 * i + 1;
+        int t = a[i];
+        if (x0 < w) out[x0] = (unsigned char)(i == 0 ? t : (3 * t + a[i - 1] + 1) >> 2);
+        if (x1 < w) out[x1] = (unsigned char)(i == dw - 1 ? t : (3 * t + a[i + 1] + 2) >> 2);
+      }
+    } else {
+      for (i = 0; i < w && i < dw; i++) out[i] = a[i];
+    }
+  }
+}
+
+static int cats_jpg_planes_finish(const cats_jpg_decoder *d, const cats_jpg_plane pl[3], unsigned char *out)
+{
+  unsigned w = d->w, h = d->h, x, y;
+  if (d->nc == 1) {
+    for (y = 0; y < h; y++) memcpy(out + (size_t)y * w, pl[0].p + (size_t)y * pl[0].stride, w);
+    return 1;
+  }
+  {
+    unsigned dw[3], dh[3], fh[3], fv[3];
+    unsigned char *row[3];
+    int *tmp = (int *)malloc(sizeof(int) * (w + 2));
+    int cr_r[256], cb_b[256], cr_g[256], cb_g[256];
+    int i;
+    for (i = 0; i < 256; i++) {
+      int v = i - 128;
+      cr_r[i] = (91881 * v + 32768) >> 16;
+      cb_b[i] = (116130 * v + 32768) >> 16;
+      cr_g[i] = -46802 * v;
+      cb_g[i] = -22554 * v + 32768;
+    }
+    row[0] = row[1] = row[2] = NULL;
+    if (!tmp) return 0;
+    for (i = 0; i < 3; i++) {
+      const cats_jpg_comp *c = &d->comp[i];
+      dw[i] = (w * (unsigned)c->h + d->mh - 1) / d->mh;
+      dh[i] = (h * (unsigned)c->v + d->mv - 1) / d->mv;
+      fh[i] = d->mh / (unsigned)c->h;
+      fv[i] = d->mv / (unsigned)c->v;
+      if (d->mh % (unsigned)c->h || d->mv % (unsigned)c->v || fh[i] > 2 || fv[i] > 2) fh[i] = fv[i] = 0;
+      if (i) { row[i] = (unsigned char *)malloc(w + 2); if (!row[i]) { free(row[1]); free(tmp); return 0; } }
+    }
+    for (y = 0; y < h; y++) {
+      const unsigned char *yr = pl[0].p + (size_t)y * pl[0].stride;
+      unsigned char *o = out + (size_t)y * w * 3;
+      for (i = 1; i < 3; i++) {
+        if (fh[i]) cats_jpg_up_row(&pl[i], dw[i], dh[i], fh[i], fv[i], y, w, row[i], tmp);
+        else {
+          const cats_jpg_comp *c = &d->comp[i];
+          unsigned sy = y * (unsigned)c->v / d->mv;
+          for (x = 0; x < w; x++) row[i][x] = pl[i].p[(size_t)sy * pl[i].stride + x * (unsigned)c->h / d->mh];
+        }
+      }
+      for (x = 0; x < w; x++) {
+        int Y = yr[x], cb = row[1][x], cr = row[2][x];
+        o[x * 3] = (unsigned char)cats_jpg_clamp(Y + cr_r[cr]);
+        o[x * 3 + 1] = (unsigned char)cats_jpg_clamp(Y + ((cb_g[cb] + cr_g[cr]) >> 16));
+        o[x * 3 + 2] = (unsigned char)cats_jpg_clamp(Y + cb_b[cb]);
+      }
+    }
+    free(row[1]); free(row[2]); free(tmp);
+  }
+  return 1;
+}
+
 static int cats_jpg_progressive_decode(const unsigned char *data, size_t size,
                                        cats_jpeg_image *output)
 {
+  cats_jpg_plane planes[3] = {{0}};
   cats_jpg_decoder *d = NULL;
   cats_jpg_prog_comp pc[3];
   const unsigned char *p = data + 2,*end = data + size;
@@ -2294,6 +2415,7 @@ static int cats_jpg_progressive_decode(const unsigned char *data, size_t size,
   mcu_h = d->mv * 8u;
   mx = (d->w + mcu_w - 1u) / mcu_w;
   my = (d->h + mcu_h - 1u) / mcu_h;
+  if (!cats_jpg_planes_alloc(d, mx, my, planes)) { status = CATS_JPEG_NOMEM; goto end_progressive; }
   for (mcu_y = 0; mcu_y < my; mcu_y++)for (mcu_x = 0; mcu_x < mx; mcu_x++) {
       for (i = 0; i < d->nc; i++) {
         cats_jpg_comp *c = &d->comp[i];
@@ -2306,21 +2428,9 @@ static int cats_jpg_progressive_decode(const unsigned char *data, size_t size,
                         d->quant[c->tq], cats_jpg_basis, c->blocks[j]);
         }
       }
-      for (unsigned y = 0; y < mcu_h && mcu_y * mcu_h + y < d->h; y++)
-        for (unsigned x = 0; x < mcu_w && mcu_x * mcu_w + x < d->w; x++) {
-          unsigned oy = mcu_y * mcu_h + y, ox = mcu_x * mcu_w + x;
-          size_t off = ((size_t)oy * d->w + ox) * d->nc;
-          if (d->nc == 1)pixels[off] = cats_jpg_sample(&d->comp[0], x, y, d->mh, d->mv);
-          else {
-            int yy = cats_jpg_sample(&d->comp[0], x, y, d->mh, d->mv);
-            int cb = (int)cats_jpg_sample(&d->comp[1], x, y, d->mh, d->mv) -128;
-            int cr = (int)cats_jpg_sample(&d->comp[2], x, y, d->mh, d->mv) -128;
-            pixels[off] = (unsigned char)cats_jpg_clamp((int)cats_jpg_floor_int(yy + 1.402 * cr + 0.5));
-            pixels[off + 1] = (unsigned char)cats_jpg_clamp((int)cats_jpg_floor_int(yy - 0.344136 * cb - 0.714136 * cr + 0.5));
-            pixels[off + 2] = (unsigned char)cats_jpg_clamp((int)cats_jpg_floor_int(yy + 1.772 * cb + 0.5));
-          }
-        }
+      for (i = 0; i < d->nc; i++)cats_jpg_plane_put(&planes[i], &d->comp[i], mcu_x, mcu_y);
     }
+  if (cats_jpg_planes_finish(d, planes, pixels) != 1) { status = CATS_JPEG_NOMEM; goto end_progressive; }
   output->pixels = pixels;
   output->width = d->w;
   output->height = d->h;
@@ -2328,6 +2438,7 @@ static int cats_jpg_progressive_decode(const unsigned char *data, size_t size,
   pixels = NULL;
   status = CATS_JPEG_OK;
 end_progressive:
+  cats_jpg_planes_free(planes);
   for (i = 0; i < 3; i++)free(pc[i].coeff);
   free(pixels);
   free(d);
@@ -2344,6 +2455,7 @@ static inline int cats_jpeg_decode(const void *src, size_t size, cats_jpeg_image
   cats_jpg_decoder *d = NULL;
   cats_jpg_bits bs;
   unsigned char *result = NULL;
+  cats_jpg_plane planes[3] = {{0}};
   size_t result_size;
   int seen_sof = 0, have_scan = 0, status = CATS_JPEG_INVALID;
   int marker, i, j, seglen;
@@ -2414,28 +2526,14 @@ static inline int cats_jpeg_decode(const void *src, size_t size, cats_jpeg_image
   my = (d->h + mcu_h - 1) / mcu_h;
   if ((size_t)mx * my > UINT_MAX)goto finish;
   total_mcus = mx * my;
+  if (!cats_jpg_planes_alloc(d, mx, my, planes)) { status = CATS_JPEG_NOMEM; goto finish; }
   for (mcu_y = 0; mcu_y < my; mcu_y++)for (mcu_x = 0; mcu_x < mx; mcu_x++) {
       for (i = 0; i < d->scan_n; i++) {
         cats_jpg_comp *c = &d->comp[d->scan_idx[i]];
         for (j = 0; j < c->h * c->v; j++)
           if (!cats_jpg_block(&bs, d, c, c->blocks[j]))goto finish;
       }
-      /* Emit the decoded MCU; clamp at image boundary. */
-      for (unsigned y = 0; y < mcu_h && mcu_y * mcu_h + y < d->h; y++) {
-        for (unsigned x = 0; x < mcu_w && mcu_x * mcu_w + x < d->w; x++) {
-          unsigned iy = mcu_y * mcu_h + y, ix = mcu_x * mcu_w + x;
-          size_t ofs = ((size_t)iy * d->w + ix) * d->nc;
-          if (d->nc == 1)result[ofs] = cats_jpg_sample(&d->comp[0], x, y, d->mh, d->mv);
-          else {
-            int Y = cats_jpg_sample(&d->comp[0], x, y, d->mh, d->mv);
-            int Cb = (int)cats_jpg_sample(&d->comp[1], x, y, d->mh, d->mv) -128;
-            int Cr = (int)cats_jpg_sample(&d->comp[2], x, y, d->mh, d->mv) -128;
-            result[ofs] = (unsigned char)cats_jpg_clamp((int)cats_jpg_floor_int(Y + 1.402 * Cr + 0.5));
-            result[ofs + 1] = (unsigned char)cats_jpg_clamp((int)cats_jpg_floor_int(Y - 0.344136 * Cb - 0.714136 * Cr + 0.5));
-            result[ofs + 2] = (unsigned char)cats_jpg_clamp((int)cats_jpg_floor_int(Y + 1.772 * Cb + 0.5));
-          }
-        }
-      }
+      for (i = 0; i < (int)d->nc; i++)cats_jpg_plane_put(&planes[d->scan_idx[i]], &d->comp[d->scan_idx[i]], mcu_x, mcu_y);
       ++mcu_idx;
       if (d->ri && (mcu_idx % d->ri) == 0 && mcu_idx != total_mcus) {
         if (!cats_jpg_restart(&bs, (int)(mcu_idx / d->ri - 1) % 8))goto finish;
@@ -2449,6 +2547,7 @@ static inline int cats_jpeg_decode(const void *src, size_t size, cats_jpeg_image
     while (tail < end && *tail == 255)tail++;
     if (tail >= end || *tail != 0xd9)goto finish;
   }
+  if (cats_jpg_planes_finish(d, planes, result) != 1) { status = CATS_JPEG_NOMEM; goto finish; }
   output->width = d->w;
   output->height = d->h;
   output->channels = d->nc;
@@ -2456,6 +2555,7 @@ static inline int cats_jpeg_decode(const void *src, size_t size, cats_jpeg_image
   result = NULL;
   status = CATS_JPEG_OK;
 finish:
+  cats_jpg_planes_free(planes);
   free(result);
   free(d);
   return status;

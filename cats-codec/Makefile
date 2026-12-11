@@ -26,7 +26,7 @@ endif
 DIST_NAME    := $(RPM_NAME)-$(RPM_VERSION)
 TARBALL      := $(DIST_NAME).tar
 RPMBUILD_DIR := $(CURDIR)/rpmbuild
-ALSA_HEADER  ?= $(firstword $(wildcard libs/include/alsa.h ../alsa.h))
+ALSA_HEADER  ?= $(firstword $(wildcard libs/include/alsa.h third_party/slibs/alsa.h ../alsa.h))
 RPM_DIST     := $(CURDIR)/.rpm-dist
 PREFIX       ?= /usr/local
 DESTDIR      ?=
@@ -42,6 +42,16 @@ build/cats-ffplay: | cli-libs
 	$(MAKE) -C libs build/cats-ffplay
 	@mkdir -p build
 	ln -sfn ../libs/build/cats-ffplay $@
+endif
+
+WITH_LMPLAYER ?= $(shell pkg-config --exists glfw3 gl alsa && echo 1 || echo 0)
+ifeq ($(WITH_LMPLAYER),1)
+all: build/lmplayer
+.PHONY: build/lmplayer
+build/lmplayer: | cli-libs
+	$(MAKE) -C libs build/lmplayer WITH_LMPLAYER=1
+	@mkdir -p build
+	ln -sfn ../libs/build/lmplayer $@
 endif
 
 CLI_ARCHIVES := libavformat.a libavcodec.a libavfilter.a libswscale.a libswresample.a libavutil.a
@@ -63,10 +73,17 @@ build/%: examples/%.c $(wildcard include/*.h)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $< -lm -o $@
 
-test: build/api_test build/video_test build/all_headers build/cats-ffmpeg build/cats-ffprobe
+test: build/api_test build/video_test build/avc_test build/avif_test build/heic_test build/raw_test build/all_headers build/cats-ffmpeg build/cats-ffprobe
 	./build/api_test
 	./build/video_test
-	./build/all_headers && echo "all 44 headers in one translation unit: ok"
+	./build/avc_test
+	./build/avif_test tests/fixtures
+	./build/heic_test
+	./build/raw_test
+	./build/cats-ffmpeg -y -i tests/fixtures/hevc-intra.hevc build/hevc.ppm
+	./build/cats-ffmpeg -y -i tests/fixtures/heic-still.heic build/heic.ppm
+	cmp build/hevc.ppm build/heic.ppm
+	./build/all_headers && echo "all headers in one translation unit: ok"
 	./build/cats-ffmpeg -formats > /dev/null && echo "cats-ffmpeg: ok"
 	printf 'P6\n1 1\n255\n\000\000\000' > build/probe.ppm
 	test "$$(./build/cats-ffprobe -v error -show_entries stream=width,height -of csv=p=0 build/probe.ppm)" = '1,1'
@@ -134,7 +151,7 @@ rpm: dist-src
 	         $(RPMBUILD_DIR)/SOURCES $(RPMBUILD_DIR)/SPECS $(RPMBUILD_DIR)/SRPMS
 	cp -f $(TARBALL) $(RPMBUILD_DIR)/SOURCES/
 	cp -f $(SPECFILE) $(RPMBUILD_DIR)/SPECS/
-	rpmbuild -bb --define "_topdir $(RPMBUILD_DIR)" $(RPMBUILD_DIR)/SPECS/$(notdir $(SPECFILE))
+	rpmbuild -bb $(RPMBUILD_OPTS) --define "_topdir $(RPMBUILD_DIR)" $(RPMBUILD_DIR)/SPECS/$(notdir $(SPECFILE))
 	@find $(RPMBUILD_DIR)/RPMS -name '*.rpm' -exec cp -f {} . \;
 	@ls -1 $(RPM_NAME)-*.rpm
 

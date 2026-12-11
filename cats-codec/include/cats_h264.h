@@ -13148,15 +13148,17 @@ static inline int cats_h264__headers1719(const cats_h264_exact_stream_v1693 *s, 
   const cats_h264_exact_config_v1693 *c = &s->config;
   unsigned cx = (s->mw * 16u-c->width) / cats_h264__sx1693(c->chroma, 1), cy = (s->mh * 16u-c->height) / cats_h264__sy1693(c->chroma, 1);
   cats_h264__put(&b, 8, s->profile);
-  cats_h264__put(&b, 8, 0);
+  cats_h264__put(&b, 8, s->profile == 66 ? 0xe0 : 0);
   cats_h264__put(&b, 8, s->level);
   cats_h264__ue(&b, 0);
-  cats_h264__ue(&b, c->chroma);
-  if (c->chroma == 3)cats_h264__put(&b, 1, 0);
-  cats_h264__ue(&b, c->depth - 8);
-  cats_h264__ue(&b, c->depth - 8);
-  cats_h264__put(&b, 1, c->residual);
-  cats_h264__put(&b, 1, 0); /* default scaling lists */
+  if (s->profile >= 100) {
+    cats_h264__ue(&b, c->chroma);
+    if (c->chroma == 3)cats_h264__put(&b, 1, 0);
+    cats_h264__ue(&b, c->depth - 8);
+    cats_h264__ue(&b, c->depth - 8);
+    cats_h264__put(&b, 1, c->residual);
+    cats_h264__put(&b, 1, 0); /* default scaling lists */
+  }
   cats_h264__ue(&b, 4); /* log2_max_frame_num_minus4: 8 bits */
   cats_h264__ue(&b, 2);
   cats_h264__ue(&b, maxrefs);

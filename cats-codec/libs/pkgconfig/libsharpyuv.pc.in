@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: libsharpyuv
+Description: Sharp RGB to YUV conversion (CATS)
+Version: 0.4.2
+Libs: -L${libdir} -lsharpyuv
+Cflags: -I${includedir}

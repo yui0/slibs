@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: openjph
+Description: CATS JPEG 2000 Part 15 OpenJPH compatibility library
+Version: 0.25.3
+Libs: -L${libdir} -lopenjph
+Cflags: -I${includedir} -D_FILE_OFFSET_BITS=64

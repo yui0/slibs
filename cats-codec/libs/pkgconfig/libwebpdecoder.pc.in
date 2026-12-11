@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: libwebpdecoder
+Description: WebP decoder (CATS)
+Version: 1.6.0
+Libs: -L${libdir} -lwebpdecoder
+Cflags: -I${includedir}

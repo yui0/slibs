@@ -2638,7 +2638,8 @@ static inline int cats_vorbis_decode_ogg(const uint8_t *data, size_t bytes, size
       pkt.n = 0;
     }
     if (d && d->info.packets && complete && gran != UINT64_MAX) {
-      if (gran > frames)goto done;
+      /* a granule position beyond what was decoded (older ffmpeg encoders miscount) is not fatal: keep the audio */
+      if (gran > frames)gran = frames;
       if (gran < frames) {
         size_t trim = frames - (size_t)gran;
         if (flags & 4) {

@@ -19,7 +19,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include "swresample_internal.h"
+#include "libswresample/swresample.h"
 
 struct SwrContext {
   int64_t ol, il;
@@ -270,6 +270,41 @@ static uint64_t output_advance(const struct SwrContext *s, unsigned count)
          (uint64_t)(count - compensated) * s->irate;
 }
 
+int cats_swr_available(const struct SwrContext *s)
+{
+  uint64_t end, count;
+  if (!s || !s->init || !s->nq)
+    return 0;
+  if (s->irate == s->orate && !s->force_resampling)
+    return (int)s->nq;
+  size_t lookahead = s->flushing ? 0 : s->radius ? (size_t)s->radius : 1;
+  if (s->nq <= lookahead)
+    return 0;
+  end = (s->nq - lookahead) * (uint64_t)s->orate;
+  if (s->phase >= end)
+    return 0;
+  uint64_t remaining = end - s->phase;
+  count = 0;
+  if (s->compensation_left) {
+    unsigned low = 0, high = (unsigned)s->compensation_left;
+    uint64_t full = compensated_advance(s, high);
+    if (full >= remaining) {
+      while (high - low > 1) {
+        unsigned middle = low + (high - low) / 2;
+        if (compensated_advance(s, middle) < remaining)
+          low = middle;
+        else
+          high = middle;
+      }
+      return (int)high;
+    }
+    count = high;
+    remaining -= full;
+  }
+  count += (remaining + s->irate - 1) / s->irate;
+  return count > INT_MAX ? INT_MAX : (int)count;
+}
+
 int64_t swr_get_delay(struct SwrContext *s, int64_t base)
 {
   if (!s || !s->init) {
@@ -378,41 +413,6 @@ static int valid_planes(const uint8_t *const *data, int planar, int channels)
       return 0;
   }
   return 1;
-}
-
-int cats_swr_available(const struct SwrContext *s)
-{
-  uint64_t end, count;
-  if (!s || !s->init || !s->nq)
-    return 0;
-  if (s->irate == s->orate && !s->force_resampling)
-    return (int)s->nq;
-  size_t lookahead = s->flushing ? 0 : s->radius ? (size_t)s->radius : 1;
-  if (s->nq <= lookahead)
-    return 0;
-  end = (s->nq - lookahead) * (uint64_t)s->orate;
-  if (s->phase >= end)
-    return 0;
-  uint64_t remaining = end - s->phase;
-  count = 0;
-  if (s->compensation_left) {
-    unsigned low = 0, high = (unsigned)s->compensation_left;
-    uint64_t full = compensated_advance(s, high);
-    if (full >= remaining) {
-      while (high - low > 1) {
-        unsigned middle = low + (high - low) / 2;
-        if (compensated_advance(s, middle) < remaining)
-          low = middle;
-        else
-          high = middle;
-      }
-      return (int)high;
-    }
-    count = high;
-    remaining -= full;
-  }
-  count += (remaining + s->irate - 1) / s->irate;
-  return count > INT_MAX ? INT_MAX : (int)count;
 }
 
 int cats_swr_input_delay(const struct SwrContext *s)

@@ -236,17 +236,17 @@ static void check_video_packets(AVFormatContext *ctx, const cats_video *decoded)
     if (pkt->pts != pkt->dts)
       reordered++;
     CHECK(pkt->duration == 1);
+    /* The decoder streams: pictures come out in display order as the reorder window allows. */
     ret = avcodec_send_packet(codec, pkt);
     if (ret == AVERROR(EAGAIN)) {
-      CHECK(pkt->flags & AV_PKT_FLAG_KEY);
       count = drain_reordered(codec, frame, decoded, count, 0);
-      CHECK(count == 4);
       boundary++;
       ret = avcodec_send_packet(codec, pkt);
     }
     CHECK(!ret);
+    count = drain_reordered(codec, frame, decoded, count, 0);
   }
-  CHECK(ret == AVERROR_EOF && reordered && boundary == 1);
+  CHECK(ret == AVERROR_EOF && reordered && !boundary);
   CHECK(!avcodec_send_packet(codec, NULL));
   CHECK(drain_reordered(codec, frame, decoded, count, 1) == decoded->frames);
   CHECK(!av_seek_frame(ctx, 0, 5, AVSEEK_FLAG_BACKWARD));
@@ -462,8 +462,41 @@ static void check_interleaved_fragments(const char *path)
   av_free(file.bytes);
 }
 
+static void test_hevc(void)
+{
+  AVFormatContext *format = NULL;
+  AVPacket *packet = av_packet_alloc();
+  AVFrame *frame = av_frame_alloc();
+  File raw = load_file("../tests/fixtures/hevc-intra.hevc");
+  cats_image expected = {0};
+  CHECK(packet && frame && !cats_shared_hevc_decode(raw.bytes, raw.length, &expected));
+  av_free(raw.bytes);
+  CHECK(!avformat_open_input(&format, "../tests/fixtures/hevc-intra.mp4", NULL, NULL));
+  CHECK(format->nb_streams == 1);
+  const AVCodecParameters *par = format->streams[0]->codecpar;
+  CHECK(par->codec_id == AV_CODEC_ID_HEVC && par->extradata_size > 23);
+  const AVCodec *decoder = avcodec_find_decoder_by_name("hevc");
+  CHECK(decoder && decoder == avcodec_find_decoder(AV_CODEC_ID_HEVC));
+  AVCodecContext *codec = avcodec_alloc_context3(decoder);
+  CHECK(codec && !avcodec_parameters_to_context(codec, par) && !avcodec_open2(codec, decoder, NULL));
+  CHECK(!av_read_frame(format, packet) && !avcodec_send_packet(codec, packet));
+  CHECK(!avcodec_receive_frame(codec, frame));
+  CHECK(frame->format == AV_PIX_FMT_RGBA && frame->pts == packet->pts && frame->key_frame);
+  CHECK(frame->width == (int)expected.width && frame->height == (int)expected.height);
+  for (unsigned y = 0; y < expected.height; y++)
+    CHECK(!memcmp(frame->data[0] + y * frame->linesize[0],
+                  expected.rgba + (size_t)y * expected.width * 4, (size_t)expected.width * 4));
+  CHECK(av_read_frame(format, packet) == AVERROR_EOF);
+  av_packet_free(&packet);
+  av_frame_free(&frame);
+  avcodec_free_context(&codec);
+  avformat_close_input(&format);
+  cats_image_free(&expected);
+}
+
 int main(int argc, char **argv)
 {
+  test_hevc();
   CHECK(argc == 3);
   File file = load_file(argv[1]);
   check_decode(argv[1], &file);

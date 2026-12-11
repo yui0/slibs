@@ -8572,106 +8572,6 @@ static inline int cats_webp_encode_animation_v1736(const uint8_t *src, size_t so
 fail: free(p);
   return rc;
 }
-/* Decoder for replacement-only VP8L animation (including exact hidden RGB).
- * max_rgba_bytes=0 defaults to 256 MiB. No blend/disposal or lossy VP8.
- * Returns -3 for unsupported syntax, -4 for output size cap. */
-static inline void cats_webp_anim_free_v1736(cats_webp_anim_result_v1736 *r)
-{
-  if (r) {
-    free(r->rgba);
-    free(r->duration_ms);
-    memset(r, 0, sizeof(*r));
-  }
-}
-static inline int cats_webp_decode_animation_v1736(const uint8_t *src, size_t bytes, size_t max_rgba_bytes, cats_webp_anim_result_v1736 *out)
-{
-  if (!src || !out || bytes < 44u || memcmp(src, "RIFF", 4) || cats_webp_read32(src + 4) != (uint64_t)bytes - 8u || memcmp(src + 8, "WEBPVP8X", 8) || cats_webp_read32(src + 16) != 10u)return -1;
-  if (src[20] & 0xc1u || src[21] || src[22] || src[23])return -1;
-  if (!(src[20] & 2u))return -3;
-  cats_webp_anim_result_v1736 result;
-  memset(&result, 0, sizeof(result));
-  result.width = 1u+cats_webp_anim_read24_v1736(src + 24);
-  result.height = 1u+cats_webp_anim_read24_v1736(src + 27);
-  result.has_alpha = (src[20] >> 4) & 1u;
-  if (!cats_webp_anim_dims_v1736(result.width, result.height))return -1;
-  size_t framebytes = (size_t)result.width * result.height * 4u, count = 0;
-  unsigned anim = 0, actual_alpha = 0;
-  if (!max_rgba_bytes)max_rgba_bytes = 256u * 1024u * 1024u;
-  /* Validate and count frames before allocating expanded output. */
-  for (size_t off = 30; off < bytes;) {
-    if (bytes - off < 8u)return -1;
-    const uint8_t *d = src + off;
-    size_t n = cats_webp_read32(d + 4);
-    if (n > bytes - off - 8u || (n & 1u) > bytes - off - 8u-n)return -1;
-    if (!memcmp(d, "ANIM", 4)) {
-      if (anim || count || n != 6u)return -1;
-      anim = 1;
-      result.background_rgba[0] = d[10];
-      result.background_rgba[1] = d[9];
-      result.background_rgba[2] = d[8];
-      result.background_rgba[3] = d[11];
-      result.loop = (unsigned)d[12] | ((unsigned)d[13] << 8);
-    } else if (!memcmp(d, "ANMF", 4)) {
-      if (!anim || n < 30u || d[23] & 0xfcu)return -1;
-      if (d[23] != 2u || memcmp(d + 24, "VP8L", 4))return -3;
-      size_t payload = cats_webp_read32(d + 28);
-      if (payload < 5u || payload > n - 24u || payload + (payload & 1u) != n - 24u || d[32] != 0x2fu)return -1;
-      unsigned x = 2u * cats_webp_anim_read24_v1736(d + 8), y = 2u * cats_webp_anim_read24_v1736(d + 11), w = 1u+cats_webp_anim_read24_v1736(d + 14), h = 1u+cats_webp_anim_read24_v1736(d + 17);
-      uint32_t header = cats_webp_read32(d + 33);
-      if ((header >> 29) || w != 1u+(header & 0x3fffu) || h != 1u+((header >> 14) & 0x3fffu) || w > result.width || h > result.height || x > result.width - w || y > result.height - h)return -1;
-      actual_alpha |= (header >> 28) & 1u;
-      if (!count && (x || y || w != result.width || h != result.height))return -3;
-      if (++count > max_rgba_bytes / framebytes || count > SIZE_MAX / sizeof(unsigned))return -4;
-    } else if (!memcmp(d, "VP8 ", 4) || !memcmp(d, "VP8L", 4) || !memcmp(d, "ALPH", 4) || !memcmp(d, "VP8X", 4))return -3;
-    off += 8u+n + (n & 1u);
-  }
-  if (!anim || !count || actual_alpha > result.has_alpha)return -1;
-  result.frames = count;
-  result.rgba_bytes = count * framebytes;
-  result.rgba = (uint8_t*)malloc(result.rgba_bytes);
-  result.duration_ms = (unsigned*)malloc(count * sizeof(unsigned));
-  if (!result.rgba || !result.duration_ms) {
-    cats_webp_anim_free_v1736(&result);
-    return -2;
-  }
-  size_t i = 0;
-  int rc = -2;
-  for (size_t off = 30; off < bytes;) {
-    const uint8_t *d = src + off;
-    size_t n = cats_webp_read32(d + 4);
-    if (!memcmp(d, "ANMF", 4)) {
-      unsigned x = 2u * cats_webp_anim_read24_v1736(d + 8), y = 2u * cats_webp_anim_read24_v1736(d + 11), w = 1u+cats_webp_anim_read24_v1736(d + 14), h = 1u+cats_webp_anim_read24_v1736(d + 17);
-      size_t stillbytes = 12u+n - 16u;
-      uint8_t *still = (uint8_t*)malloc(stillbytes),*crop = NULL;
-      size_t cropbytes = 0;
-      cats_webp_info info;
-      if (!still)goto fail;
-      memcpy(still, "RIFF", 4);
-      cats_webp_le32(still + 4, (uint32_t)(stillbytes - 8u));
-      memcpy(still + 8, "WEBP", 4);
-      memcpy(still + 12, d + 24, n - 16u);
-      rc = cats_webp_decode(still, stillbytes, &crop, &cropbytes, &info);
-      free(still);
-      if (rc || info.width != w || info.height != h || cropbytes != (size_t)w * h * 4u) {
-        free(crop);
-        if (!rc)rc = -1;
-        goto fail;
-      }
-      uint8_t *canvas = result.rgba + i * framebytes;
-      if (i)memcpy(canvas, canvas - framebytes, framebytes);
-      for (unsigned yy = 0; yy < h; yy++)memcpy(canvas + 4u * ((size_t)(y + yy) * result.width + x), crop + (size_t)yy * w * 4u, (size_t)w * 4u);
-      free(crop);
-      result.duration_ms[i++] = cats_webp_anim_read24_v1736(d + 20);
-      rc = -2;
-    }
-    off += 8u+n + (n & 1u);
-  }
-  *out = result;
-  return 0;
-fail: cats_webp_anim_free_v1736(&result);
-  return rc;
-}
-
 /* v1737: unified VP8/VP8L animation. A frame may be exact (0), lossy (1),
  * or size-selected (2). Lossy candidates are subject to an absolute visible
  * YUV420 MSE ceiling; alpha is exact. Delta rectangles are only considered
@@ -8965,6 +8865,5953 @@ static inline int cats_webp_encode_mixed_animation_v1737(const uint8_t *src, siz
   return 0;
 }
 
+static const uint8_t cats_vp8d_kf_bmode[10][10][9] = {
+ {
+  {231,120,48,89,115,113,120,152,112},
+  {152,179,64,126,170,118,46,70,95},
+  {175,69,143,80,85,82,72,155,103},
+  {56,58,10,171,218,189,17,13,152},
+  {144,71,10,38,171,213,144,34,26},
+  {114,26,17,163,44,195,21,10,173},
+  {121,24,80,195,26,62,44,64,85},
+  {170,46,55,19,136,160,33,206,71},
+  {63,20,8,114,114,208,12,9,226},
+  {81,40,11,96,182,84,29,16,36}
+ },
+ {
+  {134,183,89,137,98,101,106,165,148},
+  {72,187,100,130,157,111,32,75,80},
+  {66,102,167,99,74,62,40,234,128},
+  {41,53,9,178,241,141,26,8,107},
+  {104,79,12,27,217,255,87,17,7},
+  {74,43,26,146,73,166,49,23,157},
+  {65,38,105,160,51,52,31,115,128},
+  {87,68,71,44,114,51,15,186,23},
+  {47,41,14,110,182,183,21,17,194},
+  {66,45,25,102,197,189,23,18,22}
+ },
+ {
+  {88,88,147,150,42,46,45,196,205},
+  {43,97,183,117,85,38,35,179,61},
+  {39,53,200,87,26,21,43,232,171},
+  {56,34,51,104,114,102,29,93,77},
+  {107,54,32,26,51,1,81,43,31},
+  {39,28,85,171,58,165,90,98,64},
+  {34,22,116,206,23,34,43,166,73},
+  {68,25,106,22,64,171,36,225,114},
+  {34,19,21,102,132,188,16,76,124},
+  {62,18,78,95,85,57,50,48,51}
+ },
+ {
+  {193,101,35,159,215,111,89,46,111},
+  {60,148,31,172,219,228,21,18,111},
+  {112,113,77,85,179,255,38,120,114},
+  {40,42,1,196,245,209,10,25,109},
+  {100,80,8,43,154,1,51,26,71},
+  {88,43,29,140,166,213,37,43,154},
+  {61,63,30,155,67,45,68,1,209},
+  {142,78,78,16,255,128,34,197,171},
+  {41,40,5,102,211,183,4,1,221},
+  {51,50,17,168,209,192,23,25,82}
+ },
+ {
+  {125,98,42,88,104,85,117,175,82},
+  {95,84,53,89,128,100,113,101,45},
+  {75,79,123,47,51,128,81,171,1},
+  {57,17,5,71,102,57,53,41,49},
+  {115,21,2,10,102,255,166,23,6},
+  {38,33,13,121,57,73,26,1,85},
+  {41,10,67,138,77,110,90,47,114},
+  {101,29,16,10,85,128,101,196,26},
+  {57,18,10,102,102,213,34,20,43},
+  {117,20,15,36,163,128,68,1,26}
+ },
+ {
+  {138,31,36,171,27,166,38,44,229},
+  {67,87,58,169,82,115,26,59,179},
+  {63,59,90,180,59,166,93,73,154},
+  {40,40,21,116,143,209,34,39,175},
+  {57,46,22,24,128,1,54,17,37},
+  {47,15,16,183,34,223,49,45,183},
+  {46,17,33,183,6,98,15,32,183},
+  {65,32,73,115,28,128,23,128,205},
+  {40,3,9,115,51,192,18,6,223},
+  {87,37,9,115,59,77,64,21,47}
+ },
+ {
+  {104,55,44,218,9,54,53,130,226},
+  {64,90,70,205,40,41,23,26,57},
+  {54,57,112,184,5,41,38,166,213},
+  {30,34,26,133,152,116,10,32,134},
+  {75,32,12,51,192,255,160,43,51},
+  {39,19,53,221,26,114,32,73,255},
+  {31,9,65,234,2,15,1,118,73},
+  {88,31,35,67,102,85,55,186,85},
+  {56,21,23,111,59,205,45,37,192},
+  {55,38,70,124,73,102,1,34,98}
+ },
+ {
+  {102,61,71,37,34,53,31,243,192},
+  {69,60,71,38,73,119,28,222,37},
+  {68,45,128,34,1,47,11,245,171},
+  {62,17,19,70,146,85,55,62,70},
+  {75,15,9,9,64,255,184,119,16},
+  {37,43,37,154,100,163,85,160,1},
+  {63,9,92,136,28,64,32,201,85},
+  {86,6,28,5,64,255,25,248,1},
+  {56,8,17,132,137,255,55,116,128},
+  {58,15,20,82,135,57,26,121,40}
+ },
+ {
+  {164,50,31,137,154,133,25,35,218},
+  {51,103,44,131,131,123,31,6,158},
+  {86,40,64,135,148,224,45,183,128},
+  {22,26,17,131,240,154,14,1,209},
+  {83,12,13,54,192,255,68,47,28},
+  {45,16,21,91,64,222,7,1,197},
+  {56,21,39,155,60,138,23,102,213},
+  {85,26,85,85,128,128,32,146,171},
+  {18,11,7,63,144,171,4,4,246},
+  {35,27,10,146,174,171,12,26,128}
+ },
+ {
+  {190,80,35,99,180,80,126,54,45},
+  {85,126,47,87,176,51,41,20,32},
+  {101,75,128,139,118,146,116,128,85},
+  {56,41,15,176,236,85,37,9,62},
+  {146,36,19,30,171,255,97,27,20},
+  {71,30,17,119,118,255,17,18,138},
+  {101,38,60,138,55,70,43,26,142},
+  {138,45,61,62,219,1,81,188,64},
+  {32,41,20,117,151,142,20,21,163},
+  {112,19,12,61,195,128,48,4,24}
+ }
+};
+/* ---- VP8 decoder (RFC 6386): key and inter frames, all versions ---- */
+#define CATS_VP8D_MAXREF 4
+enum { CATS_VP8D_DC = 0, CATS_VP8D_V, CATS_VP8D_H, CATS_VP8D_TM, CATS_VP8D_B,
+       CATS_VP8D_NEAREST, CATS_VP8D_NEAR, CATS_VP8D_ZERO, CATS_VP8D_NEW, CATS_VP8D_SPLIT };
+enum { CATS_VP8D_B_DC = 0, CATS_VP8D_B_TM, CATS_VP8D_B_VE, CATS_VP8D_B_HE, CATS_VP8D_B_LD, CATS_VP8D_B_RD,
+       CATS_VP8D_B_VR, CATS_VP8D_B_VL, CATS_VP8D_B_HD, CATS_VP8D_B_HU };
+
+typedef struct {
+  const uint8_t *p, *end;
+  uint32_t value;
+  int range, bits;
+} cats_vp8d_bd;
+
+static inline void cats_vp8d_bd_init(cats_vp8d_bd *b, const uint8_t *p, size_t n)
+{
+  b->p = p;
+  b->end = p + n;
+  b->value = 0;
+  b->range = 255;
+  b->bits = 0;
+  for (int i = 0; i < 2; i++) b->value = (b->value << 8) | (b->p < b->end ? *b->p++ : 0);
+}
+
+static inline int cats_vp8d_read(cats_vp8d_bd *b, unsigned prob)
+{
+  unsigned split = 1u + (((unsigned)(b->range - 1) * prob) >> 8);
+  uint32_t big = split << 8;
+  int ret;
+  if (b->value >= big) { ret = 1; b->range -= (int)split; b->value -= big; }
+  else { ret = 0; b->range = (int)split; }
+  while (b->range < 128) {
+    b->value <<= 1;
+    b->range <<= 1;
+    if (++b->bits == 8) { b->bits = 0; b->value |= (b->p < b->end ? *b->p++ : 0); }
+  }
+  return ret;
+}
+
+static inline unsigned cats_vp8d_lit(cats_vp8d_bd *b, int n)
+{
+  unsigned v = 0;
+  while (n--) v = (v << 1) | (unsigned)cats_vp8d_read(b, 128);
+  return v;
+}
+
+static inline int cats_vp8d_signed(cats_vp8d_bd *b, int n)
+{
+  int v = (int)cats_vp8d_lit(b, n);
+  return cats_vp8d_read(b, 128) ? -v : v;
+}
+
+static inline int cats_vp8d_tree(cats_vp8d_bd *b, const int8_t *tree, const uint8_t *prob)
+{
+  int i = 0;
+  while ((i = tree[i + cats_vp8d_read(b, prob[i >> 1])]) > 0) {}
+  return -i;
+}
+
+static const int8_t cats_vp8d_kf_ymode_tree[8] = {-CATS_VP8D_B, 2, 4, 6, -CATS_VP8D_DC, -CATS_VP8D_V, -CATS_VP8D_H, -CATS_VP8D_TM};
+static const int8_t cats_vp8d_ymode_tree[8] = {-CATS_VP8D_DC, 2, 4, 6, -CATS_VP8D_V, -CATS_VP8D_H, -CATS_VP8D_TM, -CATS_VP8D_B};
+static const int8_t cats_vp8d_uvmode_tree[6] = {-CATS_VP8D_DC, 2, -CATS_VP8D_V, 4, -CATS_VP8D_H, -CATS_VP8D_TM};
+static const int8_t cats_vp8d_bmode_tree[18] = {
+  -CATS_VP8D_B_DC, 2, -CATS_VP8D_B_TM, 4, -CATS_VP8D_B_VE, 6, 8, 12, -CATS_VP8D_B_HE, 10,
+  -CATS_VP8D_B_RD, -CATS_VP8D_B_VR, -CATS_VP8D_B_LD, 14, -CATS_VP8D_B_VL, 16, -CATS_VP8D_B_HD, -CATS_VP8D_B_HU};
+static const uint8_t cats_vp8d_kf_ymode_prob[4] = {145, 156, 163, 128};
+static const uint8_t cats_vp8d_kf_uv_prob[3] = {142, 114, 183};
+static const uint8_t cats_vp8d_def_ymode_prob[4] = {112, 86, 140, 37};
+static const uint8_t cats_vp8d_def_uv_prob[3] = {162, 101, 204};
+static const uint8_t cats_vp8d_bmode_prob[9] = {120, 90, 79, 133, 87, 85, 80, 111, 151};
+static const uint8_t cats_vp8d_mode_ctx[6][4] = {
+  {7, 1, 1, 143}, {14, 18, 14, 107}, {135, 64, 57, 68}, {60, 56, 128, 65}, {159, 134, 128, 34}, {234, 188, 128, 28}};
+static const uint8_t cats_vp8d_sub_mv_prob[5][3] = {{147, 136, 18}, {106, 145, 1}, {179, 121, 1}, {223, 1, 34}, {208, 1, 1}};
+static const uint8_t cats_vp8d_split_prob[3] = {110, 111, 150};
+static const uint8_t cats_vp8d_def_mv[2][19] = {
+  {162, 128, 225, 146, 172, 147, 214, 39, 156, 128, 129, 132, 75, 145, 178, 206, 239, 254, 254},
+  {164, 128, 204, 170, 119, 235, 140, 230, 228, 128, 130, 130, 74, 148, 180, 203, 236, 254, 254}};
+static const uint8_t cats_vp8d_mv_update[2][19] = {
+  {237, 246, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 250, 250, 252, 254, 254},
+  {231, 243, 245, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 251, 251, 254, 254, 254}};
+static const int8_t cats_vp8d_small_mv_tree[14] = {2, 8, 4, 6, -0, -1, -2, -3, 10, 12, -4, -5, -6, -7};
+/* split layouts: block -> partition index */
+static const uint8_t cats_vp8d_split_map[4][16] = {
+  {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1},
+  {0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1},
+  {0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3},
+  {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}};
+static const uint8_t cats_vp8d_split_count[4] = {2, 2, 4, 16};
+static const uint8_t cats_vp8d_band17[17] = {0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0};
+static const uint8_t cats_vp8d_cat3[] = {173, 148, 140, 0};
+static const uint8_t cats_vp8d_cat4[] = {176, 155, 140, 135, 0};
+static const uint8_t cats_vp8d_cat5[] = {180, 157, 141, 134, 130, 0};
+static const uint8_t cats_vp8d_cat6[] = {254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0};
+static const uint8_t *const cats_vp8d_cat3456[4] = {cats_vp8d_cat3, cats_vp8d_cat4, cats_vp8d_cat5, cats_vp8d_cat6};
+static const int8_t cats_vp8d_sixtap[8][6] = {
+  {0, 0, 128, 0, 0, 0}, {0, -6, 123, 12, -1, 0}, {2, -11, 108, 36, -8, 1}, {0, -9, 93, 50, -6, 0},
+  {3, -16, 77, 77, -16, 3}, {0, -6, 50, 93, -9, 0}, {1, -8, 36, 108, -11, 2}, {0, -1, 12, 123, -6, 0}};
+
+typedef struct { int16_t row, col; } cats_vp8d_mv;
+
+typedef struct {
+  uint8_t ymode, uvmode, ref, segment, skip, has_coeffs;
+  cats_vp8d_mv mv;
+  uint8_t bmode[16];
+  cats_vp8d_mv bmv[16];
+} cats_vp8d_mb;
+
+typedef struct {
+  uint8_t *plane[3];
+  unsigned stride[3];
+  int refs;
+} cats_vp8d_frame;
+
+typedef struct {
+  uint8_t coef[4][8][3][11];
+  uint8_t mv[2][19];
+  uint8_t ymode[4], uvmode[3];
+} cats_vp8d_probs;
+
+typedef struct {
+  unsigned width, height, mbw, mbh;
+  int have_key;
+  cats_vp8d_probs probs, saved;
+  cats_vp8d_frame *fr[CATS_VP8D_MAXREF]; /* 0 current, 1 last, 2 golden, 3 altref */
+  int sign_bias[4];
+  int seg_enabled, seg_update_map, seg_abs;
+  int8_t seg_quant[4], seg_lf[4];
+  uint8_t seg_prob[3];
+  int lf_delta_enabled;
+  int8_t ref_lf[4], mode_lf[4];
+  int filter_type, filter_level, sharpness;
+  int version;
+  int key_frame, show_frame;
+  int q_index, qd[5];
+  int mb_no_coeff_skip, prob_skip;
+  int prob_intra, prob_last, prob_gf;
+  cats_vp8d_mb *mb;      /* (mbw + 1) * (mbh + 1) with a border row/column at index 0 */
+  uint8_t *segmap;
+  uint8_t *above_nz;     /* mbw * 9: 4 Y, 2 U, 2 V, 1 Y2 */
+  uint8_t left_nz[9];
+  int16_t (*coef)[25][16];
+} cats_vp8d;
+
+static inline cats_vp8d_mb *cats_vp8d_at(const cats_vp8d *d, int mx, int my)
+{
+  return d->mb + (size_t)(my + 1) * (d->mbw + 1) + (size_t)(mx + 1);
+}
+
+static inline void cats_vp8d_frame_release(cats_vp8d_frame **f)
+{
+  if (*f && --(*f)->refs <= 0) {
+    free((*f)->plane[0]);
+    free(*f);
+  }
+  *f = NULL;
+}
+
+static inline cats_vp8d_frame *cats_vp8d_frame_new(unsigned aw, unsigned ah)
+{
+  cats_vp8d_frame *f = (cats_vp8d_frame *)calloc(1, sizeof *f);
+  size_t ys = (size_t)aw * ah, cs = (size_t)(aw / 2) * (ah / 2);
+  if (!f) return NULL;
+  f->plane[0] = (uint8_t *)calloc(ys + 2 * cs + 16, 1);
+  if (!f->plane[0]) { free(f); return NULL; }
+  f->plane[1] = f->plane[0] + ys;
+  f->plane[2] = f->plane[1] + cs;
+  f->stride[0] = aw;
+  f->stride[1] = f->stride[2] = aw / 2;
+  f->refs = 1;
+  return f;
+}
+
+static inline void cats_vp8d_free(cats_vp8d *d)
+{
+  if (!d) return;
+  for (int i = 0; i < CATS_VP8D_MAXREF; i++) cats_vp8d_frame_release(&d->fr[i]);
+  free(d->mb);
+  free(d->segmap);
+  free(d->above_nz);
+  free(d->coef);
+  free(d);
+}
+
+static inline void cats_vp8d_default_probs(cats_vp8d_probs *p)
+{
+  memcpy(p->coef, cats_vpx__default, sizeof p->coef);
+  memcpy(p->mv, cats_vp8d_def_mv, sizeof p->mv);
+  memcpy(p->ymode, cats_vp8d_def_ymode_prob, 4);
+  memcpy(p->uvmode, cats_vp8d_def_uv_prob, 3);
+}
+
+static inline int cats_vp8d_resize(cats_vp8d *d, unsigned w, unsigned h)
+{
+  unsigned mbw = (w + 15) / 16, mbh = (h + 15) / 16;
+  for (int i = 0; i < CATS_VP8D_MAXREF; i++) cats_vp8d_frame_release(&d->fr[i]);
+  free(d->mb); free(d->segmap); free(d->above_nz);
+  d->mb = NULL; d->segmap = NULL; d->above_nz = NULL;
+  d->width = w; d->height = h; d->mbw = mbw; d->mbh = mbh;
+  d->mb = (cats_vp8d_mb *)calloc((size_t)(mbw + 1) * (mbh + 1), sizeof *d->mb);
+  d->segmap = (uint8_t *)calloc((size_t)mbw * mbh, 1);
+  d->above_nz = (uint8_t *)calloc((size_t)mbw * 9, 1);
+  if (!d->mb || !d->segmap || !d->above_nz) return 0;
+  return 1;
+}
+
+/* ---- residual decoding ---- */
+static inline int cats_vp8d_large(cats_vp8d_bd *b, const uint8_t *p)
+{
+  int v;
+  if (!cats_vp8d_read(b, p[3])) {
+    if (!cats_vp8d_read(b, p[4])) v = 2;
+    else v = 3 + cats_vp8d_read(b, p[5]);
+  } else if (!cats_vp8d_read(b, p[6])) {
+    if (!cats_vp8d_read(b, p[7])) v = 5 + cats_vp8d_read(b, 159);
+    else { v = 7 + 2 * cats_vp8d_read(b, 165); v += cats_vp8d_read(b, 145); }
+  } else {
+    int bit1 = cats_vp8d_read(b, p[8]);
+    int bit0 = cats_vp8d_read(b, p[9 + bit1]);
+    int cat = 2 * bit1 + bit0;
+    const uint8_t *t = cats_vp8d_cat3456[cat];
+    v = 0;
+    for (; *t; ++t) v += v + cats_vp8d_read(b, *t);
+    v += 3 + (8 << cat);
+  }
+  return v;
+}
+
+static inline int cats_vp8d_block_tokens(cats_vp8d_bd *b, uint8_t (*prob)[3][11], int ctx, int first, const int dq[2], int16_t *out)
+{
+  int n = first;
+  const uint8_t *p = prob[cats_vp8d_band17[n]][ctx];
+  for (; n < 16; ++n) {
+    if (!cats_vp8d_read(b, p[0])) return n;
+    while (!cats_vp8d_read(b, p[1])) {
+      p = prob[cats_vp8d_band17[++n]][0];
+      if (n == 16) return 16;
+    }
+    {
+      uint8_t (*pc)[11] = prob[cats_vp8d_band17[n + 1]];
+      int v;
+      if (!cats_vp8d_read(b, p[2])) { v = 1; p = pc[1]; }
+      else { v = cats_vp8d_large(b, p); p = pc[2]; }
+      if (cats_vp8d_read(b, 128)) v = -v;
+      out[cats_vpx__zig[n]] = (int16_t)(v * dq[n > 0]);
+    }
+  }
+  return 16;
+}
+
+static inline int cats_vp8d_clampq(int q) { return q < 0 ? 0 : q > 127 ? 127 : q; }
+
+static inline void cats_vp8d_dequant(const cats_vp8d *d, int seg, int dq[3][2])
+{
+  int q = d->q_index;
+  if (d->seg_enabled) q = d->seg_abs ? d->seg_quant[seg] : q + d->seg_quant[seg];
+  q = cats_vp8d_clampq(q);
+  /* 0..1 y1, 2..3 y2, 4..5 uv (dc, ac) laid out as dq[plane][dc/ac] */
+  dq[0][0] = cats_vpx__dc[cats_vp8d_clampq(q + d->qd[0])];
+  dq[0][1] = cats_vpx__ac[q];
+  dq[1][0] = cats_vpx__dc[cats_vp8d_clampq(q + d->qd[1])] * 2;
+  dq[1][1] = cats_vpx__ac[cats_vp8d_clampq(q + d->qd[2])] * 155 / 100;
+  if (dq[1][1] < 8) dq[1][1] = 8;
+  dq[2][0] = cats_vpx__dc[cats_vp8d_clampq(q + d->qd[3])];
+  if (dq[2][0] > 132) dq[2][0] = 132;
+  dq[2][1] = cats_vpx__ac[cats_vp8d_clampq(q + d->qd[4])];
+}
+
+static inline void cats_vp8d_iwht(const int16_t *in, int16_t *out)
+{
+  int tmp[16], i;
+  for (i = 0; i < 4; i++) {
+    int a1 = in[i] + in[12 + i], b1 = in[4 + i] + in[8 + i], c1 = in[4 + i] - in[8 + i], d1 = in[i] - in[12 + i];
+    tmp[i] = a1 + b1; tmp[4 + i] = c1 + d1; tmp[8 + i] = a1 - b1; tmp[12 + i] = d1 - c1;
+  }
+  for (i = 0; i < 4; i++) {
+    int a1 = tmp[4 * i] + tmp[4 * i + 3], b1 = tmp[4 * i + 1] + tmp[4 * i + 2];
+    int c1 = tmp[4 * i + 1] - tmp[4 * i + 2], d1 = tmp[4 * i] - tmp[4 * i + 3];
+    out[4 * i] = (int16_t)((a1 + b1 + 3) >> 3);
+    out[4 * i + 1] = (int16_t)((c1 + d1 + 3) >> 3);
+    out[4 * i + 2] = (int16_t)((a1 - b1 + 3) >> 3);
+    out[4 * i + 3] = (int16_t)((d1 - c1 + 3) >> 3);
+  }
+}
+
+static inline uint8_t cats_vp8d_clip8(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
+
+static inline void cats_vp8d_idct_add(const int16_t *in, uint8_t *dst, unsigned stride)
+{
+  int tmp[16], i;
+  for (i = 0; i < 4; i++) {
+    int a1 = in[i] + in[8 + i], b1 = in[i] - in[8 + i];
+    int t1 = (in[4 + i] * 35468) >> 16, t2 = in[12 + i] + ((in[12 + i] * 20091) >> 16);
+    int c1 = t1 - t2;
+    t1 = in[4 + i] + ((in[4 + i] * 20091) >> 16);
+    t2 = (in[12 + i] * 35468) >> 16;
+    {
+      int d1 = t1 + t2;
+      tmp[i] = (int16_t)(a1 + d1); tmp[12 + i] = (int16_t)(a1 - d1);
+      tmp[4 + i] = (int16_t)(b1 + c1); tmp[8 + i] = (int16_t)(b1 - c1);
+    }
+  }
+  for (i = 0; i < 4; i++) {
+    const int *ip = tmp + 4 * i;
+    int a1 = ip[0] + ip[2], b1 = ip[0] - ip[2];
+    int t1 = (ip[1] * 35468) >> 16, t2 = ip[3] + ((ip[3] * 20091) >> 16);
+    int c1 = t1 - t2;
+    t1 = ip[1] + ((ip[1] * 20091) >> 16);
+    t2 = (ip[3] * 35468) >> 16;
+    {
+      int d1 = t1 + t2;
+      uint8_t *o = dst + (size_t)i * stride;
+      o[0] = cats_vp8d_clip8(o[0] + ((a1 + d1 + 4) >> 3));
+      o[3] = cats_vp8d_clip8(o[3] + ((a1 - d1 + 4) >> 3));
+      o[1] = cats_vp8d_clip8(o[1] + ((b1 + c1 + 4) >> 3));
+      o[2] = cats_vp8d_clip8(o[2] + ((b1 - c1 + 4) >> 3));
+    }
+  }
+}
+/* ---- mode / motion vector parsing ---- */
+static inline int cats_vp8d_mv_comp(cats_vp8d_bd *b, const uint8_t *p)
+{
+  int a = 0;
+  if (cats_vp8d_read(b, p[0])) {
+    int i;
+    for (i = 0; i < 3; i++) a += cats_vp8d_read(b, p[9 + i]) << i;
+    for (i = 9; i > 3; i--) a += cats_vp8d_read(b, p[9 + i]) << i;
+    if (!(a & 0xfff0) || cats_vp8d_read(b, p[9 + 3])) a += 8;
+  } else {
+    a = cats_vp8d_tree(b, cats_vp8d_small_mv_tree, p + 2);
+  }
+  return a && cats_vp8d_read(b, p[1]) ? -a : a;
+}
+
+static inline cats_vp8d_mv cats_vp8d_read_mv(cats_vp8d *d, cats_vp8d_bd *b)
+{
+  cats_vp8d_mv m;
+  m.row = (int16_t)(cats_vp8d_mv_comp(b, d->probs.mv[0]) * 2);
+  m.col = (int16_t)(cats_vp8d_mv_comp(b, d->probs.mv[1]) * 2);
+  return m;
+}
+
+static inline int cats_vp8d_mv_eq(cats_vp8d_mv a, cats_vp8d_mv b) { return a.row == b.row && a.col == b.col; }
+static inline int cats_vp8d_mv_zero(cats_vp8d_mv a) { return !a.row && !a.col; }
+
+static inline cats_vp8d_mv cats_vp8d_clamp_mv(cats_vp8d_mv m, int mx, int my, const cats_vp8d *d)
+{
+  int l = -(mx * 16 << 3) - (16 << 3), r = (((int)d->mbw - 1 - mx) * 16 << 3) + (16 << 3);
+  int t = -(my * 16 << 3) - (16 << 3), bt = (((int)d->mbh - 1 - my) * 16 << 3) + (16 << 3);
+  if (m.col < l) m.col = (int16_t)l; else if (m.col > r) m.col = (int16_t)r;
+  if (m.row < t) m.row = (int16_t)t; else if (m.row > bt) m.row = (int16_t)bt;
+  return m;
+}
+
+static inline cats_vp8d_mv cats_vp8d_bias(const cats_vp8d *d, const cats_vp8d_mb *n, int ref)
+{
+  cats_vp8d_mv m = n->mv;
+  if (d->sign_bias[n->ref] != d->sign_bias[ref]) { m.row = (int16_t)-m.row; m.col = (int16_t)-m.col; }
+  return m;
+}
+
+static inline void cats_vp8d_parse_mb(cats_vp8d *d, cats_vp8d_bd *b, int mx, int my)
+{
+  cats_vp8d_mb *mb = cats_vp8d_at(d, mx, my);
+  cats_vp8d_mb *above = mb - (d->mbw + 1), *left = mb - 1;
+  int i;
+  memset(mb, 0, sizeof *mb);
+  if (d->seg_update_map) {
+    int s;
+    if (cats_vp8d_read(b, d->seg_prob[0])) s = 2 + cats_vp8d_read(b, d->seg_prob[2]);
+    else s = cats_vp8d_read(b, d->seg_prob[1]);
+    d->segmap[(size_t)my * d->mbw + mx] = (uint8_t)s;
+  }
+  mb->segment = d->seg_enabled ? d->segmap[(size_t)my * d->mbw + mx] : 0;
+  mb->skip = d->mb_no_coeff_skip ? (uint8_t)cats_vp8d_read(b, (unsigned)d->prob_skip) : 0;
+  if (d->key_frame) {
+    mb->ref = 0;
+    mb->ymode = (uint8_t)cats_vp8d_tree(b, cats_vp8d_kf_ymode_tree, cats_vp8d_kf_ymode_prob);
+    if (mb->ymode == CATS_VP8D_B) {
+      for (i = 0; i < 16; i++) {
+        int a = i < 4 ? above->bmode[12 + i] : mb->bmode[i - 4];
+        int l = (i & 3) == 0 ? left->bmode[i + 3] : mb->bmode[i - 1];
+        mb->bmode[i] = (uint8_t)cats_vp8d_tree(b, cats_vp8d_bmode_tree, cats_vp8d_kf_bmode[a][l]);
+      }
+    } else {
+      static const uint8_t map[4] = {CATS_VP8D_B_DC, CATS_VP8D_B_VE, CATS_VP8D_B_HE, CATS_VP8D_B_TM};
+      memset(mb->bmode, map[mb->ymode], 16);
+    }
+    mb->uvmode = (uint8_t)cats_vp8d_tree(b, cats_vp8d_uvmode_tree, cats_vp8d_kf_uv_prob);
+    return;
+  }
+  if (!cats_vp8d_read(b, (unsigned)d->prob_intra)) {
+    mb->ref = 0;
+    mb->ymode = (uint8_t)cats_vp8d_tree(b, cats_vp8d_ymode_tree, d->probs.ymode);
+    if (mb->ymode == CATS_VP8D_B) {
+      for (i = 0; i < 16; i++) mb->bmode[i] = (uint8_t)cats_vp8d_tree(b, cats_vp8d_bmode_tree, cats_vp8d_bmode_prob);
+    }
+    mb->uvmode = (uint8_t)cats_vp8d_tree(b, cats_vp8d_uvmode_tree, d->probs.uvmode);
+    return;
+  }
+  {
+    int ref = 1, cnt[4] = {0, 0, 0, 0};
+    cats_vp8d_mv near_mvs[4], best, nearest, nearv;
+    cats_vp8d_mv *mvp = near_mvs;
+    int *cntx = cnt;
+    uint8_t p[4];
+    if (cats_vp8d_read(b, (unsigned)d->prob_last)) ref = 2 + cats_vp8d_read(b, (unsigned)d->prob_gf);
+    mb->ref = (uint8_t)ref;
+    memset(near_mvs, 0, sizeof near_mvs);
+    if (above->ref) {
+      if (!cats_vp8d_mv_zero(above->mv)) { *++mvp = cats_vp8d_bias(d, above, ref); ++cntx; }
+      *cntx += 2;
+    }
+    if (left->ref) {
+      if (!cats_vp8d_mv_zero(left->mv)) {
+        cats_vp8d_mv t = cats_vp8d_bias(d, left, ref);
+        if (!cats_vp8d_mv_eq(t, *mvp)) { *++mvp = t; ++cntx; }
+        *cntx += 2;
+      } else cnt[0] += 2;
+    }
+    {
+      cats_vp8d_mb *al = above - 1;
+      if (al->ref) {
+        if (!cats_vp8d_mv_zero(al->mv)) {
+          cats_vp8d_mv t = cats_vp8d_bias(d, al, ref);
+          if (!cats_vp8d_mv_eq(t, *mvp)) { *++mvp = t; ++cntx; }
+          *cntx += 1;
+        } else cnt[0] += 1;
+      }
+      if (cnt[3] && cats_vp8d_mv_eq(*mvp, near_mvs[1])) cnt[1] += 1;
+      cnt[3] = ((above->ymode == CATS_VP8D_SPLIT) + (left->ymode == CATS_VP8D_SPLIT)) * 2 + (al->ymode == CATS_VP8D_SPLIT);
+    }
+    if (cnt[2] > cnt[1]) {
+      int t = cnt[1]; cnt[1] = cnt[2]; cnt[2] = t;
+      { cats_vp8d_mv tm = near_mvs[1]; near_mvs[1] = near_mvs[2]; near_mvs[2] = tm; }
+    }
+    if (cnt[1] >= cnt[0]) near_mvs[0] = near_mvs[1];
+    best = cats_vp8d_clamp_mv(near_mvs[0], mx, my, d);
+    nearest = cats_vp8d_clamp_mv(near_mvs[1], mx, my, d);
+    nearv = cats_vp8d_clamp_mv(near_mvs[2], mx, my, d);
+    for (i = 0; i < 4; i++) p[i] = cats_vp8d_mode_ctx[cnt[i]][i];
+    if (!cats_vp8d_read(b, p[0])) mb->ymode = CATS_VP8D_ZERO;
+    else if (!cats_vp8d_read(b, p[1])) { mb->ymode = CATS_VP8D_NEAREST; mb->mv = nearest; }
+    else if (!cats_vp8d_read(b, p[2])) { mb->ymode = CATS_VP8D_NEAR; mb->mv = nearv; }
+    else if (!cats_vp8d_read(b, p[3])) {
+      cats_vp8d_mv r = cats_vp8d_read_mv(d, b);
+      mb->ymode = CATS_VP8D_NEW;
+      mb->mv.row = (int16_t)(r.row + best.row);
+      mb->mv.col = (int16_t)(r.col + best.col);
+    } else {
+      int part = cats_vp8d_read(b, cats_vp8d_split_prob[0]) ? (cats_vp8d_read(b, cats_vp8d_split_prob[1]) ? 2 + 0 : 0) : 3;
+      int k, n;
+      /* tree: MV_16 = "0", quarters = "10", top_bottom = "110", left_right = "111" */
+      if (part == 2) part = cats_vp8d_read(b, cats_vp8d_split_prob[2]) ? 1 : 0;
+      else if (part == 0) part = 2;
+      mb->ymode = CATS_VP8D_SPLIT;
+      n = cats_vp8d_split_count[part];
+      for (k = 0; k < n; k++) {
+        int first = 0, ctx, sub;
+        cats_vp8d_mv lm, am, v;
+        while (cats_vp8d_split_map[part][first] != k) first++;
+        if (first & 3) lm = mb->bmv[first - 1];
+        else lm = left->ymode == CATS_VP8D_SPLIT ? left->bmv[first + 3] : left->mv;
+        if (first >> 2) am = mb->bmv[first - 4];
+        else am = above->ymode == CATS_VP8D_SPLIT ? above->bmv[first + 12] : above->mv;
+        {
+          int lez = cats_vp8d_mv_zero(lm), aez = cats_vp8d_mv_zero(am), lea = cats_vp8d_mv_eq(lm, am);
+          ctx = lea && lez ? 4 : lea ? 3 : aez ? 2 : lez ? 1 : 0;
+        }
+        if (!cats_vp8d_read(b, cats_vp8d_sub_mv_prob[ctx][0])) sub = 0;
+        else if (!cats_vp8d_read(b, cats_vp8d_sub_mv_prob[ctx][1])) sub = 1;
+        else if (!cats_vp8d_read(b, cats_vp8d_sub_mv_prob[ctx][2])) sub = 2;
+        else sub = 3;
+        if (sub == 0) v = lm;
+        else if (sub == 1) v = am;
+        else if (sub == 2) { v.row = 0; v.col = 0; }
+        else {
+          cats_vp8d_mv r = cats_vp8d_read_mv(d, b);
+          v.row = (int16_t)(r.row + best.row);
+          v.col = (int16_t)(r.col + best.col);
+        }
+        for (i = 0; i < 16; i++) if (cats_vp8d_split_map[part][i] == k) mb->bmv[i] = v;
+      }
+      mb->mv = mb->bmv[15];
+    }
+    if (mb->ymode != CATS_VP8D_SPLIT) for (i = 0; i < 16; i++) mb->bmv[i] = mb->mv;
+  }
+}
+
+/* ---- intra prediction ---- */
+static inline int cats_vp8d_px(const cats_vp8d_frame *f, int plane, int x, int y, int aw)
+{
+  if (y < 0) return 127;
+  if (x < 0) return 129;
+  if (x >= aw) x = aw - 1;
+  return f->plane[plane][(size_t)y * f->stride[plane] + (unsigned)x];
+}
+
+static inline void cats_vp8d_pred_block(cats_vp8d_frame *f, int plane, int x0, int y0, int n, int mode, int aw, int avail_top, int avail_left)
+{
+  uint8_t *dst = f->plane[plane] + (size_t)y0 * f->stride[plane] + (unsigned)x0;
+  unsigned st = f->stride[plane];
+  int i, j, v = 0;
+  int shift = n == 16 ? 3 : 2;
+  switch (mode) {
+    case CATS_VP8D_DC: {
+      int sum = 0, cnt = 0;
+      if (avail_top) { for (i = 0; i < n; i++) sum += dst[i - (int)st]; cnt++; }
+      if (avail_left) { for (i = 0; i < n; i++) sum += dst[(int)st * i - 1]; cnt++; }
+      if (cnt == 2) v = (sum + n) >> (shift + 2);
+      else if (cnt == 1) v = (sum + (n >> 1)) >> (shift + 1);
+      else v = 128;
+      for (j = 0; j < n; j++) memset(dst + (size_t)j * st, v, (size_t)n);
+      break;
+    }
+    case CATS_VP8D_V:
+      for (j = 0; j < n; j++) for (i = 0; i < n; i++) dst[(size_t)j * st + i] = (uint8_t)cats_vp8d_px(f, plane, x0 + i, y0 - 1, aw);
+      break;
+    case CATS_VP8D_H:
+      for (j = 0; j < n; j++) for (i = 0; i < n; i++) dst[(size_t)j * st + i] = (uint8_t)cats_vp8d_px(f, plane, x0 - 1, y0 + j, aw);
+      break;
+    default: {
+      int p = cats_vp8d_px(f, plane, x0 - 1, y0 - 1, aw);
+      for (j = 0; j < n; j++) {
+        int l = cats_vp8d_px(f, plane, x0 - 1, y0 + j, aw);
+        for (i = 0; i < n; i++) dst[(size_t)j * st + i] = cats_vp8d_clip8(l + cats_vp8d_px(f, plane, x0 + i, y0 - 1, aw) - p);
+      }
+    }
+  }
+}
+
+static inline int cats_vp8d_avg3(int x, int y, int z) { return (x + y + y + z + 2) >> 2; }
+static inline int cats_vp8d_avg2(int x, int y) { return (x + y + 1) >> 1; }
+
+/* 4x4 subblock prediction; A[-1..7] above (A[-1] = corner), L[0..3] left */
+static inline void cats_vp8d_pred4(uint8_t *dst, unsigned st, int mode, const int *A, const int *L)
+{
+  int B[4][4], E[9], r, c;
+  E[0] = L[3]; E[1] = L[2]; E[2] = L[1]; E[3] = L[0]; E[4] = A[-1];
+  E[5] = A[0]; E[6] = A[1]; E[7] = A[2]; E[8] = A[3];
+#define AV3(p) cats_vp8d_avg3((p)[-1], (p)[0], (p)[1])
+#define AV2(p) cats_vp8d_avg2((p)[0], (p)[1])
+  switch (mode) {
+    case CATS_VP8D_B_DC: {
+      int v = 4;
+      for (c = 0; c < 4; c++) v += A[c] + L[c];
+      v >>= 3;
+      for (r = 0; r < 4; r++) for (c = 0; c < 4; c++) B[r][c] = v;
+      break;
+    }
+    case CATS_VP8D_B_TM:
+      for (r = 0; r < 4; r++) for (c = 0; c < 4; c++) B[r][c] = cats_vp8d_clip8(L[r] + A[c] - A[-1]);
+      break;
+    case CATS_VP8D_B_VE:
+      for (c = 0; c < 4; c++) { int v = AV3(A + c); B[0][c] = B[1][c] = B[2][c] = B[3][c] = v; }
+      break;
+    case CATS_VP8D_B_HE: {
+      int Lm[6];
+      Lm[0] = A[-1]; Lm[1] = L[0]; Lm[2] = L[1]; Lm[3] = L[2]; Lm[4] = L[3]; Lm[5] = L[3];
+      for (r = 0; r < 4; r++) { int v = cats_vp8d_avg3(Lm[r], Lm[r + 1], Lm[r + 2]); B[r][0] = B[r][1] = B[r][2] = B[r][3] = v; }
+      break;
+    }
+    case CATS_VP8D_B_LD:
+      B[0][0] = AV3(A + 1);
+      B[0][1] = B[1][0] = AV3(A + 2);
+      B[0][2] = B[1][1] = B[2][0] = AV3(A + 3);
+      B[0][3] = B[1][2] = B[2][1] = B[3][0] = AV3(A + 4);
+      B[1][3] = B[2][2] = B[3][1] = AV3(A + 5);
+      B[2][3] = B[3][2] = AV3(A + 6);
+      B[3][3] = cats_vp8d_avg3(A[6], A[7], A[7]);
+      break;
+    case CATS_VP8D_B_RD:
+      B[3][0] = AV3(E + 1);
+      B[3][1] = B[2][0] = AV3(E + 2);
+      B[3][2] = B[2][1] = B[1][0] = AV3(E + 3);
+      B[3][3] = B[2][2] = B[1][1] = B[0][0] = AV3(E + 4);
+      B[2][3] = B[1][2] = B[0][1] = AV3(E + 5);
+      B[1][3] = B[0][2] = AV3(E + 6);
+      B[0][3] = AV3(E + 7);
+      break;
+    case CATS_VP8D_B_VR:
+      B[3][0] = AV3(E + 2);
+      B[2][0] = AV3(E + 3);
+      B[3][1] = B[1][0] = AV3(E + 4);
+      B[2][1] = B[0][0] = AV2(E + 4);
+      B[3][2] = B[1][1] = AV3(E + 5);
+      B[2][2] = B[0][1] = AV2(E + 5);
+      B[3][3] = B[1][2] = AV3(E + 6);
+      B[2][3] = B[0][2] = AV2(E + 6);
+      B[1][3] = AV3(E + 7);
+      B[0][3] = AV2(E + 7);
+      break;
+    case CATS_VP8D_B_VL:
+      B[0][0] = AV2(A);
+      B[1][0] = AV3(A + 1);
+      B[2][0] = B[0][1] = AV2(A + 1);
+      B[1][1] = B[3][0] = AV3(A + 2);
+      B[2][1] = B[0][2] = AV2(A + 2);
+      B[3][1] = B[1][2] = AV3(A + 3);
+      B[2][2] = B[0][3] = AV2(A + 3);
+      B[3][2] = B[1][3] = AV3(A + 4);
+      B[2][3] = AV3(A + 5);
+      B[3][3] = AV3(A + 6);
+      break;
+    case CATS_VP8D_B_HD:
+      B[3][0] = AV2(E);
+      B[3][1] = AV3(E + 1);
+      B[2][0] = B[3][2] = AV2(E + 1);
+      B[2][1] = B[3][3] = AV3(E + 2);
+      B[2][2] = B[1][0] = AV2(E + 2);
+      B[2][3] = B[1][1] = AV3(E + 3);
+      B[1][2] = B[0][0] = AV2(E + 3);
+      B[1][3] = B[0][1] = AV3(E + 4);
+      B[0][2] = AV3(E + 5);
+      B[0][3] = AV3(E + 6);
+      break;
+    default: /* HU */
+      B[0][0] = AV2(L);
+      B[0][1] = AV3(L + 1);
+      B[0][2] = B[1][0] = AV2(L + 1);
+      B[0][3] = B[1][1] = AV3(L + 2);
+      B[1][2] = B[2][0] = AV2(L + 2);
+      B[1][3] = B[2][1] = cats_vp8d_avg3(L[2], L[3], L[3]);
+      B[2][2] = B[2][3] = B[3][0] = B[3][1] = B[3][2] = B[3][3] = L[3];
+      break;
+  }
+#undef AV3
+#undef AV2
+  for (r = 0; r < 4; r++) for (c = 0; c < 4; c++) dst[(size_t)r * st + c] = (uint8_t)B[r][c];
+}
+
+/* ---- inter prediction ---- */
+/* predict a w x h block at (x,y) of plane from ref with motion vector in 1/8 sample units */
+static inline void cats_vp8d_inter_block(const cats_vp8d *d, const cats_vp8d_frame *ref, int plane, uint8_t *dst, unsigned dst_stride,
+                                         int x, int y, int w, int h, int mvx, int mvy, int pw, int ph)
+{
+  int fx = mvx & 7, fy = mvy & 7;
+  int sx = x + (mvx >> 3), sy = y + (mvy >> 3);
+  uint8_t patch[(16 + 5) * (16 + 5)];
+  const uint8_t *src;
+  unsigned sst;
+  int i, j;
+  int need_x = fx ? 5 : 0, need_y = fy ? 5 : 0;
+  int x0 = sx - (fx ? 2 : 0), y0 = sy - (fy ? 2 : 0);
+  int pwid = w + need_x, phgt = h + need_y;
+  if (x0 >= 0 && y0 >= 0 && x0 + pwid <= pw && y0 + phgt <= ph) {
+    src = ref->plane[plane] + (size_t)y0 * ref->stride[plane] + (unsigned)x0;
+    sst = ref->stride[plane];
+  } else {
+    for (j = 0; j < phgt; j++) {
+      int yy = y0 + j;
+      yy = yy < 0 ? 0 : yy >= ph ? ph - 1 : yy;
+      for (i = 0; i < pwid; i++) {
+        int xx = x0 + i;
+        xx = xx < 0 ? 0 : xx >= pw ? pw - 1 : xx;
+        patch[j * (16 + 5) + i] = ref->plane[plane][(size_t)yy * ref->stride[plane] + (unsigned)xx];
+      }
+    }
+    src = patch;
+    sst = 16 + 5;
+  }
+  if (!fx && !fy) {
+    for (j = 0; j < h; j++) memcpy(dst + (size_t)j * dst_stride, src + (size_t)j * sst, (size_t)w);
+    return;
+  }
+  {
+    int tmp[(16 + 5) * 16];
+    const uint8_t *s0 = src; /* points at (x0, y0) */
+    if (d->version == 0) {
+      const int8_t *hf = cats_vp8d_sixtap[fx], *vf = cats_vp8d_sixtap[fy];
+      for (j = 0; j < h + need_y; j++) {
+        for (i = 0; i < w; i++) {
+          int a;
+          if (fx) {
+            const uint8_t *p = s0 + (size_t)j * sst + i;
+            a = p[0] * hf[0] + p[1] * hf[1] + p[2] * hf[2] + p[3] * hf[3] + p[4] * hf[4] + p[5] * hf[5];
+            tmp[j * 16 + i] = cats_vp8d_clip8((a + 64) >> 7);
+          } else tmp[j * 16 + i] = s0[(size_t)j * sst + i];
+        }
+      }
+      for (j = 0; j < h; j++) {
+        for (i = 0; i < w; i++) {
+          if (fy) {
+            const int *p = tmp + j * 16 + i;
+            int a = p[0] * vf[0] + p[16] * vf[1] + p[32] * vf[2] + p[48] * vf[3] + p[64] * vf[4] + p[80] * vf[5];
+            dst[(size_t)j * dst_stride + i] = cats_vp8d_clip8((a + 64) >> 7);
+          } else dst[(size_t)j * dst_stride + i] = (uint8_t)tmp[(j) * 16 + i];
+        }
+      }
+    } else {
+      /* bilinear: source origin is (sx, sy); the patch holds exactly w+1 / h+1 samples starting there when fractional */
+      int hx = fx, hy = fy;
+      for (j = 0; j < h + 1; j++) {
+        for (i = 0; i < w; i++) {
+          const uint8_t *p = ref->plane[plane];
+          int a, b;
+          int xx = sx + i, yy = sy + j;
+          int xx1 = xx + 1;
+          yy = yy < 0 ? 0 : yy >= ph ? ph - 1 : yy;
+          xx = xx < 0 ? 0 : xx >= pw ? pw - 1 : xx;
+          xx1 = xx1 < 0 ? 0 : xx1 >= pw ? pw - 1 : xx1;
+          a = p[(size_t)yy * ref->stride[plane] + (unsigned)xx];
+          b = p[(size_t)yy * ref->stride[plane] + (unsigned)xx1];
+          tmp[j * 16 + i] = (a * (128 - hx * 16) + b * (hx * 16) + 64) >> 7;
+        }
+      }
+      for (j = 0; j < h; j++)
+        for (i = 0; i < w; i++)
+          dst[(size_t)j * dst_stride + i] = (uint8_t)((tmp[j * 16 + i] * (128 - hy * 16) + tmp[(j + 1) * 16 + i] * (hy * 16) + 64) >> 7);
+    }
+  }
+}
+/* ---- loop filter ---- */
+static inline int cats_vp8d_c8(int v) { return v < -128 ? -128 : v > 127 ? 127 : v; }
+
+static inline void cats_vp8d_lf_common(int outer, uint8_t *p, ptrdiff_t s)
+{
+  int p1 = p[-2 * s] - 128, p0 = p[-s] - 128, q0 = p[0] - 128, q1 = p[s] - 128;
+  int a = cats_vp8d_c8((outer ? cats_vp8d_c8(p1 - q1) : 0) + 3 * (q0 - p0));
+  int b = cats_vp8d_c8(a + 3) >> 3;
+  a = cats_vp8d_c8(a + 4) >> 3;
+  p[0] = (uint8_t)(cats_vp8d_c8(q0 - a) + 128);
+  p[-s] = (uint8_t)(cats_vp8d_c8(p0 + b) + 128);
+}
+
+static inline void cats_vp8d_lf_simple(uint8_t *p, ptrdiff_t s, int edge_limit)
+{
+  int p1 = p[-2 * s], p0 = p[-s], q0 = p[0], q1 = p[s];
+  if (abs(p0 - q0) * 2 + (abs(p1 - q1) >> 1) <= edge_limit) cats_vp8d_lf_common(1, p, s);
+}
+
+static inline int cats_vp8d_lf_yes(const uint8_t *p, ptrdiff_t s, int I, int E)
+{
+  int p3 = p[-4 * s], p2 = p[-3 * s], p1 = p[-2 * s], p0 = p[-s], q0 = p[0], q1 = p[s], q2 = p[2 * s], q3 = p[3 * s];
+  return (abs(p0 - q0) * 2 + (abs(p1 - q1) >> 1)) <= E && abs(p3 - p2) <= I && abs(p2 - p1) <= I && abs(p1 - p0) <= I &&
+         abs(q3 - q2) <= I && abs(q2 - q1) <= I && abs(q1 - q0) <= I;
+}
+
+static inline int cats_vp8d_lf_hev(const uint8_t *p, ptrdiff_t s, int thr)
+{
+  return abs(p[-2 * s] - p[-s]) > thr || abs(p[s] - p[0]) > thr;
+}
+
+static inline void cats_vp8d_lf_sub(uint8_t *p, ptrdiff_t s, int hevt, int I, int E)
+{
+  if (cats_vp8d_lf_yes(p, s, I, E)) {
+    int hv = cats_vp8d_lf_hev(p, s, hevt);
+    int p1 = p[-2 * s] - 128, q1 = p[s] - 128;
+    int q0 = p[0] - 128, p0 = p[-s] - 128;
+    int a = cats_vp8d_c8((hv ? cats_vp8d_c8(p1 - q1) : 0) + 3 * (q0 - p0));
+    int b = cats_vp8d_c8(a + 3) >> 3;
+    a = cats_vp8d_c8(a + 4) >> 3;
+    p[0] = (uint8_t)(cats_vp8d_c8(q0 - a) + 128);
+    p[-s] = (uint8_t)(cats_vp8d_c8(p0 + b) + 128);
+    if (!hv) {
+      a = (a + 1) >> 1;
+      p[s] = (uint8_t)(cats_vp8d_c8(q1 - a) + 128);
+      p[-2 * s] = (uint8_t)(cats_vp8d_c8(p1 + a) + 128);
+    }
+  }
+}
+
+static inline void cats_vp8d_lf_mb(uint8_t *p, ptrdiff_t s, int hevt, int I, int E)
+{
+  if (cats_vp8d_lf_yes(p, s, I, E)) {
+    if (!cats_vp8d_lf_hev(p, s, hevt)) {
+      int p2 = p[-3 * s] - 128, p1 = p[-2 * s] - 128, p0 = p[-s] - 128, q0 = p[0] - 128, q1 = p[s] - 128, q2 = p[2 * s] - 128;
+      int w = cats_vp8d_c8(cats_vp8d_c8(p1 - q1) + 3 * (q0 - p0));
+      int a = cats_vp8d_c8((27 * w + 63) >> 7);
+      p[0] = (uint8_t)(cats_vp8d_c8(q0 - a) + 128);
+      p[-s] = (uint8_t)(cats_vp8d_c8(p0 + a) + 128);
+      a = cats_vp8d_c8((18 * w + 63) >> 7);
+      p[s] = (uint8_t)(cats_vp8d_c8(q1 - a) + 128);
+      p[-2 * s] = (uint8_t)(cats_vp8d_c8(p1 + a) + 128);
+      a = cats_vp8d_c8((9 * w + 63) >> 7);
+      p[2 * s] = (uint8_t)(cats_vp8d_c8(q2 - a) + 128);
+      p[-3 * s] = (uint8_t)(cats_vp8d_c8(p2 + a) + 128);
+    } else {
+      cats_vp8d_lf_common(1, p, s);
+    }
+  }
+}
+
+static inline void cats_vp8d_loop_filter(cats_vp8d *d)
+{
+  cats_vp8d_frame *f = d->fr[0];
+  int mx, my;
+  if (!d->filter_level) return;
+  for (my = 0; my < (int)d->mbh; my++) {
+    for (mx = 0; mx < (int)d->mbw; mx++) {
+      const cats_vp8d_mb *mb = cats_vp8d_at(d, mx, my);
+      int level = d->filter_level, interior, hevt, mbl, subl, skip_inner, k;
+      if (d->seg_enabled) {
+        level = d->seg_abs ? d->seg_lf[mb->segment] : level + d->seg_lf[mb->segment];
+        level = level < 0 ? 0 : level > 63 ? 63 : level;
+      }
+      if (d->lf_delta_enabled) {
+        level += d->ref_lf[mb->ref];
+        if (mb->ref == 0) {
+          if (mb->ymode == CATS_VP8D_B) level += d->mode_lf[0];
+        } else if (mb->ymode == CATS_VP8D_ZERO) level += d->mode_lf[1];
+        else if (mb->ymode == CATS_VP8D_SPLIT) level += d->mode_lf[3];
+        else level += d->mode_lf[2];
+        level = level < 0 ? 0 : level > 63 ? 63 : level;
+      }
+      if (!level) continue;
+      interior = level;
+      if (d->sharpness) {
+        interior >>= d->sharpness > 4 ? 2 : 1;
+        if (interior > 9 - d->sharpness) interior = 9 - d->sharpness;
+      }
+      if (!interior) interior = 1;
+      hevt = 0;
+      if (d->key_frame) { if (level >= 40) hevt = 2; else if (level >= 15) hevt = 1; }
+      else if (level >= 40) hevt = 3; else if (level >= 20) hevt = 2; else if (level >= 15) hevt = 1;
+      mbl = ((level + 2) * 2) + interior;
+      subl = level * 2 + interior;
+      skip_inner = !mb->has_coeffs && mb->ymode != CATS_VP8D_B && mb->ymode != CATS_VP8D_SPLIT;
+      if (d->filter_type) {
+        uint8_t *y = f->plane[0] + (size_t)my * 16 * f->stride[0] + (size_t)mx * 16;
+        ptrdiff_t st = f->stride[0];
+        if (mx > 0) for (k = 0; k < 16; k++) cats_vp8d_lf_simple(y + k * st, 1, mbl);
+        if (!skip_inner) for (int e = 4; e < 16; e += 4) for (k = 0; k < 16; k++) cats_vp8d_lf_simple(y + k * st + e, 1, subl);
+        if (my > 0) for (k = 0; k < 16; k++) cats_vp8d_lf_simple(y + k, st, mbl);
+        if (!skip_inner) for (int e = 4; e < 16; e += 4) for (k = 0; k < 16; k++) cats_vp8d_lf_simple(y + e * st + k, st, subl);
+      } else {
+        for (int pl = 0; pl < 3; pl++) {
+          int n = pl ? 8 : 16, step = pl ? 4 : 4;
+          ptrdiff_t st = f->stride[pl];
+          uint8_t *y = f->plane[pl] + (size_t)my * n * st + (size_t)mx * n;
+          if (mx > 0) for (k = 0; k < n; k++) cats_vp8d_lf_mb(y + k * st, 1, hevt, interior, mbl);
+          if (!skip_inner) for (int e = step; e < n; e += step) for (k = 0; k < n; k++) cats_vp8d_lf_sub(y + k * st + e, 1, hevt, interior, subl);
+          if (my > 0) for (k = 0; k < n; k++) cats_vp8d_lf_mb(y + k, st, hevt, interior, mbl);
+          if (!skip_inner) for (int e = step; e < n; e += step) for (k = 0; k < n; k++) cats_vp8d_lf_sub(y + e * st + k, st, hevt, interior, subl);
+        }
+      }
+    }
+  }
+}
+
+/* ---- macroblock reconstruction ---- */
+static inline void cats_vp8d_add_block(cats_vp8d_frame *f, int plane, int x, int y, const int16_t *c)
+{
+  cats_vp8d_idct_add(c, f->plane[plane] + (size_t)y * f->stride[plane] + (unsigned)x, f->stride[plane]);
+}
+
+static inline int cats_vp8d_nonzero16(const int16_t *c)
+{
+  for (int i = 0; i < 16; i++) if (c[i]) return 1;
+  return 0;
+}
+
+static inline void cats_vp8d_inter_mb(cats_vp8d *d, cats_vp8d_mb *mb, int mx, int my)
+{
+  const cats_vp8d_frame *ref = d->fr[mb->ref];
+  cats_vp8d_frame *cur = d->fr[0];
+  int aw = (int)d->mbw * 16, ah = (int)d->mbh * 16;
+  int fullpix = d->version == 3;
+  if (mb->ymode != CATS_VP8D_SPLIT) {
+    int r = mb->mv.row, c = mb->mv.col;
+    cats_vp8d_inter_block(d, ref, 0, cur->plane[0] + (size_t)my * 16 * cur->stride[0] + (size_t)mx * 16, cur->stride[0],
+                          mx * 16, my * 16, 16, 16, c, r, aw, ah);
+    r += r < 0 ? -1 : 1; c += c < 0 ? -1 : 1;
+    r /= 2; c /= 2;
+    if (fullpix) { r &= ~7; c &= ~7; }
+    for (int pl = 1; pl < 3; pl++)
+      cats_vp8d_inter_block(d, ref, pl, cur->plane[pl] + (size_t)my * 8 * cur->stride[pl] + (size_t)mx * 8, cur->stride[pl],
+                            mx * 8, my * 8, 8, 8, c, r, aw / 2, ah / 2);
+  } else {
+    for (int b = 0; b < 16; b++) {
+      int bx = b & 3, by = b >> 2;
+      cats_vp8d_inter_block(d, ref, 0, cur->plane[0] + (size_t)(my * 16 + by * 4) * cur->stride[0] + (size_t)(mx * 16 + bx * 4), cur->stride[0],
+                            mx * 16 + bx * 4, my * 16 + by * 4, 4, 4, mb->bmv[b].col, mb->bmv[b].row, aw, ah);
+    }
+    for (int j = 0; j < 2; j++) {
+      for (int i = 0; i < 2; i++) {
+        int b0 = (2 * j) * 4 + 2 * i;
+        int tr = mb->bmv[b0].row + mb->bmv[b0 + 1].row + mb->bmv[b0 + 4].row + mb->bmv[b0 + 5].row;
+        int tc = mb->bmv[b0].col + mb->bmv[b0 + 1].col + mb->bmv[b0 + 4].col + mb->bmv[b0 + 5].col;
+        tr += tr < 0 ? -4 : 4; tc += tc < 0 ? -4 : 4;
+        tr /= 8; tc /= 8;
+        if (fullpix) { tr &= ~7; tc &= ~7; }
+        for (int pl = 1; pl < 3; pl++)
+          cats_vp8d_inter_block(d, ref, pl, cur->plane[pl] + (size_t)(my * 8 + j * 4) * cur->stride[pl] + (size_t)(mx * 8 + i * 4), cur->stride[pl],
+                                mx * 8 + i * 4, my * 8 + j * 4, 4, 4, tc, tr, aw / 2, ah / 2);
+      }
+    }
+  }
+}
+
+static inline void cats_vp8d_decode_mb(cats_vp8d *d, cats_vp8d_bd *tb, int mx, int my)
+{
+  cats_vp8d_mb *mb = cats_vp8d_at(d, mx, my);
+  cats_vp8d_frame *cur = d->fr[0];
+  int16_t (*co)[16] = d->coef[0];
+  int has_y2 = mb->ymode != CATS_VP8D_B && mb->ymode != CATS_VP8D_SPLIT;
+  uint8_t *an = d->above_nz + (size_t)mx * 9, *ln = d->left_nz;
+  int nzflag[25];
+  int i, aw = (int)d->mbw * 16;
+  memset(co, 0, 25 * 16 * sizeof(int16_t));
+  memset(nzflag, 0, sizeof nzflag);
+  mb->has_coeffs = 0;
+  if (!mb->skip) {
+    int dq[3][2];
+    cats_vp8d_dequant(d, mb->segment, dq);
+    if (has_y2) {
+      int ctx = an[8] + ln[8];
+      int eob = cats_vp8d_block_tokens(tb, d->probs.coef[1], ctx, 0, dq[1], co[24]);
+      an[8] = ln[8] = eob > 0;
+      if (eob > 0) {
+        int16_t dc[16];
+        cats_vp8d_iwht(co[24], dc);
+        for (i = 0; i < 16; i++) { co[i][0] = dc[i]; }
+        mb->has_coeffs = 1;
+      }
+    }
+    for (i = 0; i < 16; i++) {
+      int bx = i & 3, by = i >> 2, first = has_y2 ? 1 : 0;
+      int eob = cats_vp8d_block_tokens(tb, d->probs.coef[has_y2 ? 0 : 3], an[bx] + ln[by], first, dq[0], co[i]);
+      an[bx] = ln[by] = eob > first;
+      if (eob > first) mb->has_coeffs = 1;
+    }
+    for (i = 16; i < 24; i++) {
+      int pl = i < 20 ? 0 : 1, k = i & 3, bx = k & 1, by = k >> 1;
+      uint8_t *a = an + 4 + pl * 2 + bx, *l = ln + 4 + pl * 2 + by;
+      int eob = cats_vp8d_block_tokens(tb, d->probs.coef[2], *a + *l, 0, dq[2], co[i]);
+      *a = *l = eob > 0;
+      if (eob > 0) mb->has_coeffs = 1;
+    }
+  } else {
+    memset(an, 0, 8);
+    memset(ln, 0, 8);
+    if (has_y2) an[8] = ln[8] = 0;
+  }
+  for (i = 0; i < 24; i++) nzflag[i] = cats_vp8d_nonzero16(co[i]);
+  if (mb->ref == 0) {
+    int pl, bx, by;
+    if (mb->ymode == CATS_VP8D_B) {
+      for (i = 0; i < 16; i++) {
+        int x = mx * 16 + (i & 3) * 4, y = my * 16 + (i >> 2) * 4, k;
+        int A[9], L[4];
+        int *Ap = A + 1;
+        Ap[-1] = cats_vp8d_px(cur, 0, x - 1, y - 1, aw);
+        for (k = 0; k < 4; k++) Ap[k] = cats_vp8d_px(cur, 0, x + k, y - 1, aw);
+        if ((i & 3) == 3 && (i >> 2) > 0) for (k = 0; k < 4; k++) Ap[4 + k] = cats_vp8d_px(cur, 0, mx * 16 + 16 + k, my * 16 - 1, aw);
+        else for (k = 0; k < 4; k++) Ap[4 + k] = cats_vp8d_px(cur, 0, x + 4 + k, y - 1, aw);
+        for (k = 0; k < 4; k++) L[k] = cats_vp8d_px(cur, 0, x - 1, y + k, aw);
+        cats_vp8d_pred4(cur->plane[0] + (size_t)y * cur->stride[0] + (unsigned)x, cur->stride[0], mb->bmode[i], Ap, L);
+        if (nzflag[i]) cats_vp8d_add_block(cur, 0, x, y, co[i]);
+      }
+    } else {
+      cats_vp8d_pred_block(cur, 0, mx * 16, my * 16, 16, mb->ymode, aw, my > 0, mx > 0);
+    }
+    for (pl = 1; pl < 3; pl++)
+      cats_vp8d_pred_block(cur, pl, mx * 8, my * 8, 8, mb->uvmode, aw / 2, my > 0, mx > 0);
+    (void)bx; (void)by;
+  } else {
+    cats_vp8d_inter_mb(d, mb, mx, my);
+  }
+  if (mb->ymode != CATS_VP8D_B)
+    for (i = 0; i < 16; i++) if (nzflag[i]) cats_vp8d_add_block(cur, 0, mx * 16 + (i & 3) * 4, my * 16 + (i >> 2) * 4, co[i]);
+  for (i = 16; i < 24; i++)
+    if (nzflag[i]) {
+      int pl = i < 20 ? 1 : 2, k = i & 3;
+      cats_vp8d_add_block(cur, pl, mx * 8 + (k & 1) * 4, my * 8 + (k >> 1) * 4, co[i]);
+    }
+}
+
+/* ---- frame decode ---- */
+static inline int cats_vp8d_decode(cats_vp8d *d, const uint8_t *data, size_t n)
+{
+  cats_vp8d_bd bd, tp[8];
+  unsigned tag, first_size, np, i, j, k, l;
+  const uint8_t *p = data, *end = data + n;
+  int key, hdr = 3;
+  if (n < 3) return -3;
+  tag = data[0] | (data[1] << 8) | (data[2] << 16);
+  key = !(tag & 1);
+  d->version = (int)((tag >> 1) & 7);
+  d->show_frame = (int)((tag >> 4) & 1);
+  first_size = (tag >> 5) & 0x7ffff;
+  d->key_frame = key;
+  if (key) {
+    unsigned w, h;
+    if (n < 10 || data[3] != 0x9d || data[4] != 0x01 || data[5] != 0x2a) return -3;
+    w = (data[6] | (data[7] << 8)) & 0x3fff;
+    h = (data[8] | (data[9] << 8)) & 0x3fff;
+    if (!w || !h) return -3;
+    hdr = 10;
+    if (w != d->width || h != d->height || !d->mb) {
+      if (!cats_vp8d_resize(d, w, h)) return -5;
+    }
+    d->have_key = 1;
+  } else if (!d->have_key) {
+    return -3;
+  }
+  if (d->version > 3) return -6;
+  p += hdr;
+  if (first_size > (size_t)(end - p)) return -3;
+  cats_vp8d_bd_init(&bd, p, first_size);
+  p += first_size;
+  if (key) {
+    cats_vp8d_default_probs(&d->probs);
+    memset(d->seg_quant, 0, sizeof d->seg_quant);
+    memset(d->seg_lf, 0, sizeof d->seg_lf);
+    d->seg_abs = 0;
+    memset(d->ref_lf, 0, sizeof d->ref_lf);
+    memset(d->mode_lf, 0, sizeof d->mode_lf);
+    memset(d->sign_bias, 0, sizeof d->sign_bias);
+    memset(d->segmap, 0, (size_t)d->mbw * d->mbh);
+    cats_vp8d_lit(&bd, 1); /* color space */
+    cats_vp8d_lit(&bd, 1); /* clamping type */
+  }
+  d->seg_enabled = (int)cats_vp8d_lit(&bd, 1);
+  d->seg_update_map = 0;
+  if (d->seg_enabled) {
+    int upd_data;
+    d->seg_update_map = (int)cats_vp8d_lit(&bd, 1);
+    upd_data = (int)cats_vp8d_lit(&bd, 1);
+    if (upd_data) {
+      d->seg_abs = (int)cats_vp8d_lit(&bd, 1);
+      for (i = 0; i < 4; i++) d->seg_quant[i] = (int8_t)(cats_vp8d_lit(&bd, 1) ? cats_vp8d_signed(&bd, 7) : 0);
+      for (i = 0; i < 4; i++) d->seg_lf[i] = (int8_t)(cats_vp8d_lit(&bd, 1) ? cats_vp8d_signed(&bd, 6) : 0);
+    }
+    if (d->seg_update_map) for (i = 0; i < 3; i++) d->seg_prob[i] = (uint8_t)(cats_vp8d_lit(&bd, 1) ? cats_vp8d_lit(&bd, 8) : 255);
+  }
+  d->filter_type = (int)cats_vp8d_lit(&bd, 1);
+  d->filter_level = (int)cats_vp8d_lit(&bd, 6);
+  d->sharpness = (int)cats_vp8d_lit(&bd, 3);
+  d->lf_delta_enabled = (int)cats_vp8d_lit(&bd, 1);
+  if (d->lf_delta_enabled && cats_vp8d_lit(&bd, 1)) {
+    for (i = 0; i < 4; i++) if (cats_vp8d_lit(&bd, 1)) d->ref_lf[i] = (int8_t)cats_vp8d_signed(&bd, 6);
+    for (i = 0; i < 4; i++) if (cats_vp8d_lit(&bd, 1)) d->mode_lf[i] = (int8_t)cats_vp8d_signed(&bd, 6);
+  }
+  np = 1u << cats_vp8d_lit(&bd, 2);
+  d->q_index = (int)cats_vp8d_lit(&bd, 7);
+  for (i = 0; i < 5; i++) d->qd[i] = cats_vp8d_lit(&bd, 1) ? cats_vp8d_signed(&bd, 4) : 0;
+  {
+    int refresh_golden = 1, refresh_alt = 1, copy_gf = 0, copy_arf = 0, refresh_last = 1, refresh_entropy;
+    if (!key) {
+      refresh_golden = (int)cats_vp8d_lit(&bd, 1);
+      refresh_alt = (int)cats_vp8d_lit(&bd, 1);
+      if (!refresh_golden) copy_gf = (int)cats_vp8d_lit(&bd, 2);
+      if (!refresh_alt) copy_arf = (int)cats_vp8d_lit(&bd, 2);
+      d->sign_bias[2] = (int)cats_vp8d_lit(&bd, 1);
+      d->sign_bias[3] = (int)cats_vp8d_lit(&bd, 1);
+      refresh_entropy = (int)cats_vp8d_lit(&bd, 1);
+      refresh_last = (int)cats_vp8d_lit(&bd, 1);
+    } else {
+      refresh_entropy = (int)cats_vp8d_lit(&bd, 1);
+    }
+    if (!refresh_entropy) d->saved = d->probs;
+    for (i = 0; i < 4; i++) for (j = 0; j < 8; j++) for (k = 0; k < 3; k++) for (l = 0; l < 11; l++)
+      if (cats_vp8d_read(&bd, cats_vpx__update[((i * 8 + j) * 3 + k) * 11 + l])) d->probs.coef[i][j][k][l] = (uint8_t)cats_vp8d_lit(&bd, 8);
+    d->mb_no_coeff_skip = (int)cats_vp8d_lit(&bd, 1);
+    d->prob_skip = d->mb_no_coeff_skip ? (int)cats_vp8d_lit(&bd, 8) : 0;
+    if (!key) {
+      d->prob_intra = (int)cats_vp8d_lit(&bd, 8);
+      d->prob_last = (int)cats_vp8d_lit(&bd, 8);
+      d->prob_gf = (int)cats_vp8d_lit(&bd, 8);
+      if (cats_vp8d_lit(&bd, 1)) for (i = 0; i < 4; i++) d->probs.ymode[i] = (uint8_t)cats_vp8d_lit(&bd, 8);
+      if (cats_vp8d_lit(&bd, 1)) for (i = 0; i < 3; i++) d->probs.uvmode[i] = (uint8_t)cats_vp8d_lit(&bd, 8);
+      for (i = 0; i < 2; i++) for (j = 0; j < 19; j++)
+        if (cats_vp8d_read(&bd, cats_vp8d_mv_update[i][j])) {
+          unsigned x = cats_vp8d_lit(&bd, 7);
+          d->probs.mv[i][j] = (uint8_t)(x ? x << 1 : 1);
+        }
+    }
+    /* token partitions */
+    {
+      size_t sizes = (size_t)(np - 1) * 3;
+      const uint8_t *q;
+      if (sizes > (size_t)(end - p)) return -3;
+      q = p + sizes;
+      for (i = 0; i < np; i++) {
+        size_t sz;
+        if (i < np - 1) sz = p[i * 3] | (p[i * 3 + 1] << 8) | (p[i * 3 + 2] << 16);
+        else sz = (size_t)(end - q);
+        if (sz > (size_t)(end - q)) sz = (size_t)(end - q);
+        cats_vp8d_bd_init(&tp[i], q, sz);
+        q += sz;
+      }
+    }
+    if (!d->coef) {
+      d->coef = (int16_t(*)[25][16])calloc(1, sizeof(int16_t) * 25 * 16);
+      if (!d->coef) return -5;
+    }
+    cats_vp8d_frame_release(&d->fr[0]);
+    d->fr[0] = cats_vp8d_frame_new(d->mbw * 16, d->mbh * 16);
+    if (!d->fr[0]) return -5;
+    if (!key && (!d->fr[1] || !d->fr[2] || !d->fr[3])) return -3;
+    {
+      int mx, my;
+      for (my = 0; my < (int)d->mbh; my++) for (mx = 0; mx < (int)d->mbw; mx++) cats_vp8d_parse_mb(d, &bd, mx, my);
+      for (my = 0; my < (int)d->mbh; my++) {
+        cats_vp8d_bd *tb = &tp[my & (np - 1)];
+        memset(d->left_nz, 0, sizeof d->left_nz);
+        if (my == 0) memset(d->above_nz, 0, (size_t)d->mbw * 9);
+        for (mx = 0; mx < (int)d->mbw; mx++) cats_vp8d_decode_mb(d, tb, mx, my);
+      }
+    }
+    cats_vp8d_loop_filter(d);
+    /* reference updates */
+    if (key) {
+      for (i = 1; i < 4; i++) { cats_vp8d_frame_release(&d->fr[i]); d->fr[i] = d->fr[0]; d->fr[0]->refs++; }
+    } else {
+      if (copy_arf) {
+        cats_vp8d_frame *src = copy_arf == 1 ? d->fr[1] : d->fr[2];
+        if (src) { src->refs++; cats_vp8d_frame_release(&d->fr[3]); d->fr[3] = src; }
+      }
+      if (copy_gf) {
+        cats_vp8d_frame *src = copy_gf == 1 ? d->fr[1] : d->fr[3];
+        if (src) { src->refs++; cats_vp8d_frame_release(&d->fr[2]); d->fr[2] = src; }
+      }
+      if (refresh_golden) { cats_vp8d_frame_release(&d->fr[2]); d->fr[2] = d->fr[0]; d->fr[0]->refs++; }
+      if (refresh_alt) { cats_vp8d_frame_release(&d->fr[3]); d->fr[3] = d->fr[0]; d->fr[0]->refs++; }
+      if (refresh_last) { cats_vp8d_frame_release(&d->fr[1]); d->fr[1] = d->fr[0]; d->fr[0]->refs++; }
+    }
+    if (!refresh_entropy) d->probs = d->saved;
+  }
+  return 0;
+}
+
+static inline cats_vp8d *cats_vp8d_create(void)
+{
+  return (cats_vp8d *)calloc(1, sizeof(cats_vp8d));
+}
+
+
+/* ---- lossy WebP: VP8 key frame + optional ALPH, libwebp-compatible YUV->RGB and fancy upsampling ---- */
+static inline int cats_vp8d_mulhi(int v, int c) { return (v * c) >> 8; }
+static inline uint8_t cats_vp8d_clip6(int v) { return (uint8_t)((v & ~((256 << 6) - 1)) == 0 ? v >> 6 : v < 0 ? 0 : 255); }
+static inline void cats_vp8d_yuv_px(int y, int u, int v, uint8_t *o)
+{
+  int yy = cats_vp8d_mulhi(y, 19077);
+  o[0] = cats_vp8d_clip6(yy + cats_vp8d_mulhi(v, 26149) - 14234);
+  o[1] = cats_vp8d_clip6(yy - cats_vp8d_mulhi(u, 6419) - cats_vp8d_mulhi(v, 13320) + 8708);
+  o[2] = cats_vp8d_clip6(yy + cats_vp8d_mulhi(u, 33050) - 17685);
+  o[3] = 255;
+}
+
+/* RGBA of a window (x0 even, y0 even) of the last decoded frame, fancy upsampled inside the window like libwebp */
+static inline void cats_vp8d_to_rgba_win(const cats_vp8d *d, uint8_t *rgba, unsigned x0, unsigned y0, unsigned w, unsigned h)
+{
+  const cats_vp8d_frame *f = d->fr[0];
+  unsigned cw = (w + 1) / 2, ch = (h + 1) / 2, r, i;
+  for (r = 0; r < h; r++) {
+    unsigned a, b;
+    const uint8_t *yrow = f->plane[0] + (size_t)(y0 + r) * f->stride[0] + x0;
+    uint8_t *o = rgba + (size_t)r * w * 4;
+    const uint8_t *ua, *ub, *va, *vb;
+    if (r == 0) { a = 0; b = 0; }
+    else if (r & 1) { a = (r - 1) / 2; b = (r + 1) / 2; if (b >= ch) b = ch - 1; }
+    else { a = r / 2; b = r / 2 - 1; }
+    ua = f->plane[1] + (size_t)(y0 / 2 + a) * f->stride[1] + x0 / 2; ub = f->plane[1] + (size_t)(y0 / 2 + b) * f->stride[1] + x0 / 2;
+    va = f->plane[2] + (size_t)(y0 / 2 + a) * f->stride[2] + x0 / 2; vb = f->plane[2] + (size_t)(y0 / 2 + b) * f->stride[2] + x0 / 2;
+    for (i = 0; i < w; i++) {
+      int ui, vi;
+      if (i == 0 || (i == w - 1 && !(w & 1))) {
+        int k = i == 0 ? 0 : (int)cw - 1;
+        ui = (3 * ua[k] + ub[k] + 2) >> 2;
+        vi = (3 * va[k] + vb[k] + 2) >> 2;
+      } else {
+        int xl, xr, avgu, avgv, d1u, d1v, d2u, d2v;
+        if (!(i & 1)) { xl = (int)i / 2 - 1; xr = (int)i / 2; }
+        else { xl = (int)(i + 1) / 2 - 1; xr = (int)(i + 1) / 2; }
+        avgu = ua[xl] + ua[xr] + ub[xl] + ub[xr] + 8;
+        avgv = va[xl] + va[xr] + vb[xl] + vb[xr] + 8;
+        d1u = (avgu + 2 * (ua[xr] + ub[xl])) >> 3; d2u = (avgu + 2 * (ua[xl] + ub[xr])) >> 3;
+        d1v = (avgv + 2 * (va[xr] + vb[xl])) >> 3; d2v = (avgv + 2 * (va[xl] + vb[xr])) >> 3;
+        if (i & 1) { ui = (d1u + ua[xl]) >> 1; vi = (d1v + va[xl]) >> 1; }
+        else { ui = (d2u + ua[xr]) >> 1; vi = (d2v + va[xr]) >> 1; }
+      }
+      cats_vp8d_yuv_px(yrow[i], ui, vi, o + (size_t)i * 4);
+    }
+  }
+}
+/* writes RGBA of the whole last decoded frame (width x height) */
+static inline void cats_vp8d_to_rgba(const cats_vp8d *d, uint8_t *rgba) { cats_vp8d_to_rgba_win(d, rgba, 0, 0, d->width, d->height); }
+
+static inline void cats_webp__unfilter_alpha(uint8_t *a, unsigned w, unsigned h, unsigned method)
+{
+  unsigned x, y;
+  if (!method) return;
+  for (y = 0; y < h; y++) {
+    uint8_t *row = a + (size_t)y * w, *up = y ? row - w : NULL;
+    if (y == 0) { for (x = 1; x < w; x++) row[x] = (uint8_t)(row[x] + row[x - 1]); continue; }
+    row[0] = (uint8_t)(row[0] + up[0]);
+    if (method == 1) { for (x = 1; x < w; x++) row[x] = (uint8_t)(row[x] + row[x - 1]); }
+    else if (method == 2) { for (x = 1; x < w; x++) row[x] = (uint8_t)(row[x] + up[x]); }
+    else {
+      for (x = 1; x < w; x++) {
+        int g = row[x - 1] + up[x] - up[x - 1];
+        row[x] = (uint8_t)(row[x] + (g < 0 ? 0 : g > 255 ? 255 : g));
+      }
+    }
+  }
+}
+
+/* decode the ALPH chunk into w*h alpha bytes; 0 on success */
+static inline int cats_webp__alph(const uint8_t *al, size_t n, unsigned w, unsigned h, uint8_t *out)
+{
+  unsigned comp, method;
+  size_t i, px = (size_t)w * h;
+  if (n < 1) return -1;
+  comp = al[0] & 3;
+  method = (al[0] >> 2) & 3;
+  if (comp == 0) {
+    if (n - 1 < px) return -1;
+    memcpy(out, al + 1, px);
+  } else if (comp == 1) {
+    uint8_t *riff, *rgba = NULL;
+    size_t chunk = 5 + (n - 1), rn = 12 + 8 + chunk + (chunk & 1), rb = 0;
+    uint32_t v, hd;
+    cats_webp_info info;
+    int rc;
+    riff = (uint8_t *)calloc(1, rn + 1);
+    if (!riff) return -5;
+    memcpy(riff, "RIFF", 4);
+    v = (uint32_t)(rn - 8);
+    riff[4] = (uint8_t)v; riff[5] = (uint8_t)(v >> 8); riff[6] = (uint8_t)(v >> 16); riff[7] = (uint8_t)(v >> 24);
+    memcpy(riff + 8, "WEBPVP8L", 8);
+    v = (uint32_t)chunk;
+    riff[16] = (uint8_t)v; riff[17] = (uint8_t)(v >> 8); riff[18] = (uint8_t)(v >> 16); riff[19] = (uint8_t)(v >> 24);
+    /* VP8L header: signature, 14-bit w-1, 14-bit h-1, alpha_is_used, 3-bit version */
+    hd = 0x2fu | ((uint32_t)(w - 1) << 8) | ((uint32_t)(h - 1) << 22);
+    riff[20] = (uint8_t)hd; riff[21] = (uint8_t)(hd >> 8); riff[22] = (uint8_t)(hd >> 16); riff[23] = (uint8_t)(hd >> 24);
+    riff[24] = (uint8_t)(((h - 1) >> 10) & 15);
+    memcpy(riff + 25, al + 1, n - 1);
+    rc = cats_webp_decode(riff, rn, &rgba, &rb, &info);
+    free(riff);
+    if (rc) { free(rgba); return rc == -2 ? -5 : -3; }
+    if (info.width != w || info.height != h) { free(rgba); return -3; }
+    for (i = 0; i < px; i++) out[i] = rgba[4 * i + 1];
+    free(rgba);
+  } else return -3;
+  cats_webp__unfilter_alpha(out, w, h, method);
+  return 0;
+}
+
+/* RIFF WebP with a lossy VP8 payload: 0 on success, rgba is malloc'd (w*h*4) */
+static inline int cats_webp_lossy_decode(const uint8_t *src, size_t bytes, uint8_t **rgba, unsigned *wout, unsigned *hout, int *has_alpha)
+{
+  const uint8_t *vp8 = NULL, *alph = NULL;
+  size_t vp8n = 0, alphn = 0, off;
+  unsigned cw = 0, ch = 0;
+  cats_vp8d *d;
+  int rc;
+  *rgba = NULL;
+  if (bytes < 20 || memcmp(src, "RIFF", 4) || memcmp(src + 8, "WEBP", 4)) return -1;
+  for (off = 12; off + 8 <= bytes;) {
+    const uint8_t *c = src + off;
+    size_t len = (size_t)c[4] | ((size_t)c[5] << 8) | ((size_t)c[6] << 16) | ((size_t)c[7] << 24);
+    off += 8;
+    if (len > bytes - off) len = bytes - off;
+    if (!memcmp(c, "VP8X", 4) && len >= 10) {
+      if (c[8] & 2) return -6; /* animation */
+      cw = 1u + (c[12] | (c[13] << 8) | (c[14] << 16));
+      ch = 1u + (c[15] | (c[16] << 8) | (c[17] << 16));
+    } else if (!memcmp(c, "VP8 ", 4)) { if (!vp8) { vp8 = src + off; vp8n = len; } }
+    else if (!memcmp(c, "ALPH", 4)) { if (!alph) { alph = src + off; alphn = len; } }
+    off += len + (len & 1);
+  }
+  if (!vp8) return -1;
+  d = cats_vp8d_create();
+  if (!d) return -5;
+  rc = cats_vp8d_decode(d, vp8, vp8n);
+  if (!rc && !d->key_frame) rc = -3;
+  if (!rc && cw && (cw != d->width || ch != d->height)) rc = -3;
+  if (!rc) {
+    size_t px = (size_t)d->width * d->height;
+    *rgba = (uint8_t *)malloc(px * 4);
+    if (!*rgba) rc = -5;
+    else {
+      cats_vp8d_to_rgba(d, *rgba);
+      *wout = d->width; *hout = d->height; *has_alpha = 0;
+      if (alph) {
+        uint8_t *a = (uint8_t *)malloc(px);
+        if (a && !cats_webp__alph(alph, alphn, d->width, d->height, a)) {
+          for (size_t i = 0; i < px; i++) (*rgba)[4 * i + 3] = a[i];
+          *has_alpha = 1;
+        }
+        free(a);
+      }
+    }
+  }
+  cats_vp8d_free(d);
+  return rc;
+}
+
+/* ========================================================================
+ * VP9 decoder (VP9 Bitstream & Decoding Process Specification v0.7)
+ * ===================================================================== */
+enum {
+  CV9_BLOCK_4X4 = 0, CV9_BLOCK_4X8, CV9_BLOCK_8X4, CV9_BLOCK_8X8, CV9_BLOCK_8X16, CV9_BLOCK_16X8,
+  CV9_BLOCK_16X16, CV9_BLOCK_16X32, CV9_BLOCK_32X16, CV9_BLOCK_32X32, CV9_BLOCK_32X64,
+  CV9_BLOCK_64X32, CV9_BLOCK_64X64, CV9_BLOCK_INVALID,
+  CV9_PARTITION_NONE = 0, CV9_PARTITION_HORZ, CV9_PARTITION_VERT, CV9_PARTITION_SPLIT,
+  CV9_DC_PRED = 0, CV9_V_PRED, CV9_H_PRED, CV9_D45_PRED, CV9_D135_PRED, CV9_D117_PRED,
+  CV9_D153_PRED, CV9_D207_PRED, CV9_D63_PRED, CV9_TM_PRED,
+  CV9_NEARESTMV = 10, CV9_NEARMV, CV9_ZEROMV, CV9_NEWMV,
+  CV9_DCT_DCT = 0, CV9_ADST_DCT, CV9_DCT_ADST, CV9_ADST_ADST,
+  CV9_EIGHTTAP = 0, CV9_EIGHTTAP_SMOOTH, CV9_EIGHTTAP_SHARP, CV9_BILINEAR, CV9_SWITCHABLE,
+  CV9_MV_JOINT_ZERO = 0, CV9_MV_JOINT_HNZVZ, CV9_MV_JOINT_HZVNZ, CV9_MV_JOINT_HNZVNZ,
+  CV9_MV_CLASS_0 = 0, CV9_MV_CLASS_1, CV9_MV_CLASS_2, CV9_MV_CLASS_3, CV9_MV_CLASS_4,
+  CV9_MV_CLASS_5, CV9_MV_CLASS_6, CV9_MV_CLASS_7, CV9_MV_CLASS_8, CV9_MV_CLASS_9, CV9_MV_CLASS_10,
+  CV9_TX_4X4 = 0, CV9_TX_8X8, CV9_TX_16X16, CV9_TX_32X32,
+  CV9_ZERO_TOKEN = 0, CV9_ONE_TOKEN, CV9_TWO_TOKEN, CV9_THREE_TOKEN, CV9_FOUR_TOKEN,
+  CV9_DCT_VAL_CATEGORY1, CV9_DCT_VAL_CATEGORY2, CV9_DCT_VAL_CATEGORY3, CV9_DCT_VAL_CATEGORY4,
+  CV9_DCT_VAL_CATEGORY5, CV9_DCT_VAL_CATEGORY6,
+  CV9_BOTH_ZERO = 0, CV9_ZERO_PLUS_PREDICTED, CV9_BOTH_PREDICTED, CV9_NEW_PLUS_NON_INTRA,
+  CV9_BOTH_NEW, CV9_INTRA_PLUS_NON_INTRA, CV9_BOTH_INTRA, CV9_INVALID_CASE = 9
+};
+
+/* VP9 constant tables, transcribed from the VP9 Bitstream & Decoding Process Specification v0.7. */
+
+static const uint16_t cats_vp9d_ac_qlookup[3][256] = {
+ {4,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,104,106,108,110,112,114,116,118,120,122,124,126,128,130,132,134,136,138,140,142,144,146,148,150,152,155,158,161,164,167,170,173,176,179,182,185,188,191,194,197,200,203,207,211,215,219,223,227,231,235,239,243,247,251,255,260,265,270,275,280,285,290,295,300,305,311,317,323,329,335,341,347,353,359,366,373,380,387,394,401,408,416,424,432,440,448,456,465,474,483,492,501,510,520,530,540,550,560,571,582,593,604,615,627,639,651,663,676,689,702,715,729,743,757,771,786,801,816,832,848,864,881,898,915,933,951,969,988,1007,1026,1046,1066,1087,1108,1129,1151,1173,1196,1219,1243,1267,1292,1317,1343,1369,1396,1423,1451,1479,1508,1537,1567,1597,1628,1660,1692,1725,1759,1793,1828},
+ {4,9,11,13,16,18,21,24,27,30,33,37,40,44,48,51,55,59,63,67,71,75,79,83,88,92,96,100,105,109,114,118,122,127,131,136,140,145,149,154,158,163,168,172,177,181,186,190,195,199,204,208,213,217,222,226,231,235,240,244,249,253,258,262,267,271,275,280,284,289,293,297,302,306,311,315,319,324,328,332,337,341,345,349,354,358,362,367,371,375,379,384,388,392,396,401,409,417,425,433,441,449,458,466,474,482,490,498,506,514,523,531,539,547,555,563,571,579,588,596,604,616,628,640,652,664,676,688,700,713,725,737,749,761,773,785,797,809,825,841,857,873,889,905,922,938,954,970,986,1002,1018,1038,1058,1078,1098,1118,1138,1158,1178,1198,1218,1242,1266,1290,1314,1338,1362,1386,1411,1435,1463,1491,1519,1547,1575,1603,1631,1663,1695,1727,1759,1791,1823,1859,1895,1931,1967,2003,2039,2079,2119,2159,2199,2239,2283,2327,2371,2415,2459,2507,2555,2603,2651,2703,2755,2807,2859,2915,2971,3027,3083,3143,3203,3263,3327,3391,3455,3523,3591,3659,3731,3803,3876,3952,4028,4104,4184,4264,4348,4432,4516,4604,4692,4784,4876,4972,5068,5168,5268,5372,5476,5584,5692,5804,5916,6032,6148,6268,6388,6512,6640,6768,6900,7036,7172,7312},
+ {4,13,19,27,35,44,54,64,75,87,99,112,126,139,154,168,183,199,214,230,247,263,280,297,314,331,349,366,384,402,420,438,456,475,493,511,530,548,567,586,604,623,642,660,679,698,716,735,753,772,791,809,828,846,865,884,902,920,939,957,976,994,1012,1030,1049,1067,1085,1103,1121,1139,1157,1175,1193,1211,1229,1246,1264,1282,1299,1317,1335,1352,1370,1387,1405,1422,1440,1457,1474,1491,1509,1526,1543,1560,1577,1595,1627,1660,1693,1725,1758,1791,1824,1856,1889,1922,1954,1987,2020,2052,2085,2118,2150,2183,2216,2248,2281,2313,2346,2378,2411,2459,2508,2556,2605,2653,2701,2750,2798,2847,2895,2943,2992,3040,3088,3137,3185,3234,3298,3362,3426,3491,3555,3619,3684,3748,3812,3876,3941,4005,4069,4149,4230,4310,4390,4470,4550,4631,4711,4791,4871,4967,5064,5160,5256,5352,5448,5544,5641,5737,5849,5961,6073,6185,6297,6410,6522,6650,6778,6906,7034,7162,7290,7435,7579,7723,7867,8011,8155,8315,8475,8635,8795,8956,9132,9308,9484,9660,9836,10028,10220,10412,10604,10812,11020,11228,11437,11661,11885,12109,12333,12573,12813,13053,13309,13565,13821,14093,14365,14637,14925,15213,15502,15806,16110,16414,16734,17054,17390,17726,18062,18414,18766,19134,19502,19886,20270,20670,21070,21486,21902,22334,22766,23214,23662,24126,24590,25070,25551,26047,26559,27071,27599,28143,28687,29247}
+};
+
+static const uint8_t cats_vp9d_b_height_log2_lookup[13] = {0,1,0,1,2,1,2,3,2,3,4,3,4};
+
+static const uint8_t cats_vp9d_b_width_log2_lookup[13] = {0,0,1,1,1,2,2,2,3,3,3,4,4};
+
+static const int8_t cats_vp9d_binary_tree[2] = {0,-1};
+
+static const uint8_t cats_vp9d_cat_probs[7][14] = {
+ {0,0,0,0,0,0,0,0,0,0,0,0,0,0},
+ {159,0,0,0,0,0,0,0,0,0,0,0,0,0},
+ {165,145,0,0,0,0,0,0,0,0,0,0,0,0},
+ {173,148,140,0,0,0,0,0,0,0,0,0,0,0},
+ {176,155,140,135,0,0,0,0,0,0,0,0,0,0},
+ {180,157,141,134,130,0,0,0,0,0,0,0,0,0},
+ {254,254,254,252,249,243,230,196,177,153,140,133,130,129}
+};
+
+static const uint8_t cats_vp9d_coefband_4x4[16] = {0,1,1,2,2,2,3,3,3,3,4,4,4,5,5,5};
+
+static const uint8_t cats_vp9d_coefband_8x8plus[1024] = {0,1,1,2,2,2,3,3,3,3,4,4,4,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5};
+
+static const uint8_t cats_vp9d_col_scan_16x16[256] = {0,16,32,48,1,64,17,80,33,96,49,2,65,112,18,81,34,128,50,97,3,66,144,19,113,35,82,160,98,51,129,4,67,176,20,114,145,83,36,99,130,52,192,5,161,68,115,21,146,84,208,177,37,131,100,53,162,224,69,6,116,193,147,85,22,240,132,38,178,101,163,54,209,117,70,7,148,194,86,179,225,23,133,39,164,8,102,210,241,55,195,118,149,71,180,24,87,226,134,165,211,40,103,56,72,150,196,242,119,9,181,227,88,166,25,135,41,104,212,57,151,197,120,73,243,182,136,167,213,89,10,228,105,152,198,26,42,121,183,244,168,58,137,229,74,214,90,153,199,184,11,106,245,27,122,230,169,43,215,59,200,138,185,246,75,12,91,154,216,231,107,28,44,201,123,170,60,247,232,76,139,13,92,217,186,248,155,108,29,124,45,202,233,171,61,14,77,140,15,249,93,30,187,156,218,46,109,125,62,172,78,203,31,141,234,94,47,188,63,157,110,250,219,79,126,204,173,142,95,189,111,235,158,220,251,127,174,143,205,236,159,190,221,252,175,206,237,191,253,222,238,207,254,223,239,255};
+
+static const uint8_t cats_vp9d_col_scan_4x4[16] = {0,4,8,1,12,5,9,2,13,6,10,3,7,14,11,15};
+
+static const uint8_t cats_vp9d_col_scan_8x8[64] = {0,8,16,1,24,9,32,17,2,40,25,10,33,18,48,3,26,41,11,56,19,34,4,49,27,42,12,35,20,57,50,28,5,43,13,36,58,51,21,44,6,29,59,37,14,52,22,7,45,60,30,15,38,53,23,46,31,61,39,54,47,62,55,63};
+
+static const int8_t cats_vp9d_cols_partition_tree[2] = {-CV9_PARTITION_HORZ,-CV9_PARTITION_SPLIT};
+
+static const uint16_t cats_vp9d_cos64_lookup[33] = {16384,16364,16305,16207,16069,15893,15679,15426,15137,14811,14449,14053,13623,13160,12665,12140,11585,11003,10394,9760,9102,8423,7723,7005,6270,5520,4756,3981,3196,2404,1606,804,0};
+
+static const uint8_t cats_vp9d_counter_to_context[19] = {CV9_BOTH_PREDICTED,CV9_NEW_PLUS_NON_INTRA,CV9_BOTH_NEW,CV9_ZERO_PLUS_PREDICTED,CV9_NEW_PLUS_NON_INTRA,CV9_INVALID_CASE,CV9_BOTH_ZERO,CV9_INVALID_CASE,CV9_INVALID_CASE,CV9_INTRA_PLUS_NON_INTRA,CV9_INTRA_PLUS_NON_INTRA,CV9_INVALID_CASE,CV9_INTRA_PLUS_NON_INTRA,CV9_INVALID_CASE,CV9_INVALID_CASE,CV9_INVALID_CASE,CV9_INVALID_CASE,CV9_INVALID_CASE,CV9_BOTH_INTRA};
+
+static const uint16_t cats_vp9d_dc_qlookup[3][256] = {
+ {4,8,8,9,10,11,12,12,13,14,15,16,17,18,19,19,20,21,22,23,24,25,26,26,27,28,29,30,31,32,32,33,34,35,36,37,38,38,39,40,41,42,43,43,44,45,46,47,48,48,49,50,51,52,53,53,54,55,56,57,57,58,59,60,61,62,62,63,64,65,66,66,67,68,69,70,70,71,72,73,74,74,75,76,77,78,78,79,80,81,81,82,83,84,85,85,87,88,90,92,93,95,96,98,99,101,102,104,105,107,108,110,111,113,114,116,117,118,120,121,123,125,127,129,131,134,136,138,140,142,144,146,148,150,152,154,156,158,161,164,166,169,172,174,177,180,182,185,187,190,192,195,199,202,205,208,211,214,217,220,223,226,230,233,237,240,243,247,250,253,257,261,265,269,272,276,280,284,288,292,296,300,304,309,313,317,322,326,330,335,340,344,349,354,359,364,369,374,379,384,389,395,400,406,411,417,423,429,435,441,447,454,461,467,475,482,489,497,505,513,522,530,539,549,559,569,579,590,602,614,626,640,654,668,684,700,717,736,755,775,796,819,843,869,896,925,955,988,1022,1058,1098,1139,1184,1232,1282,1336},
+ {4,9,10,13,15,17,20,22,25,28,31,34,37,40,43,47,50,53,57,60,64,68,71,75,78,82,86,90,93,97,101,105,109,113,116,120,124,128,132,136,140,143,147,151,155,159,163,166,170,174,178,182,185,189,193,197,200,204,208,212,215,219,223,226,230,233,237,241,244,248,251,255,259,262,266,269,273,276,280,283,287,290,293,297,300,304,307,310,314,317,321,324,327,331,334,337,343,350,356,362,369,375,381,387,394,400,406,412,418,424,430,436,442,448,454,460,466,472,478,484,490,499,507,516,525,533,542,550,559,567,576,584,592,601,609,617,625,634,644,655,666,676,687,698,708,718,729,739,749,759,770,782,795,807,819,831,844,856,868,880,891,906,920,933,947,961,975,988,1001,1015,1030,1045,1061,1076,1090,1105,1120,1137,1153,1170,1186,1202,1218,1236,1253,1271,1288,1306,1323,1342,1361,1379,1398,1416,1436,1456,1476,1496,1516,1537,1559,1580,1601,1624,1647,1670,1692,1717,1741,1766,1791,1817,1844,1871,1900,1929,1958,1990,2021,2054,2088,2123,2159,2197,2236,2276,2319,2363,2410,2458,2508,2561,2616,2675,2737,2802,2871,2944,3020,3102,3188,3280,3375,3478,3586,3702,3823,3953,4089,4236,4394,4559,4737,4929,5130,5347},
+ {4,12,18,25,33,41,50,60,70,80,91,103,115,127,140,153,166,180,194,208,222,237,251,266,281,296,312,327,343,358,374,390,405,421,437,453,469,484,500,516,532,548,564,580,596,611,627,643,659,674,690,706,721,737,752,768,783,798,814,829,844,859,874,889,904,919,934,949,964,978,993,1008,1022,1037,1051,1065,1080,1094,1108,1122,1136,1151,1165,1179,1192,1206,1220,1234,1248,1261,1275,1288,1302,1315,1329,1342,1368,1393,1419,1444,1469,1494,1519,1544,1569,1594,1618,1643,1668,1692,1717,1741,1765,1789,1814,1838,1862,1885,1909,1933,1957,1992,2027,2061,2096,2130,2165,2199,2233,2267,2300,2334,2367,2400,2434,2467,2499,2532,2575,2618,2661,2704,2746,2788,2830,2872,2913,2954,2995,3036,3076,3127,3177,3226,3275,3324,3373,3421,3469,3517,3565,3621,3677,3733,3788,3843,3897,3951,4005,4058,4119,4181,4241,4301,4361,4420,4479,4546,4612,4677,4742,4807,4871,4942,5013,5083,5153,5222,5291,5367,5442,5517,5591,5665,5745,5825,5905,5984,6063,6149,6234,6319,6404,6495,6587,6678,6769,6867,6966,7064,7163,7269,7376,7483,7599,7715,7832,7958,8085,8214,8352,8492,8635,8788,8945,9104,9275,9450,9639,9832,10031,10245,10465,10702,10946,11210,11482,11776,12081,12409,12750,13118,13501,13913,14343,14807,15290,15812,16356,16943,17575,18237,18949,19718,20521,21387}
+};
+
+static const uint8_t cats_vp9d_default_coef_probs[4][2][2][6][6][3] = {
+ {
+  {
+   {
+    {
+     {195,29,183},
+     {84,49,136},
+     {8,42,71},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {31,107,169},
+     {35,99,159},
+     {17,82,140},
+     {8,66,114},
+     {2,44,76},
+     {1,19,32}
+    },
+    {
+     {40,132,201},
+     {29,114,187},
+     {13,91,157},
+     {7,75,127},
+     {3,58,95},
+     {1,28,47}
+    },
+    {
+     {69,142,221},
+     {42,122,201},
+     {15,91,159},
+     {6,67,121},
+     {1,42,77},
+     {1,17,31}
+    },
+    {
+     {102,148,228},
+     {67,117,204},
+     {17,82,154},
+     {6,59,114},
+     {2,39,75},
+     {1,15,29}
+    },
+    {
+     {156,57,233},
+     {119,57,212},
+     {58,48,163},
+     {29,40,124},
+     {12,30,81},
+     {3,12,31}
+    }
+   },
+   {
+    {
+     {191,107,226},
+     {124,117,204},
+     {25,99,155},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {29,148,210},
+     {37,126,194},
+     {8,93,157},
+     {2,68,118},
+     {1,39,69},
+     {1,17,33}
+    },
+    {
+     {41,151,213},
+     {27,123,193},
+     {3,82,144},
+     {1,58,105},
+     {1,32,60},
+     {1,13,26}
+    },
+    {
+     {59,159,220},
+     {23,126,198},
+     {4,88,151},
+     {1,66,114},
+     {1,38,71},
+     {1,18,34}
+    },
+    {
+     {114,136,232},
+     {51,114,207},
+     {11,83,155},
+     {3,56,105},
+     {1,33,65},
+     {1,17,34}
+    },
+    {
+     {149,65,234},
+     {121,57,215},
+     {61,49,166},
+     {28,36,114},
+     {12,25,76},
+     {3,16,42}
+    }
+   }
+  },
+  {
+   {
+    {
+     {214,49,220},
+     {132,63,188},
+     {42,65,137},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {85,137,221},
+     {104,131,216},
+     {49,111,192},
+     {21,87,155},
+     {2,49,87},
+     {1,16,28}
+    },
+    {
+     {89,163,230},
+     {90,137,220},
+     {29,100,183},
+     {10,70,135},
+     {2,42,81},
+     {1,17,33}
+    },
+    {
+     {108,167,237},
+     {55,133,222},
+     {15,97,179},
+     {4,72,135},
+     {1,45,85},
+     {1,19,38}
+    },
+    {
+     {124,146,240},
+     {66,124,224},
+     {17,88,175},
+     {4,58,122},
+     {1,36,75},
+     {1,18,37}
+    },
+    {
+     {141,79,241},
+     {126,70,227},
+     {66,58,182},
+     {30,44,136},
+     {12,34,96},
+     {2,20,47}
+    }
+   },
+   {
+    {
+     {229,99,249},
+     {143,111,235},
+     {46,109,192},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {82,158,236},
+     {94,146,224},
+     {25,117,191},
+     {9,87,149},
+     {3,56,99},
+     {1,33,57}
+    },
+    {
+     {83,167,237},
+     {68,145,222},
+     {10,103,177},
+     {2,72,131},
+     {1,41,79},
+     {1,20,39}
+    },
+    {
+     {99,167,239},
+     {47,141,224},
+     {10,104,178},
+     {2,73,133},
+     {1,44,85},
+     {1,22,47}
+    },
+    {
+     {127,145,243},
+     {71,129,228},
+     {17,93,177},
+     {3,61,124},
+     {1,41,84},
+     {1,21,52}
+    },
+    {
+     {157,78,244},
+     {140,72,231},
+     {69,58,184},
+     {31,44,137},
+     {14,38,105},
+     {8,23,61}
+    }
+   }
+  }
+ },
+ {
+  {
+   {
+    {
+     {125,34,187},
+     {52,41,133},
+     {6,31,56},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {37,109,153},
+     {51,102,147},
+     {23,87,128},
+     {8,67,101},
+     {1,41,63},
+     {1,19,29}
+    },
+    {
+     {31,154,185},
+     {17,127,175},
+     {6,96,145},
+     {2,73,114},
+     {1,51,82},
+     {1,28,45}
+    },
+    {
+     {23,163,200},
+     {10,131,185},
+     {2,93,148},
+     {1,67,111},
+     {1,41,69},
+     {1,14,24}
+    },
+    {
+     {29,176,217},
+     {12,145,201},
+     {3,101,156},
+     {1,69,111},
+     {1,39,63},
+     {1,14,23}
+    },
+    {
+     {57,192,233},
+     {25,154,215},
+     {6,109,167},
+     {3,78,118},
+     {1,48,69},
+     {1,21,29}
+    }
+   },
+   {
+    {
+     {202,105,245},
+     {108,106,216},
+     {18,90,144},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {33,172,219},
+     {64,149,206},
+     {14,117,177},
+     {5,90,141},
+     {2,61,95},
+     {1,37,57}
+    },
+    {
+     {33,179,220},
+     {11,140,198},
+     {1,89,148},
+     {1,60,104},
+     {1,33,57},
+     {1,12,21}
+    },
+    {
+     {30,181,221},
+     {8,141,198},
+     {1,87,145},
+     {1,58,100},
+     {1,31,55},
+     {1,12,20}
+    },
+    {
+     {32,186,224},
+     {7,142,198},
+     {1,86,143},
+     {1,58,100},
+     {1,31,55},
+     {1,12,22}
+    },
+    {
+     {57,192,227},
+     {20,143,204},
+     {3,96,154},
+     {1,68,112},
+     {1,42,69},
+     {1,19,32}
+    }
+   }
+  },
+  {
+   {
+    {
+     {212,35,215},
+     {113,47,169},
+     {29,48,105},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {74,129,203},
+     {106,120,203},
+     {49,107,178},
+     {19,84,144},
+     {4,50,84},
+     {1,15,25}
+    },
+    {
+     {71,172,217},
+     {44,141,209},
+     {15,102,173},
+     {6,76,133},
+     {2,51,89},
+     {1,24,42}
+    },
+    {
+     {64,185,231},
+     {31,148,216},
+     {8,103,175},
+     {3,74,131},
+     {1,46,81},
+     {1,18,30}
+    },
+    {
+     {65,196,235},
+     {25,157,221},
+     {5,105,174},
+     {1,67,120},
+     {1,38,69},
+     {1,15,30}
+    },
+    {
+     {65,204,238},
+     {30,156,224},
+     {7,107,177},
+     {2,70,124},
+     {1,42,73},
+     {1,18,34}
+    }
+   },
+   {
+    {
+     {225,86,251},
+     {144,104,235},
+     {42,99,181},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {85,175,239},
+     {112,165,229},
+     {29,136,200},
+     {12,103,162},
+     {6,77,123},
+     {2,53,84}
+    },
+    {
+     {75,183,239},
+     {30,155,221},
+     {3,106,171},
+     {1,74,128},
+     {1,44,76},
+     {1,17,28}
+    },
+    {
+     {73,185,240},
+     {27,159,222},
+     {2,107,172},
+     {1,75,127},
+     {1,42,73},
+     {1,17,29}
+    },
+    {
+     {62,190,238},
+     {21,159,222},
+     {2,107,172},
+     {1,72,122},
+     {1,40,71},
+     {1,18,32}
+    },
+    {
+     {61,199,240},
+     {27,161,226},
+     {4,113,180},
+     {1,76,129},
+     {1,46,80},
+     {1,23,41}
+    }
+   }
+  }
+ },
+ {
+  {
+   {
+    {
+     {7,27,153},
+     {5,30,95},
+     {1,16,30},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {50,75,127},
+     {57,75,124},
+     {27,67,108},
+     {10,54,86},
+     {1,33,52},
+     {1,12,18}
+    },
+    {
+     {43,125,151},
+     {26,108,148},
+     {7,83,122},
+     {2,59,89},
+     {1,38,60},
+     {1,17,27}
+    },
+    {
+     {23,144,163},
+     {13,112,154},
+     {2,75,117},
+     {1,50,81},
+     {1,31,51},
+     {1,14,23}
+    },
+    {
+     {18,162,185},
+     {6,123,171},
+     {1,78,125},
+     {1,51,86},
+     {1,31,54},
+     {1,14,23}
+    },
+    {
+     {15,199,227},
+     {3,150,204},
+     {1,91,146},
+     {1,55,95},
+     {1,30,53},
+     {1,11,20}
+    }
+   },
+   {
+    {
+     {19,55,240},
+     {19,59,196},
+     {3,52,105},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {41,166,207},
+     {104,153,199},
+     {31,123,181},
+     {14,101,152},
+     {5,72,106},
+     {1,36,52}
+    },
+    {
+     {35,176,211},
+     {12,131,190},
+     {2,88,144},
+     {1,60,101},
+     {1,36,60},
+     {1,16,28}
+    },
+    {
+     {28,183,213},
+     {8,134,191},
+     {1,86,142},
+     {1,56,96},
+     {1,30,53},
+     {1,12,20}
+    },
+    {
+     {20,190,215},
+     {4,135,192},
+     {1,84,139},
+     {1,53,91},
+     {1,28,49},
+     {1,11,20}
+    },
+    {
+     {13,196,216},
+     {2,137,192},
+     {1,86,143},
+     {1,57,99},
+     {1,32,56},
+     {1,13,24}
+    }
+   }
+  },
+  {
+   {
+    {
+     {211,29,217},
+     {96,47,156},
+     {22,43,87},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {78,120,193},
+     {111,116,186},
+     {46,102,164},
+     {15,80,128},
+     {2,49,76},
+     {1,18,28}
+    },
+    {
+     {71,161,203},
+     {42,132,192},
+     {10,98,150},
+     {3,69,109},
+     {1,44,70},
+     {1,18,29}
+    },
+    {
+     {57,186,211},
+     {30,140,196},
+     {4,93,146},
+     {1,62,102},
+     {1,38,65},
+     {1,16,27}
+    },
+    {
+     {47,199,217},
+     {14,145,196},
+     {1,88,142},
+     {1,57,98},
+     {1,36,62},
+     {1,15,26}
+    },
+    {
+     {26,219,229},
+     {5,155,207},
+     {1,94,151},
+     {1,60,104},
+     {1,36,62},
+     {1,16,28}
+    }
+   },
+   {
+    {
+     {233,29,248},
+     {146,47,220},
+     {43,52,140},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {100,163,232},
+     {179,161,222},
+     {63,142,204},
+     {37,113,174},
+     {26,89,137},
+     {18,68,97}
+    },
+    {
+     {85,181,230},
+     {32,146,209},
+     {7,100,164},
+     {3,71,121},
+     {1,45,77},
+     {1,18,30}
+    },
+    {
+     {65,187,230},
+     {20,148,207},
+     {2,97,159},
+     {1,68,116},
+     {1,40,70},
+     {1,14,29}
+    },
+    {
+     {40,194,227},
+     {8,147,204},
+     {1,94,155},
+     {1,65,112},
+     {1,39,66},
+     {1,14,26}
+    },
+    {
+     {16,208,228},
+     {3,151,207},
+     {1,98,160},
+     {1,67,117},
+     {1,41,74},
+     {1,17,31}
+    }
+   }
+  }
+ },
+ {
+  {
+   {
+    {
+     {17,38,140},
+     {7,34,80},
+     {1,17,29},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {37,75,128},
+     {41,76,128},
+     {26,66,116},
+     {12,52,94},
+     {2,32,55},
+     {1,10,16}
+    },
+    {
+     {50,127,154},
+     {37,109,152},
+     {16,82,121},
+     {5,59,85},
+     {1,35,54},
+     {1,13,20}
+    },
+    {
+     {40,142,167},
+     {17,110,157},
+     {2,71,112},
+     {1,44,72},
+     {1,27,45},
+     {1,11,17}
+    },
+    {
+     {30,175,188},
+     {9,124,169},
+     {1,74,116},
+     {1,48,78},
+     {1,30,49},
+     {1,11,18}
+    },
+    {
+     {10,222,223},
+     {2,150,194},
+     {1,83,128},
+     {1,48,79},
+     {1,27,45},
+     {1,11,17}
+    }
+   },
+   {
+    {
+     {36,41,235},
+     {29,36,193},
+     {10,27,111},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {85,165,222},
+     {177,162,215},
+     {110,135,195},
+     {57,113,168},
+     {23,83,120},
+     {10,49,61}
+    },
+    {
+     {85,190,223},
+     {36,139,200},
+     {5,90,146},
+     {1,60,103},
+     {1,38,65},
+     {1,18,30}
+    },
+    {
+     {72,202,223},
+     {23,141,199},
+     {2,86,140},
+     {1,56,97},
+     {1,36,61},
+     {1,16,27}
+    },
+    {
+     {55,218,225},
+     {13,145,200},
+     {1,86,141},
+     {1,57,99},
+     {1,35,61},
+     {1,13,22}
+    },
+    {
+     {15,235,212},
+     {1,132,184},
+     {1,84,139},
+     {1,57,97},
+     {1,34,56},
+     {1,14,23}
+    }
+   }
+  },
+  {
+   {
+    {
+     {181,21,201},
+     {61,37,123},
+     {10,38,71},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {47,106,172},
+     {95,104,173},
+     {42,93,159},
+     {18,77,131},
+     {4,50,81},
+     {1,17,23}
+    },
+    {
+     {62,147,199},
+     {44,130,189},
+     {28,102,154},
+     {18,75,115},
+     {2,44,65},
+     {1,12,19}
+    },
+    {
+     {55,153,210},
+     {24,130,194},
+     {3,93,146},
+     {1,61,97},
+     {1,31,50},
+     {1,10,16}
+    },
+    {
+     {49,186,223},
+     {17,148,204},
+     {1,96,142},
+     {1,53,83},
+     {1,26,44},
+     {1,11,17}
+    },
+    {
+     {13,217,212},
+     {2,136,180},
+     {1,78,124},
+     {1,50,83},
+     {1,29,49},
+     {1,14,23}
+    }
+   },
+   {
+    {
+     {197,13,247},
+     {82,17,222},
+     {25,17,162},
+     {0,0,0},
+     {0,0,0},
+     {0,0,0}
+    },
+    {
+     {126,186,247},
+     {234,191,243},
+     {176,177,234},
+     {104,158,220},
+     {66,128,186},
+     {55,90,137}
+    },
+    {
+     {111,197,242},
+     {46,158,219},
+     {9,104,171},
+     {2,65,125},
+     {1,44,80},
+     {1,17,91}
+    },
+    {
+     {104,208,245},
+     {39,168,224},
+     {3,109,162},
+     {1,79,124},
+     {1,50,102},
+     {1,43,102}
+    },
+    {
+     {84,220,246},
+     {31,177,231},
+     {2,115,180},
+     {1,79,134},
+     {1,55,77},
+     {1,60,79}
+    },
+    {
+     {43,243,240},
+     {8,180,217},
+     {1,115,166},
+     {1,84,121},
+     {1,51,67},
+     {1,16,6}
+    }
+   }
+  }
+ }
+};
+
+static const uint8_t cats_vp9d_default_comp_mode_prob[5] = {239,183,119,96,41};
+
+static const uint8_t cats_vp9d_default_comp_ref_prob[5] = {50,126,123,221,226};
+
+static const uint8_t cats_vp9d_default_inter_mode_probs[7][3] = {
+ {2,173,34},
+ {7,145,85},
+ {7,166,63},
+ {7,94,66},
+ {8,64,46},
+ {17,81,31},
+ {25,29,30}
+};
+
+static const uint8_t cats_vp9d_default_interp_filter_probs[4][2] = {
+ {235,162},
+ {36,255},
+ {34,3},
+ {149,144}
+};
+
+static const uint8_t cats_vp9d_default_is_inter_prob[4] = {9,102,187,225};
+
+static const uint8_t cats_vp9d_default_mv_bits_prob[2][10] = {
+ {136,140,148,160,176,192,224,234,234,240},
+ {136,140,148,160,176,192,224,234,234,240}
+};
+
+static const uint8_t cats_vp9d_default_mv_class0_bit_prob[2] = {216,208};
+
+static const uint8_t cats_vp9d_default_mv_class0_fr_probs[2][2][3] = {
+ {
+  {128,128,64},
+  {96,112,64}
+ },
+ {
+  {128,128,64},
+  {96,112,64}
+ }
+};
+
+static const uint8_t cats_vp9d_default_mv_class0_hp_prob[2] = {160,160};
+
+static const uint8_t cats_vp9d_default_mv_class_probs[2][10] = {
+ {224,144,192,168,192,176,192,198,198,245},
+ {216,128,176,160,176,176,192,198,198,208}
+};
+
+static const uint8_t cats_vp9d_default_mv_fr_probs[2][3] = {
+ {64,96,64},
+ {64,96,64}
+};
+
+static const uint8_t cats_vp9d_default_mv_hp_prob[2] = {128,128};
+
+static const uint8_t cats_vp9d_default_mv_joint_probs[3] = {32,64,96};
+
+static const uint8_t cats_vp9d_default_mv_sign_prob[2] = {128,128};
+
+static const uint8_t cats_vp9d_default_partition_probs[16][3] = {
+ {199,122,141},
+ {147,63,159},
+ {148,133,118},
+ {121,104,114},
+ {174,73,87},
+ {92,41,83},
+ {82,99,50},
+ {53,39,39},
+ {177,58,59},
+ {68,26,63},
+ {52,79,25},
+ {17,14,12},
+ {222,34,30},
+ {72,16,44},
+ {58,32,12},
+ {10,7,6}
+};
+
+static const uint8_t cats_vp9d_default_scan_16x16[256] = {0,16,1,32,17,2,48,33,18,3,64,34,49,19,65,80,50,4,35,66,20,81,96,51,5,36,82,97,67,112,21,52,98,37,83,113,6,68,128,53,22,99,114,84,7,129,38,69,100,115,144,130,85,54,23,8,145,39,70,116,101,131,160,146,55,86,24,71,132,117,161,40,9,102,147,176,162,87,56,25,133,118,177,148,72,103,41,163,10,192,178,88,57,134,149,119,26,164,73,104,193,42,179,208,11,135,89,165,120,150,58,194,180,27,74,209,105,151,136,43,90,224,166,195,181,121,210,59,12,152,106,167,196,75,137,225,211,240,182,122,91,28,197,13,226,168,183,153,44,212,138,107,241,60,29,123,198,184,227,169,242,76,213,154,45,92,14,199,139,61,228,214,170,185,243,108,77,155,30,15,200,229,124,215,244,93,46,186,171,201,109,140,230,62,216,245,31,125,78,156,231,47,187,202,217,94,246,141,63,232,172,110,247,157,79,218,203,126,233,188,248,95,173,142,219,111,249,234,158,127,189,204,250,235,143,174,220,205,159,251,190,221,175,236,237,191,206,252,222,253,207,238,223,254,239,255};
+
+static const uint16_t cats_vp9d_default_scan_32x32[1024] = {0,32,1,64,33,2,96,65,34,128,3,97,66,160,129,35,98,4,67,130,161,192,36,99,224,5,162,193,68,131,37,100,225,194,256,163,69,132,6,226,257,288,195,101,164,38,258,7,227,289,133,320,70,196,165,290,259,228,39,321,102,352,8,197,71,134,322,291,260,353,384,229,166,103,40,354,323,292,135,385,198,261,72,9,416,167,386,355,230,324,104,293,41,417,199,136,262,387,448,325,356,10,73,418,231,168,449,294,388,105,419,263,42,200,357,450,137,480,74,326,232,11,389,169,295,420,106,451,481,358,264,327,201,43,138,512,482,390,296,233,170,421,75,452,359,12,513,265,483,328,107,202,514,544,422,391,453,139,44,234,484,297,360,171,76,515,545,266,329,454,13,423,203,108,546,485,576,298,235,140,361,330,172,547,45,455,267,577,486,77,204,362,608,14,299,578,109,236,487,609,331,141,579,46,15,173,610,363,78,205,16,110,237,611,142,47,174,79,206,17,111,238,48,143,80,175,112,207,49,18,239,81,113,19,50,82,114,51,83,115,640,516,392,268,144,20,672,641,548,517,424,393,300,269,176,145,52,21,704,673,642,580,549,518,456,425,394,332,301,270,208,177,146,84,53,22,736,705,674,643,612,581,550,519,488,457,426,395,364,333,302,271,240,209,178,147,116,85,54,23,737,706,675,613,582,551,489,458,427,365,334,303,241,210,179,117,86,55,738,707,614,583,490,459,366,335,242,211,118,87,739,615,491,367,243,119,768,644,520,396,272,148,24,800,769,676,645,552,521,428,397,304,273,180,149,56,25,832,801,770,708,677,646,584,553,522,460,429,398,336,305,274,212,181,150,88,57,26,864,833,802,771,740,709,678,647,616,585,554,523,492,461,430,399,368,337,306,275,244,213,182,151,120,89,58,27,865,834,803,741,710,679,617,586,555,493,462,431,369,338,307,245,214,183,121,90,59,866,835,742,711,618,587,494,463,370,339,246,215,122,91,867,743,619,495,371,247,123,896,772,648,524,400,276,152,28,928,897,804,773,680,649,556,525,432,401,308,277,184,153,60,29,960,929,898,836,805,774,712,681,650,588,557,526,464,433,402,340,309,278,216,185,154,92,61,30,992,961,930,899,868,837,806,775,744,713,682,651,620,589,558,527,496,465,434,403,372,341,310,279,248,217,186,155,124,93,62,31,993,962,931,869,838,807,745,714,683,621,590,559,497,466,435,373,342,311,249,218,187,125,94,63,994,963,870,839,746,715,622,591,498,467,374,343,250,219,126,95,995,871,747,623,499,375,251,127,900,776,652,528,404,280,156,932,901,808,777,684,653,560,529,436,405,312,281,188,157,964,933,902,840,809,778,716,685,654,592,561,530,468,437,406,344,313,282,220,189,158,996,965,934,903,872,841,810,779,748,717,686,655,624,593,562,531,500,469,438,407,376,345,314,283,252,221,190,159,997,966,935,873,842,811,749,718,687,625,594,563,501,470,439,377,346,315,253,222,191,998,967,874,843,750,719,626,595,502,471,378,347,254,223,999,875,751,627,503,379,255,904,780,656,532,408,284,936,905,812,781,688,657,564,533,440,409,316,285,968,937,906,844,813,782,720,689,658,596,565,534,472,441,410,348,317,286,1000,969,938,907,876,845,814,783,752,721,690,659,628,597,566,535,504,473,442,411,380,349,318,287,1001,970,939,877,846,815,753,722,691,629,598,567,505,474,443,381,350,319,1002,971,878,847,754,723,630,599,506,475,382,351,1003,879,755,631,507,383,908,784,660,536,412,940,909,816,785,692,661,568,537,444,413,972,941,910,848,817,786,724,693,662,600,569,538,476,445,414,1004,973,942,911,880,849,818,787,756,725,694,663,632,601,570,539,508,477,446,415,1005,974,943,881,850,819,757,726,695,633,602,571,509,478,447,1006,975,882,851,758,727,634,603,510,479,1007,883,759,635,511,912,788,664,540,944,913,820,789,696,665,572,541,976,945,914,852,821,790,728,697,666,604,573,542,1008,977,946,915,884,853,822,791,760,729,698,667,636,605,574,543,1009,978,947,885,854,823,761,730,699,637,606,575,1010,979,886,855,762,731,638,607,1011,887,763,639,916,792,668,948,917,824,793,700,669,980,949,918,856,825,794,732,701,670,1012,981,950,919,888,857,826,795,764,733,702,671,1013,982,951,889,858,827,765,734,703,1014,983,890,859,766,735,1015,891,767,920,796,952,921,828,797,984,953,922,860,829,798,1016,985,954,923,892,861,830,799,1017,986,955,893,862,831,1018,987,894,863,1019,895,924,956,925,988,957,926,1020,989,958,927,1021,990,959,1022,991,1023};
+
+static const uint8_t cats_vp9d_default_scan_4x4[16] = {0,4,1,5,8,2,12,9,3,6,13,10,7,14,11,15};
+
+static const uint8_t cats_vp9d_default_scan_8x8[64] = {0,8,1,16,9,2,17,24,10,3,18,25,32,11,4,26,33,19,40,12,34,27,5,41,20,48,13,35,42,28,21,6,49,56,36,43,29,7,14,50,57,44,22,37,15,51,58,30,45,23,52,59,38,31,60,53,46,39,61,54,47,62,55,63};
+
+static const uint8_t cats_vp9d_default_single_ref_prob[5][2] = {
+ {33,16},
+ {77,74},
+ {142,142},
+ {172,170},
+ {238,247}
+};
+
+static const uint8_t cats_vp9d_default_skip_prob[3] = {192,128,64};
+
+static const uint8_t cats_vp9d_default_tx_probs[4][2][3] = {
+ {
+  {0,0,0},
+  {0,0,0}
+ },
+ {
+  {100,0,0},
+  {66,0,0}
+ },
+ {
+  {20,152,0},
+  {15,101,0}
+ },
+ {
+  {3,136,37},
+  {5,52,13}
+ }
+};
+
+static const uint8_t cats_vp9d_default_uv_mode_probs[10][9] = {
+ {120,7,76,176,208,126,28,54,103},
+ {48,12,154,155,139,90,34,117,119},
+ {67,6,25,204,243,158,13,21,96},
+ {97,5,44,131,176,139,48,68,97},
+ {83,5,42,156,111,152,26,49,152},
+ {80,5,58,178,74,83,33,62,145},
+ {86,5,32,154,192,168,14,22,163},
+ {85,5,32,156,216,148,19,29,73},
+ {77,7,64,116,132,122,37,126,120},
+ {101,21,107,181,192,103,19,67,125}
+};
+
+static const uint8_t cats_vp9d_default_y_mode_probs[4][9] = {
+ {65,32,18,144,162,194,41,51,98},
+ {132,68,18,165,217,196,45,40,78},
+ {173,80,19,176,240,193,64,35,46},
+ {221,135,38,194,248,121,96,85,29}
+};
+
+static const uint8_t cats_vp9d_energy_class[12] = {0,1,2,3,3,4,4,5,5,5,5,5};
+
+static const uint8_t cats_vp9d_extra_bits[11][3] = {
+ {0,0,0},
+ {0,0,1},
+ {0,0,2},
+ {0,0,3},
+ {0,0,4},
+ {1,1,5},
+ {2,2,7},
+ {3,3,11},
+ {4,4,19},
+ {5,5,35},
+ {6,14,67}
+};
+
+static const uint8_t cats_vp9d_idx_n_column_to_subblock[4][2] = {
+ {1,2},
+ {1,3},
+ {3,2},
+ {3,3}
+};
+
+static const int8_t cats_vp9d_inter_mode_tree[10] = {CV9_ZEROMV,-CV9_NEARESTMV,2,CV9_NEARESTMV,-CV9_NEARESTMV,4,CV9_NEARMV,-CV9_NEARESTMV,CV9_NEWMV,-CV9_NEARESTMV};
+
+static const int8_t cats_vp9d_interp_filter_tree[4] = {-CV9_EIGHTTAP,2,-CV9_EIGHTTAP_SMOOTH,-CV9_EIGHTTAP_SHARP};
+
+static const int8_t cats_vp9d_intra_mode_tree[18] = {-CV9_DC_PRED,2,-CV9_TM_PRED,4,-CV9_V_PRED,6,8,12,-CV9_H_PRED,10,-CV9_D135_PRED,-CV9_D117_PRED,-CV9_D45_PRED,14,-CV9_D63_PRED,16,-CV9_D153_PRED,-CV9_D207_PRED};
+
+static const uint8_t cats_vp9d_inv_map_table[255] = {7,20,33,46,59,72,85,98,111,124,137,150,163,176,189,202,215,228,241,254,1,2,3,4,5,6,8,9,10,11,12,13,14,15,16,17,18,19,21,22,23,24,25,26,27,28,29,30,31,32,34,35,36,37,38,39,40,41,42,43,44,45,47,48,49,50,51,52,53,54,55,56,57,58,60,61,62,63,64,65,66,67,68,69,70,71,73,74,75,76,77,78,79,80,81,82,83,84,86,87,88,89,90,91,92,93,94,95,96,97,99,100,101,102,103,104,105,106,107,108,109,110,112,113,114,115,116,117,118,119,120,121,122,123,125,126,127,128,129,130,131,132,133,134,135,136,138,139,140,141,142,143,144,145,146,147,148,149,151,152,153,154,155,156,157,158,159,160,161,162,164,165,166,167,168,169,170,171,172,173,174,175,177,178,179,180,181,182,183,184,185,186,187,188,190,191,192,193,194,195,196,197,198,199,200,201,203,204,205,206,207,208,209,210,211,212,213,214,216,217,218,219,220,221,222,223,224,225,226,227,229,230,231,232,233,234,235,236,237,238,239,240,242,243,244,245,246,247,248,249,250,251,252,253,253};
+
+static const uint8_t cats_vp9d_kf_partition_probs[16][3] = {
+ {158,97,94},
+ {93,24,99},
+ {85,119,44},
+ {62,59,67},
+ {149,53,53},
+ {94,20,48},
+ {83,53,24},
+ {52,18,18},
+ {150,40,39},
+ {78,12,26},
+ {67,33,11},
+ {24,7,5},
+ {174,35,49},
+ {68,11,27},
+ {57,15,9},
+ {12,3,3}
+};
+
+static const uint8_t cats_vp9d_kf_uv_mode_probs[10][9] = {
+ {144,11,54,157,195,130,46,58,108},
+ {118,15,123,148,131,101,44,93,131},
+ {113,12,23,188,226,142,26,32,125},
+ {120,11,50,123,163,135,64,77,103},
+ {113,9,36,155,111,157,32,44,161},
+ {116,9,55,176,76,96,37,61,149},
+ {115,9,28,141,161,167,21,25,193},
+ {120,12,32,145,195,142,32,38,86},
+ {116,12,64,120,140,125,49,115,121},
+ {102,19,66,162,182,122,35,59,128}
+};
+
+static const uint8_t cats_vp9d_kf_y_mode_probs[10][10][9] = {
+ {
+  {137,30,42,148,151,207,70,52,91},
+  {92,45,102,136,116,180,74,90,100},
+  {73,32,19,187,222,215,46,34,100},
+  {91,30,32,116,121,186,93,86,94},
+  {72,35,36,149,68,206,68,63,105},
+  {73,31,28,138,57,124,55,122,151},
+  {67,23,21,140,126,197,40,37,171},
+  {86,27,28,128,154,212,45,43,53},
+  {74,32,27,107,86,160,63,134,102},
+  {59,67,44,140,161,202,78,67,119}
+ },
+ {
+  {63,36,126,146,123,158,60,90,96},
+  {43,46,168,134,107,128,69,142,92},
+  {44,29,68,159,201,177,50,57,77},
+  {58,38,76,114,97,172,78,133,92},
+  {46,41,76,140,63,184,69,112,57},
+  {38,32,85,140,46,112,54,151,133},
+  {39,27,61,131,110,175,44,75,136},
+  {52,30,74,113,130,175,51,64,58},
+  {47,35,80,100,74,143,64,163,74},
+  {36,61,116,114,128,162,80,125,82}
+ },
+ {
+  {82,26,26,171,208,204,44,32,105},
+  {55,44,68,166,179,192,57,57,108},
+  {42,26,11,199,241,228,23,15,85},
+  {68,42,19,131,160,199,55,52,83},
+  {58,50,25,139,115,232,39,52,118},
+  {50,35,33,153,104,162,64,59,131},
+  {44,24,16,150,177,202,33,19,156},
+  {55,27,12,153,203,218,26,27,49},
+  {53,49,21,110,116,168,59,80,76},
+  {38,72,19,168,203,212,50,50,107}
+ },
+ {
+  {103,26,36,129,132,201,83,80,93},
+  {59,38,83,112,103,162,98,136,90},
+  {62,30,23,158,200,207,59,57,50},
+  {67,30,29,84,86,191,102,91,59},
+  {60,32,33,112,71,220,64,89,104},
+  {53,26,34,130,56,149,84,120,103},
+  {53,21,23,133,109,210,56,77,172},
+  {77,19,29,112,142,228,55,66,36},
+  {61,29,29,93,97,165,83,175,162},
+  {47,47,43,114,137,181,100,99,95}
+ },
+ {
+  {69,23,29,128,83,199,46,44,101},
+  {53,40,55,139,69,183,61,80,110},
+  {40,29,19,161,180,207,43,24,91},
+  {60,34,19,105,61,198,53,64,89},
+  {52,31,22,158,40,209,58,62,89},
+  {44,31,29,147,46,158,56,102,198},
+  {35,19,12,135,87,209,41,45,167},
+  {55,25,21,118,95,215,38,39,66},
+  {51,38,25,113,58,164,70,93,97},
+  {47,54,34,146,108,203,72,103,151}
+ },
+ {
+  {64,19,37,156,66,138,49,95,133},
+  {46,27,80,150,55,124,55,121,135},
+  {36,23,27,165,149,166,54,64,118},
+  {53,21,36,131,63,163,60,109,81},
+  {40,26,35,154,40,185,51,97,123},
+  {35,19,34,179,19,97,48,129,124},
+  {36,20,26,136,62,164,33,77,154},
+  {45,18,32,130,90,157,40,79,91},
+  {45,26,28,129,45,129,49,147,123},
+  {38,44,51,136,74,162,57,97,121}
+ },
+ {
+  {75,17,22,136,138,185,32,34,166},
+  {56,39,58,133,117,173,48,53,187},
+  {35,21,12,161,212,207,20,23,145},
+  {56,29,19,117,109,181,55,68,112},
+  {47,29,17,153,64,220,59,51,114},
+  {46,16,24,136,76,147,41,64,172},
+  {34,17,11,108,152,187,13,15,209},
+  {51,24,14,115,133,209,32,26,104},
+  {55,30,18,122,79,179,44,88,116},
+  {37,49,25,129,168,164,41,54,148}
+ },
+ {
+  {82,22,32,127,143,213,39,41,70},
+  {62,44,61,123,105,189,48,57,64},
+  {47,25,17,175,222,220,24,30,86},
+  {68,36,17,106,102,206,59,74,74},
+  {57,39,23,151,68,216,55,63,58},
+  {49,30,35,141,70,168,82,40,115},
+  {51,25,15,136,129,202,38,35,139},
+  {68,26,16,111,141,215,29,28,28},
+  {59,39,19,114,75,180,77,104,42},
+  {40,61,26,126,152,206,61,59,93}
+ },
+ {
+  {78,23,39,111,117,170,74,124,94},
+  {48,34,86,101,92,146,78,179,134},
+  {47,22,24,138,187,178,68,69,59},
+  {56,25,33,105,112,187,95,177,129},
+  {48,31,27,114,63,183,82,116,56},
+  {43,28,37,121,63,123,61,192,169},
+  {42,17,24,109,97,177,56,76,122},
+  {58,18,28,105,139,182,70,92,63},
+  {46,23,32,74,86,150,67,183,88},
+  {36,38,48,92,122,165,88,137,91}
+ },
+ {
+  {65,70,60,155,159,199,61,60,81},
+  {44,78,115,132,119,173,71,112,93},
+  {39,38,21,184,227,206,42,32,64},
+  {58,47,36,124,137,193,80,82,78},
+  {49,50,35,144,95,205,63,78,59},
+  {41,53,52,148,71,142,65,128,51},
+  {40,36,28,143,143,202,40,55,137},
+  {52,34,29,129,183,227,42,35,43},
+  {42,44,44,104,105,164,64,130,80},
+  {43,81,53,140,169,204,68,84,72}
+ }
+};
+
+static const uint8_t cats_vp9d_literal_to_type[4] = {CV9_EIGHTTAP_SMOOTH,CV9_EIGHTTAP,CV9_EIGHTTAP_SHARP,CV9_BILINEAR};
+
+static const uint8_t cats_vp9d_max_txsize_lookup[13] = {CV9_TX_4X4,CV9_TX_4X4,CV9_TX_4X4,CV9_TX_8X8,CV9_TX_8X8,CV9_TX_8X8,CV9_TX_16X16,CV9_TX_16X16,CV9_TX_16X16,CV9_TX_32X32,CV9_TX_32X32,CV9_TX_32X32,CV9_TX_32X32};
+
+static const uint8_t cats_vp9d_mi_height_log2_lookup[13] = {0,0,0,0,1,0,1,2,1,2,3,2,3};
+
+static const uint8_t cats_vp9d_mi_width_log2_lookup[13] = {0,0,0,0,0,1,1,1,2,2,2,3,3};
+
+static const uint8_t cats_vp9d_mode2txfm_map[14] = {CV9_DCT_DCT,CV9_ADST_DCT,CV9_DCT_ADST,CV9_DCT_DCT,CV9_ADST_ADST,CV9_ADST_DCT,CV9_DCT_ADST,CV9_DCT_ADST,CV9_ADST_DCT,CV9_ADST_ADST,CV9_DCT_DCT,CV9_DCT_DCT,CV9_DCT_DCT,CV9_DCT_DCT};
+
+static const uint8_t cats_vp9d_mode_2_counter[14] = {9,9,9,9,9,9,9,9,9,9,0,0,3,1};
+
+static const int8_t cats_vp9d_mv_class_tree[20] = {-CV9_MV_CLASS_0,2,-CV9_MV_CLASS_1,4,6,8,-CV9_MV_CLASS_2,-CV9_MV_CLASS_3,10,12,-CV9_MV_CLASS_4,-CV9_MV_CLASS_5,-CV9_MV_CLASS_6,14,16,18,-CV9_MV_CLASS_7,-CV9_MV_CLASS_8,-CV9_MV_CLASS_9,-CV9_MV_CLASS_10};
+
+static const int8_t cats_vp9d_mv_fr_tree[6] = {-0,2,-1,4,-2,-3};
+
+static const int8_t cats_vp9d_mv_joint_tree[6] = {-CV9_MV_JOINT_ZERO,2,-CV9_MV_JOINT_HNZVZ,4,-CV9_MV_JOINT_HZVNZ,-CV9_MV_JOINT_HNZVNZ};
+
+static const int8_t cats_vp9d_mv_ref_blocks[13][8][2] = {
+ {
+  {-1,0},
+  {0,-1},
+  {-1,-1},
+  {-2,0},
+  {0,-2},
+  {-2,-1},
+  {-1,-2},
+  {-2,-2}
+ },
+ {
+  {-1,0},
+  {0,-1},
+  {-1,-1},
+  {-2,0},
+  {0,-2},
+  {-2,-1},
+  {-1,-2},
+  {-2,-2}
+ },
+ {
+  {-1,0},
+  {0,-1},
+  {-1,-1},
+  {-2,0},
+  {0,-2},
+  {-2,-1},
+  {-1,-2},
+  {-2,-2}
+ },
+ {
+  {-1,0},
+  {0,-1},
+  {-1,-1},
+  {-2,0},
+  {0,-2},
+  {-2,-1},
+  {-1,-2},
+  {-2,-2}
+ },
+ {
+  {0,-1},
+  {-1,0},
+  {1,-1},
+  {-1,-1},
+  {0,-2},
+  {-2,0},
+  {-2,-1},
+  {-1,-2}
+ },
+ {
+  {-1,0},
+  {0,-1},
+  {-1,1},
+  {-1,-1},
+  {-2,0},
+  {0,-2},
+  {-1,-2},
+  {-2,-1}
+ },
+ {
+  {-1,0},
+  {0,-1},
+  {-1,1},
+  {1,-1},
+  {-1,-1},
+  {-3,0},
+  {0,-3},
+  {-3,-3}
+ },
+ {
+  {0,-1},
+  {-1,0},
+  {2,-1},
+  {-1,-1},
+  {-1,1},
+  {0,-3},
+  {-3,0},
+  {-3,-3}
+ },
+ {
+  {-1,0},
+  {0,-1},
+  {-1,2},
+  {-1,-1},
+  {1,-1},
+  {-3,0},
+  {0,-3},
+  {-3,-3}
+ },
+ {
+  {-1,1},
+  {1,-1},
+  {-1,2},
+  {2,-1},
+  {-1,-1},
+  {-3,0},
+  {0,-3},
+  {-3,-3}
+ },
+ {
+  {0,-1},
+  {-1,0},
+  {4,-1},
+  {-1,2},
+  {-1,-1},
+  {0,-3},
+  {-3,0},
+  {2,-1}
+ },
+ {
+  {-1,0},
+  {0,-1},
+  {-1,4},
+  {2,-1},
+  {-1,-1},
+  {-3,0},
+  {0,-3},
+  {-1,2}
+ },
+ {
+  {-1,3},
+  {3,-1},
+  {-1,4},
+  {4,-1},
+  {-1,-1},
+  {-1,0},
+  {0,-1},
+  {-1,6}
+ }
+};
+
+static const uint8_t cats_vp9d_num_4x4_blocks_high_lookup[13] = {1,2,1,2,4,2,4,8,4,8,16,8,16};
+
+static const uint8_t cats_vp9d_num_4x4_blocks_wide_lookup[13] = {1,1,2,2,2,4,4,4,8,8,8,16,16};
+
+static const uint8_t cats_vp9d_num_8x8_blocks_high_lookup[13] = {1,1,1,1,2,1,2,4,2,4,8,4,8};
+
+static const uint8_t cats_vp9d_num_8x8_blocks_wide_lookup[13] = {1,1,1,1,1,2,2,2,4,4,4,8,8};
+
+static const uint8_t cats_vp9d_pareto_table[128][8] = {
+ {3,86,128,6,86,23,88,29},
+ {9,86,129,17,88,61,94,76},
+ {15,87,129,28,89,93,100,110},
+ {20,88,130,38,91,118,106,136},
+ {26,89,131,48,92,139,111,156},
+ {31,90,131,58,94,156,117,171},
+ {37,90,132,66,95,171,122,184},
+ {42,91,132,75,97,183,127,194},
+ {47,92,133,83,98,193,132,202},
+ {52,93,133,90,100,201,137,208},
+ {57,94,134,98,101,208,142,214},
+ {62,94,135,105,103,214,146,218},
+ {66,95,135,111,104,219,151,222},
+ {71,96,136,117,106,224,155,225},
+ {76,97,136,123,107,227,159,228},
+ {80,98,137,129,109,231,162,231},
+ {84,98,138,134,110,234,166,233},
+ {89,99,138,140,112,236,170,235},
+ {93,100,139,145,113,238,173,236},
+ {97,101,140,149,115,240,176,238},
+ {101,102,140,154,116,242,179,239},
+ {105,103,141,158,118,243,182,240},
+ {109,104,141,162,119,244,185,241},
+ {113,104,142,166,120,245,187,242},
+ {116,105,143,170,122,246,190,243},
+ {120,106,143,173,123,247,192,244},
+ {123,107,144,177,125,248,195,244},
+ {127,108,145,180,126,249,197,245},
+ {130,109,145,183,128,249,199,245},
+ {134,110,146,186,129,250,201,246},
+ {137,111,147,189,131,251,203,246},
+ {140,112,147,192,132,251,205,247},
+ {143,113,148,194,133,251,207,247},
+ {146,114,149,197,135,252,208,248},
+ {149,115,149,199,136,252,210,248},
+ {152,115,150,201,138,252,211,248},
+ {155,116,151,204,139,253,213,249},
+ {158,117,151,206,140,253,214,249},
+ {161,118,152,208,142,253,216,249},
+ {163,119,153,210,143,253,217,249},
+ {166,120,153,212,144,254,218,250},
+ {168,121,154,213,146,254,220,250},
+ {171,122,155,215,147,254,221,250},
+ {173,123,155,217,148,254,222,250},
+ {176,124,156,218,150,254,223,250},
+ {178,125,157,220,151,254,224,251},
+ {180,126,157,221,152,254,225,251},
+ {183,127,158,222,153,254,226,251},
+ {185,128,159,224,155,255,227,251},
+ {187,129,160,225,156,255,228,251},
+ {189,131,160,226,157,255,228,251},
+ {191,132,161,227,159,255,229,251},
+ {193,133,162,228,160,255,230,252},
+ {195,134,163,230,161,255,231,252},
+ {197,135,163,231,162,255,231,252},
+ {199,136,164,232,163,255,232,252},
+ {201,137,165,233,165,255,233,252},
+ {202,138,166,233,166,255,233,252},
+ {204,139,166,234,167,255,234,252},
+ {206,140,167,235,168,255,235,252},
+ {207,141,168,236,169,255,235,252},
+ {209,142,169,237,171,255,236,252},
+ {210,144,169,237,172,255,236,252},
+ {212,145,170,238,173,255,237,252},
+ {214,146,171,239,174,255,237,253},
+ {215,147,172,240,175,255,238,253},
+ {216,148,173,240,176,255,238,253},
+ {218,149,173,241,177,255,239,253},
+ {219,150,174,241,179,255,239,253},
+ {220,152,175,242,180,255,240,253},
+ {222,153,176,242,181,255,240,253},
+ {223,154,177,243,182,255,240,253},
+ {224,155,178,244,183,255,241,253},
+ {225,156,178,244,184,255,241,253},
+ {226,158,179,244,185,255,242,253},
+ {228,159,180,245,186,255,242,253},
+ {229,160,181,245,187,255,242,253},
+ {230,161,182,246,188,255,243,253},
+ {231,163,183,246,189,255,243,253},
+ {232,164,184,247,190,255,243,253},
+ {233,165,185,247,191,255,244,253},
+ {234,166,185,247,192,255,244,253},
+ {235,168,186,248,193,255,244,253},
+ {236,169,187,248,194,255,244,253},
+ {236,170,188,248,195,255,245,253},
+ {237,171,189,249,196,255,245,254},
+ {238,173,190,249,197,255,245,254},
+ {239,174,191,249,198,255,245,254},
+ {240,175,192,249,199,255,246,254},
+ {240,177,193,250,200,255,246,254},
+ {241,178,194,250,201,255,246,254},
+ {242,179,195,250,202,255,246,254},
+ {242,181,196,250,203,255,247,254},
+ {243,182,197,251,204,255,247,254},
+ {244,184,198,251,205,255,247,254},
+ {244,185,199,251,206,255,247,254},
+ {245,186,200,251,207,255,247,254},
+ {246,188,201,252,207,255,248,254},
+ {246,189,202,252,208,255,248,254},
+ {247,191,203,252,209,255,248,254},
+ {247,192,204,252,210,255,248,254},
+ {248,194,205,252,211,255,248,254},
+ {248,195,206,252,212,255,249,254},
+ {249,197,207,253,213,255,249,254},
+ {249,198,208,253,214,255,249,254},
+ {250,200,210,253,215,255,249,254},
+ {250,201,211,253,215,255,249,254},
+ {250,203,212,253,216,255,249,254},
+ {251,204,213,253,217,255,250,254},
+ {251,206,214,254,218,255,250,254},
+ {252,207,216,254,219,255,250,254},
+ {252,209,217,254,220,255,250,254},
+ {252,211,218,254,221,255,250,254},
+ {253,213,219,254,222,255,250,254},
+ {253,214,221,254,223,255,250,254},
+ {253,216,222,254,224,255,251,254},
+ {253,218,224,254,225,255,251,254},
+ {254,220,225,254,225,255,251,254},
+ {254,222,227,255,226,255,251,254},
+ {254,224,228,255,227,255,251,254},
+ {254,226,230,255,228,255,251,254},
+ {255,228,231,255,230,255,251,254},
+ {255,230,233,255,231,255,252,254},
+ {255,232,235,255,232,255,252,254},
+ {255,235,237,255,233,255,252,254},
+ {255,238,240,255,235,255,252,255},
+ {255,241,243,255,236,255,252,254},
+ {255,246,247,255,239,255,253,255}
+};
+
+static const int8_t cats_vp9d_partition_tree[6] = {-CV9_PARTITION_NONE,2,-CV9_PARTITION_HORZ,4,-CV9_PARTITION_VERT,-CV9_PARTITION_SPLIT};
+
+static const uint8_t cats_vp9d_row_scan_16x16[256] = {0,1,2,16,3,17,4,18,32,5,33,19,6,34,48,20,49,7,35,21,50,64,8,36,65,22,51,37,80,9,66,52,23,38,81,67,10,53,24,82,68,96,39,11,54,83,97,69,25,98,84,40,112,55,12,70,99,113,85,26,41,56,114,100,13,71,128,86,27,115,101,129,42,57,72,116,14,87,130,102,144,73,131,117,28,58,15,88,43,145,103,132,146,118,74,160,89,133,104,29,59,147,119,44,161,148,90,105,134,162,120,176,75,135,149,30,60,163,177,45,121,91,106,164,178,150,192,136,165,179,31,151,193,76,122,61,137,194,107,152,180,208,46,166,167,195,92,181,138,209,123,153,224,196,77,168,210,182,240,108,197,62,154,225,183,169,211,47,139,93,184,226,212,241,198,170,124,155,199,78,213,185,109,227,200,63,228,242,140,214,171,186,156,229,243,125,94,201,244,215,216,230,141,187,202,79,172,110,157,245,217,231,95,246,232,126,203,247,233,173,218,142,111,158,188,248,127,234,219,249,189,204,143,174,159,250,235,205,220,175,190,251,221,191,206,236,207,237,252,222,253,223,238,239,254,255};
+
+static const uint8_t cats_vp9d_row_scan_4x4[16] = {0,1,4,2,5,3,6,8,9,7,12,10,13,11,14,15};
+
+static const uint8_t cats_vp9d_row_scan_8x8[64] = {0,1,2,8,9,3,16,10,4,17,11,24,5,18,25,12,19,26,32,6,13,20,33,27,7,34,40,21,28,41,14,35,48,42,29,36,49,22,43,15,56,37,50,44,30,57,23,51,58,45,38,52,31,59,53,46,60,39,61,47,54,55,62,63};
+
+static const int8_t cats_vp9d_rows_partition_tree[2] = {-CV9_PARTITION_VERT,-CV9_PARTITION_SPLIT};
+
+static const int8_t cats_vp9d_segment_tree[14] = {2,4,6,8,10,12,0,-1,-2,-3,-4,-5,-6,-7};
+
+static const uint8_t cats_vp9d_segmentation_feature_bits[4] = {8,6,2,0};
+
+static const uint8_t cats_vp9d_segmentation_feature_signed[4] = {1,1,0,0};
+
+static const uint8_t cats_vp9d_size_group_lookup[13] = {0,0,0,1,1,1,2,2,2,3,3,3,3};
+
+static const int8_t cats_vp9d_small_token_tree[6] = {0,0,-CV9_ZERO_TOKEN,4,-CV9_ONE_TOKEN,-CV9_TWO_TOKEN};
+
+static const uint8_t cats_vp9d_ss_size_lookup[13][2][2] = {
+ {
+  {CV9_BLOCK_4X4,CV9_BLOCK_INVALID},
+  {CV9_BLOCK_INVALID,CV9_BLOCK_INVALID}
+ },
+ {
+  {CV9_BLOCK_4X8,CV9_BLOCK_4X4},
+  {CV9_BLOCK_INVALID,CV9_BLOCK_INVALID}
+ },
+ {
+  {CV9_BLOCK_8X4,CV9_BLOCK_INVALID},
+  {CV9_BLOCK_4X4,CV9_BLOCK_INVALID}
+ },
+ {
+  {CV9_BLOCK_8X8,CV9_BLOCK_8X4},
+  {CV9_BLOCK_4X8,CV9_BLOCK_4X4}
+ },
+ {
+  {CV9_BLOCK_8X16,CV9_BLOCK_8X8},
+  {CV9_BLOCK_INVALID,CV9_BLOCK_4X8}
+ },
+ {
+  {CV9_BLOCK_16X8,CV9_BLOCK_INVALID},
+  {CV9_BLOCK_8X8,CV9_BLOCK_8X4}
+ },
+ {
+  {CV9_BLOCK_16X16,CV9_BLOCK_16X8},
+  {CV9_BLOCK_8X16,CV9_BLOCK_8X8}
+ },
+ {
+  {CV9_BLOCK_16X32,CV9_BLOCK_16X16},
+  {CV9_BLOCK_INVALID,CV9_BLOCK_8X16}
+ },
+ {
+  {CV9_BLOCK_32X16,CV9_BLOCK_INVALID},
+  {CV9_BLOCK_16X16,CV9_BLOCK_16X8}
+ },
+ {
+  {CV9_BLOCK_32X32,CV9_BLOCK_32X16},
+  {CV9_BLOCK_16X32,CV9_BLOCK_16X16}
+ },
+ {
+  {CV9_BLOCK_32X64,CV9_BLOCK_32X32},
+  {CV9_BLOCK_INVALID,CV9_BLOCK_16X32}
+ },
+ {
+  {CV9_BLOCK_64X32,CV9_BLOCK_INVALID},
+  {CV9_BLOCK_32X32,CV9_BLOCK_32X16}
+ },
+ {
+  {CV9_BLOCK_64X64,CV9_BLOCK_64X32},
+  {CV9_BLOCK_32X64,CV9_BLOCK_32X32}
+ }
+};
+
+static const int16_t cats_vp9d_subpel_filters[4][16][8] = {
+ {
+  {0,0,0,128,0,0,0,0},
+  {0,1,-5,126,8,-3,1,0},
+  {-1,3,-10,122,18,-6,2,0},
+  {-1,4,-13,118,27,-9,3,-1},
+  {-1,4,-16,112,37,-11,4,-1},
+  {-1,5,-18,105,48,-14,4,-1},
+  {-1,5,-19,97,58,-16,5,-1},
+  {-1,6,-19,88,68,-18,5,-1},
+  {-1,6,-19,78,78,-19,6,-1},
+  {-1,5,-18,68,88,-19,6,-1},
+  {-1,5,-16,58,97,-19,5,-1},
+  {-1,4,-14,48,105,-18,5,-1},
+  {-1,4,-11,37,112,-16,4,-1},
+  {-1,3,-9,27,118,-13,4,-1},
+  {0,2,-6,18,122,-10,3,-1},
+  {0,1,-3,8,126,-5,1,0}
+ },
+ {
+  {0,0,0,128,0,0,0,0},
+  {-3,-1,32,64,38,1,-3,0},
+  {-2,-2,29,63,41,2,-3,0},
+  {-2,-2,26,63,43,4,-4,0},
+  {-2,-3,24,62,46,5,-4,0},
+  {-2,-3,21,60,49,7,-4,0},
+  {-1,-4,18,59,51,9,-4,0},
+  {-1,-4,16,57,53,12,-4,-1},
+  {-1,-4,14,55,55,14,-4,-1},
+  {-1,-4,12,53,57,16,-4,-1},
+  {0,-4,9,51,59,18,-4,-1},
+  {0,-4,7,49,60,21,-3,-2},
+  {0,-4,5,46,62,24,-3,-2},
+  {0,-4,4,43,63,26,-2,-2},
+  {0,-3,2,41,63,29,-2,-2},
+  {0,-3,1,38,64,32,-1,-3}
+ },
+ {
+  {0,0,0,128,0,0,0,0},
+  {-1,3,-7,127,8,-3,1,0},
+  {-2,5,-13,125,17,-6,3,-1},
+  {-3,7,-17,121,27,-10,5,-2},
+  {-4,9,-20,115,37,-13,6,-2},
+  {-4,10,-23,108,48,-16,8,-3},
+  {-4,10,-24,100,59,-19,9,-3},
+  {-4,11,-24,90,70,-21,10,-4},
+  {-4,11,-23,80,80,-23,11,-4},
+  {-4,10,-21,70,90,-24,11,-4},
+  {-3,9,-19,59,100,-24,10,-4},
+  {-3,8,-16,48,108,-23,10,-4},
+  {-2,6,-13,37,115,-20,9,-4},
+  {-2,5,-10,27,121,-17,7,-3},
+  {-1,3,-6,17,125,-13,5,-2},
+  {0,1,-3,8,127,-7,3,-1}
+ },
+ {
+  {0,0,0,128,0,0,0,0},
+  {0,0,0,120,8,0,0,0},
+  {0,0,0,112,16,0,0,0},
+  {0,0,0,104,24,0,0,0},
+  {0,0,0,96,32,0,0,0},
+  {0,0,0,88,40,0,0,0},
+  {0,0,0,80,48,0,0,0},
+  {0,0,0,72,56,0,0,0},
+  {0,0,0,64,64,0,0,0},
+  {0,0,0,56,72,0,0,0},
+  {0,0,0,48,80,0,0,0},
+  {0,0,0,40,88,0,0,0},
+  {0,0,0,32,96,0,0,0},
+  {0,0,0,24,104,0,0,0},
+  {0,0,0,16,112,0,0,0},
+  {0,0,0,8,120,0,0,0}
+ }
+};
+
+static const uint8_t cats_vp9d_subsize_lookup[4][13] = {
+ {CV9_BLOCK_4X4,CV9_BLOCK_4X8,CV9_BLOCK_8X4,CV9_BLOCK_8X8,CV9_BLOCK_8X16,CV9_BLOCK_16X8,CV9_BLOCK_16X16,CV9_BLOCK_16X32,CV9_BLOCK_32X16,CV9_BLOCK_32X32,CV9_BLOCK_32X64,CV9_BLOCK_64X32,CV9_BLOCK_64X64},
+ {CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_8X4,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_16X8,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_32X16,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_64X32},
+ {CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_4X8,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_8X16,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_16X32,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_32X64},
+ {CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_4X4,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_8X8,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_16X16,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_32X32}
+};
+
+static const int8_t cats_vp9d_token_tree[20] = {-CV9_ZERO_TOKEN,2,-CV9_ONE_TOKEN,4,6,10,-CV9_TWO_TOKEN,8,-CV9_THREE_TOKEN,-CV9_FOUR_TOKEN,12,14,-CV9_DCT_VAL_CATEGORY1,-CV9_DCT_VAL_CATEGORY2,16,18,-CV9_DCT_VAL_CATEGORY3,-CV9_DCT_VAL_CATEGORY4,-CV9_DCT_VAL_CATEGORY5,-CV9_DCT_VAL_CATEGORY6};
+
+static const uint8_t cats_vp9d_tx_mode_to_biggest_tx_size[5] = {CV9_TX_4X4,CV9_TX_8X8,CV9_TX_16X16,CV9_TX_32X32,CV9_TX_32X32};
+
+static const int8_t cats_vp9d_tx_size_16_tree[4] = {-CV9_TX_4X4,2,-CV9_TX_8X8,-CV9_TX_16X16};
+
+static const int8_t cats_vp9d_tx_size_32_tree[6] = {-CV9_TX_4X4,2,-CV9_TX_8X8,4,-CV9_TX_16X16,-CV9_TX_32X32};
+
+static const int8_t cats_vp9d_tx_size_8_tree[2] = {-CV9_TX_4X4,-CV9_TX_8X8};
+
+
+#define CV9_INTRA_FRAME 0
+#define CV9_LAST_FRAME 1
+#define CV9_GOLDEN_FRAME 2
+#define CV9_ALTREF_FRAME 3
+#define CV9_NONE (-1)
+
+typedef struct { int16_t r, c; } cats_vp9d_mv;
+
+typedef struct {
+  uint8_t size, skip, tx, ymode, seg, interp, is_inter;
+  int8_t ref[2];
+  uint8_t sub[4];
+  cats_vp9d_mv mv[2][4];
+} cats_vp9d_mi;
+
+typedef struct {
+  uint8_t tx[4][2][3];
+  uint8_t coef[4][2][2][6][6][3];
+  uint8_t skip[3];
+  uint8_t inter_mode[7][3];
+  uint8_t interp[4][2];
+  uint8_t is_inter[4];
+  uint8_t comp_mode[5];
+  uint8_t single_ref[5][2];
+  uint8_t comp_ref[5];
+  uint8_t y_mode[4][9];
+  uint8_t uv_mode[10][9];
+  uint8_t partition[16][3];
+  uint8_t mv_joint[3];
+  uint8_t mv_sign[2];
+  uint8_t mv_class[2][10];
+  uint8_t mv_class0_bit[2];
+  uint8_t mv_bits[2][10];
+  uint8_t mv_class0_fr[2][2][3];
+  uint8_t mv_fr[2][3];
+  uint8_t mv_class0_hp[2];
+  uint8_t mv_hp[2];
+} cats_vp9d_probs;
+
+typedef struct {
+  uint32_t intra_mode[4][10], uv_mode[10][10], partition[16][4], interp[4][3], inter_mode[7][4];
+  uint32_t tx[4][2][4], is_inter[4][2], comp_mode[5][2], single_ref[5][2][2], comp_ref[5][2], skip[3][2];
+  uint32_t mv_joint[4], mv_sign[2][2], mv_class[2][11], mv_class0_bit[2][2], mv_class0_fr[2][2][4];
+  uint32_t mv_class0_hp[2][2], mv_bits[2][10][2], mv_fr[2][4], mv_hp[2][2];
+  uint32_t token[4][2][2][6][6][3], more_coefs[4][2][2][6][6][2];
+} cats_vp9d_counts;
+
+typedef struct {
+  uint16_t *p[3];
+  int stride[3], w, h, ssx, ssy, bd, refs;
+  size_t alloc[3];
+} cats_vp9d_frame;
+
+typedef struct {
+  const uint8_t *buf, *end;
+  uint64_t value;
+  int count;
+  uint32_t range;
+} cats_vp9d_bool;
+
+typedef struct cats_vp9d {
+  /* persistent state */
+  cats_vp9d_frame *ref[8];
+  cats_vp9d_frame *cur;
+  cats_vp9d_probs fc, saved[4];
+  cats_vp9d_counts cnt;
+  int have_saved;
+  /* uncompressed header */
+  int profile, show_existing, show_frame, last_show_frame, frame_type, last_frame_type, err_res, intra_only, reset_ctx;
+  int refresh_flags, ref_idx[3], sign_bias[4], allow_hp, interp_filter, refresh_ctx, parallel, ctx_idx;
+  int frame_is_intra, bd, ssx, ssy, color_space, color_range;
+  int width, height, last_width, last_height, mi_cols, mi_rows, sb_cols, sb_rows, have_size;
+  int lf_level, lf_sharp, lf_delta_enabled, lf_delta_update, lf_ref_deltas[4], lf_mode_deltas[2];
+  int base_q, dq_ydc, dq_uvdc, dq_uvac, lossless;
+  int seg_enabled, seg_update_map, seg_temporal, seg_update_data, seg_abs;
+  uint8_t seg_tree_probs[7], seg_pred_probs[3];
+  uint8_t feat_en[8][4];
+  int16_t feat_data[8][4];
+  int tile_cols_log2, tile_rows_log2, header_size;
+  int tx_mode, reference_mode, comp_fixed_ref, comp_var_ref[2];
+  int use_prev_mvs;
+  /* per frame arrays */
+  cats_vp9d_mi *mi;
+  cats_vp9d_mv *prev_mv; /* [mi][2] */
+  int8_t *prev_ref;      /* [mi][2] */
+  uint8_t *seg_ids, *prev_seg_ids;
+  uint8_t *above_nz[3], *left_nz[3], *above_part, *left_part, *above_segpred, *left_segpred;
+  int mi_alloc, ctx_cols_alloc, ctx_rows_alloc;
+  /* block state */
+  cats_vp9d_bool bd_;
+  int mi_row_start, mi_row_end, mi_col_start, mi_col_end;
+  int mi_row, mi_col, mi_size, avail_u, avail_l;
+  int seg_id, skip, tx_size, is_inter, ymode, uvmode, interp, eob_total;
+  int8_t ref_frame[2];
+  uint8_t sub_modes[4];
+  cats_vp9d_mv block_mvs[2][4];
+  cats_vp9d_mv nearest[2], near_[2], best[2];
+  cats_vp9d_mv ref_list[2];
+  int ref_mv_count, mode_ctx[4];
+  int left_ref[2], above_ref[2], left_intra, above_intra, left_single, above_single;
+  int tx_type, cur_interp, dq_cur[2];
+  int32_t inter_buf[160 * 64];
+  uint8_t lf_limit[64], lf_blimit[64], lf_thresh[64];
+  uint8_t pareto[256][8];
+  int dq[8][2][2];
+  uint8_t lvl_lookup[8][4][2];
+  int32_t coefs[1024];
+  uint8_t token_cache[1024];
+  uint16_t pred_tmp[2][64 * 64];
+  int err;
+  int out_valid;
+  cats_vp9d_frame *out;
+} cats_vp9d;
+
+/* ---------------- bool decoder ---------------- */
+static inline void cats_vp9d_bd_fill(cats_vp9d_bool *b)
+{
+  int shift = 64 - 8 - (b->count + 8);
+  while (shift >= 0) {
+    if (b->buf >= b->end) {
+      b->count += 0x40000000;
+      break;
+    }
+    b->count += 8;
+    b->value |= (uint64_t)*b->buf++ << shift;
+    shift -= 8;
+  }
+}
+
+static inline int cats_vp9d_bd_read(cats_vp9d_bool *b, int prob)
+{
+  uint32_t split = (b->range * (uint32_t)prob + (256 - (uint32_t)prob)) >> 8;
+  uint64_t big;
+  int bit, shift;
+  if (b->count < 0) cats_vp9d_bd_fill(b);
+  big = (uint64_t)split << 56;
+  if (b->value >= big) {
+    b->range -= split;
+    b->value -= big;
+    bit = 1;
+  } else {
+    b->range = split;
+    bit = 0;
+  }
+  shift = 0;
+  while ((b->range << shift) < 128) shift++;
+  b->range <<= shift;
+  b->value <<= shift;
+  b->count -= shift;
+  return bit;
+}
+
+static inline int cats_vp9d_bd_init(cats_vp9d_bool *b, const uint8_t *buf, size_t n)
+{
+  if (n < 1) return -1;
+  b->buf = buf;
+  b->end = buf + n;
+  b->value = 0;
+  b->count = -8;
+  b->range = 255;
+  cats_vp9d_bd_fill(b);
+  return cats_vp9d_bd_read(b, 128) ? -1 : 0;
+}
+
+static inline int cats_vp9d_bd_lit(cats_vp9d_bool *b, int n)
+{
+  int x = 0;
+  while (n-- > 0) x = (x << 1) | cats_vp9d_bd_read(b, 128);
+  return x;
+}
+
+static inline int cats_vp9d_bd_tree(cats_vp9d_bool *b, const int8_t *tree, const uint8_t *probs)
+{
+  int n = 0;
+  do n = tree[n + cats_vp9d_bd_read(b, probs[n >> 1])];
+  while (n > 0);
+  return -n;
+}
+
+/* ---------------- frame buffers ---------------- */
+static inline void cats_vp9d_frame_unref(cats_vp9d_frame **pf)
+{
+  cats_vp9d_frame *f = *pf;
+  *pf = NULL;
+  if (f && --f->refs <= 0) {
+    for (int i = 0; i < 3; i++) free(f->p[i]);
+    free(f);
+  }
+}
+
+static inline cats_vp9d_frame *cats_vp9d_frame_new(int w, int h, int ssx, int ssy, int bd)
+{
+  cats_vp9d_frame *f = (cats_vp9d_frame *)calloc(1, sizeof *f);
+  int aw = (w + 63) & ~63, ah = (h + 63) & ~63;
+  if (!f) return NULL;
+  f->w = w;
+  f->h = h;
+  f->ssx = ssx;
+  f->ssy = ssy;
+  f->bd = bd;
+  f->refs = 1;
+  for (int i = 0; i < 3; i++) {
+    int pw = i ? aw >> ssx : aw, ph = i ? ah >> ssy : ah;
+    f->stride[i] = pw;
+    f->alloc[i] = (size_t)pw * ph;
+    f->p[i] = (uint16_t *)calloc((size_t)pw * ph + 16, sizeof(uint16_t));
+    if (!f->p[i]) {
+      cats_vp9d_frame_unref(&f);
+      return NULL;
+    }
+  }
+  return f;
+}
+
+/* ---------------- probabilities ---------------- */
+static inline void cats_vp9d_default_probs(cats_vp9d_probs *p)
+{
+  memcpy(p->tx, cats_vp9d_default_tx_probs, sizeof p->tx);
+  memcpy(p->coef, cats_vp9d_default_coef_probs, sizeof p->coef);
+  memcpy(p->skip, cats_vp9d_default_skip_prob, sizeof p->skip);
+  memcpy(p->inter_mode, cats_vp9d_default_inter_mode_probs, sizeof p->inter_mode);
+  memcpy(p->interp, cats_vp9d_default_interp_filter_probs, sizeof p->interp);
+  memcpy(p->is_inter, cats_vp9d_default_is_inter_prob, sizeof p->is_inter);
+  memcpy(p->comp_mode, cats_vp9d_default_comp_mode_prob, sizeof p->comp_mode);
+  memcpy(p->single_ref, cats_vp9d_default_single_ref_prob, sizeof p->single_ref);
+  memcpy(p->comp_ref, cats_vp9d_default_comp_ref_prob, sizeof p->comp_ref);
+  memcpy(p->y_mode, cats_vp9d_default_y_mode_probs, sizeof p->y_mode);
+  memcpy(p->uv_mode, cats_vp9d_default_uv_mode_probs, sizeof p->uv_mode);
+  memcpy(p->partition, cats_vp9d_default_partition_probs, sizeof p->partition);
+  memcpy(p->mv_joint, cats_vp9d_default_mv_joint_probs, sizeof p->mv_joint);
+  memcpy(p->mv_sign, cats_vp9d_default_mv_sign_prob, sizeof p->mv_sign);
+  memcpy(p->mv_class, cats_vp9d_default_mv_class_probs, sizeof p->mv_class);
+  memcpy(p->mv_class0_bit, cats_vp9d_default_mv_class0_bit_prob, sizeof p->mv_class0_bit);
+  memcpy(p->mv_bits, cats_vp9d_default_mv_bits_prob, sizeof p->mv_bits);
+  memcpy(p->mv_class0_fr, cats_vp9d_default_mv_class0_fr_probs, sizeof p->mv_class0_fr);
+  memcpy(p->mv_fr, cats_vp9d_default_mv_fr_probs, sizeof p->mv_fr);
+  memcpy(p->mv_class0_hp, cats_vp9d_default_mv_class0_hp_prob, sizeof p->mv_class0_hp);
+  memcpy(p->mv_hp, cats_vp9d_default_mv_hp_prob, sizeof p->mv_hp);
+}
+
+static inline int cats_vp9d_merge_prob(int pre, unsigned ct0, unsigned ct1, unsigned sat, unsigned maxf)
+{
+  unsigned den = ct0 + ct1, count, factor;
+  int prob;
+  if (den == 0) prob = 128;
+  else {
+    unsigned v = (unsigned)(((uint64_t)ct0 * 256 + (den >> 1)) / den);
+    prob = v < 1 ? 1 : v > 255 ? 255 : (int)v;
+  }
+  count = den < sat ? den : sat;
+  factor = maxf * count / sat;
+  return (int)((pre * (256 - factor) + prob * factor + 128) >> 8);
+}
+
+static inline unsigned cats_vp9d_merge_probs(const int8_t *tree, int i, uint8_t *probs, const uint32_t *counts,
+                                             unsigned sat, unsigned maxf)
+{
+  int s = tree[i], r = tree[i + 1];
+  unsigned l = s <= 0 ? counts[-s] : cats_vp9d_merge_probs(tree, s, probs, counts, sat, maxf);
+  unsigned rr = r <= 0 ? counts[-r] : cats_vp9d_merge_probs(tree, r, probs, counts, sat, maxf);
+  probs[i >> 1] = (uint8_t)cats_vp9d_merge_prob(probs[i >> 1], l, rr, sat, maxf);
+  return l + rr;
+}
+
+static inline int cats_vp9d_adapt_prob(int pre, const uint32_t *c)
+{
+  return cats_vp9d_merge_prob(pre, c[0], c[1], 20, 128);
+}
+
+static inline void cats_vp9d_adapt_probs(const int8_t *tree, uint8_t *probs, const uint32_t *counts)
+{
+  cats_vp9d_merge_probs(tree, 0, probs, counts, 20, 128);
+}
+
+static const int8_t cats_vp9d_t_inter_mode[6] = {-2, 2, 0, 4, -1, -3};
+static const int8_t cats_vp9d_t_tx8[2] = {0, -1};
+static const int8_t cats_vp9d_t_tx16[4] = {0, 2, -1, -2};
+static const int8_t cats_vp9d_t_tx32[6] = {0, 2, -1, 4, -2, -3};
+static const int8_t cats_vp9d_t_small_token[6] = {0, 0, 0, 4, -1, -2};
+static const int8_t cats_vp9d_t_binary[2] = {0, -1};
+static const int8_t cats_vp9d_t_interp[4] = {0, 2, -1, -2};
+static const int8_t cats_vp9d_t_partition[6] = {0, 2, -1, 4, -2, -3};
+static const int8_t cats_vp9d_t_mv_joint[6] = {0, 2, -1, 4, -2, -3};
+static const int8_t cats_vp9d_t_mv_class[20] = {0, 2, -1, 4, 6, 8, -2, -3, 10, 12, -4, -5, -6, 14, 16, 18, -7, -8, -9, -10};
+static const int8_t cats_vp9d_t_mv_fr[6] = {0, 2, -1, 4, -2, -3};
+static const int8_t cats_vp9d_t_intra[18] = {0, 2, -9, 4, -1, 6, 8, 12, -2, 10, -4, -5, -3, 14, -8, 16, -6, -7};
+static const int8_t cats_vp9d_t_segment[14] = {2, 4, 6, 8, 10, 12, 0, -1, -2, -3, -4, -5, -6, -7};
+static const int8_t cats_vp9d_t_token[20] = {0, 2, -1, 4, 6, 10, -2, 8, -3, -4, 12, 14, -5, -6, 16, 18, -7, -8, -9, -10};
+
+static inline void cats_vp9d_adapt_coef(cats_vp9d *d)
+{
+  unsigned uf = d->frame_is_intra ? 112 : d->last_frame_type == 0 ? 128 : 112;
+  for (int t = 0; t < 4; t++)
+    for (int i = 0; i < 2; i++)
+      for (int j = 0; j < 2; j++)
+        for (int k = 0; k < 6; k++)
+          for (int l = 0; l < (k == 0 ? 3 : 6); l++) {
+            uint8_t *pr = d->fc.coef[t][i][j][k][l];
+            cats_vp9d_merge_probs(cats_vp9d_t_small_token, 2, pr, d->cnt.token[t][i][j][k][l], 24, uf);
+            cats_vp9d_merge_probs(cats_vp9d_t_binary, 0, pr, d->cnt.more_coefs[t][i][j][k][l], 24, uf);
+          }
+}
+
+static inline void cats_vp9d_adapt_noncoef(cats_vp9d *d)
+{
+  cats_vp9d_probs *f = &d->fc;
+  cats_vp9d_counts *c = &d->cnt;
+  for (int i = 0; i < 4; i++) f->is_inter[i] = (uint8_t)cats_vp9d_adapt_prob(f->is_inter[i], c->is_inter[i]);
+  for (int i = 0; i < 5; i++) f->comp_mode[i] = (uint8_t)cats_vp9d_adapt_prob(f->comp_mode[i], c->comp_mode[i]);
+  for (int i = 0; i < 5; i++) f->comp_ref[i] = (uint8_t)cats_vp9d_adapt_prob(f->comp_ref[i], c->comp_ref[i]);
+  for (int i = 0; i < 5; i++)
+    for (int j = 0; j < 2; j++) f->single_ref[i][j] = (uint8_t)cats_vp9d_adapt_prob(f->single_ref[i][j], c->single_ref[i][j]);
+  for (int i = 0; i < 7; i++) cats_vp9d_adapt_probs(cats_vp9d_t_inter_mode, f->inter_mode[i], c->inter_mode[i]);
+  for (int i = 0; i < 4; i++) cats_vp9d_adapt_probs(cats_vp9d_t_intra, f->y_mode[i], c->intra_mode[i]);
+  for (int i = 0; i < 10; i++) cats_vp9d_adapt_probs(cats_vp9d_t_intra, f->uv_mode[i], c->uv_mode[i]);
+  for (int i = 0; i < 16; i++) cats_vp9d_adapt_probs(cats_vp9d_t_partition, f->partition[i], c->partition[i]);
+  for (int i = 0; i < 3; i++) f->skip[i] = (uint8_t)cats_vp9d_adapt_prob(f->skip[i], c->skip[i]);
+  if (d->interp_filter == CV9_SWITCHABLE)
+    for (int i = 0; i < 4; i++) cats_vp9d_adapt_probs(cats_vp9d_t_interp, f->interp[i], c->interp[i]);
+  if (d->tx_mode == 4)
+    for (int i = 0; i < 2; i++) {
+      cats_vp9d_adapt_probs(cats_vp9d_t_tx8, f->tx[1][i], c->tx[1][i]);
+      cats_vp9d_adapt_probs(cats_vp9d_t_tx16, f->tx[2][i], c->tx[2][i]);
+      cats_vp9d_adapt_probs(cats_vp9d_t_tx32, f->tx[3][i], c->tx[3][i]);
+    }
+  cats_vp9d_adapt_probs(cats_vp9d_t_mv_joint, f->mv_joint, c->mv_joint);
+  for (int i = 0; i < 2; i++) {
+    f->mv_sign[i] = (uint8_t)cats_vp9d_adapt_prob(f->mv_sign[i], c->mv_sign[i]);
+    cats_vp9d_adapt_probs(cats_vp9d_t_mv_class, f->mv_class[i], c->mv_class[i]);
+    f->mv_class0_bit[i] = (uint8_t)cats_vp9d_adapt_prob(f->mv_class0_bit[i], c->mv_class0_bit[i]);
+    for (int j = 0; j < 10; j++) f->mv_bits[i][j] = (uint8_t)cats_vp9d_adapt_prob(f->mv_bits[i][j], c->mv_bits[i][j]);
+    for (int j = 0; j < 2; j++) cats_vp9d_adapt_probs(cats_vp9d_t_mv_fr, f->mv_class0_fr[i][j], c->mv_class0_fr[i][j]);
+    cats_vp9d_adapt_probs(cats_vp9d_t_mv_fr, f->mv_fr[i], c->mv_fr[i]);
+    if (d->allow_hp) {
+      f->mv_class0_hp[i] = (uint8_t)cats_vp9d_adapt_prob(f->mv_class0_hp[i], c->mv_class0_hp[i]);
+      f->mv_hp[i] = (uint8_t)cats_vp9d_adapt_prob(f->mv_hp[i], c->mv_hp[i]);
+    }
+  }
+}
+
+/* ---------------- uncompressed header ---------------- */
+typedef struct {
+  const uint8_t *p;
+  size_t n, pos; /* bit position */
+  int err;
+} cats_vp9d_br;
+
+static inline int cats_vp9d_br_f(cats_vp9d_br *b, int n)
+{
+  int x = 0;
+  while (n-- > 0) {
+    int bit = 0;
+    if ((b->pos >> 3) >= b->n) b->err = 1;
+    else bit = (b->p[b->pos >> 3] >> (7 - (b->pos & 7))) & 1;
+    b->pos++;
+    x = (x << 1) | bit;
+  }
+  return x;
+}
+
+static inline int cats_vp9d_br_s(cats_vp9d_br *b, int n)
+{
+  int v = cats_vp9d_br_f(b, n);
+  return cats_vp9d_br_f(b, 1) ? -v : v;
+}
+
+static inline void cats_vp9d_free_arrays(cats_vp9d *d)
+{
+  free(d->mi);
+  free(d->prev_mv);
+  free(d->prev_ref);
+  free(d->seg_ids);
+  free(d->prev_seg_ids);
+  for (int i = 0; i < 3; i++) {
+    free(d->above_nz[i]);
+    free(d->left_nz[i]);
+    d->above_nz[i] = d->left_nz[i] = NULL;
+  }
+  free(d->above_part);
+  free(d->left_part);
+  free(d->above_segpred);
+  free(d->left_segpred);
+  d->mi = NULL;
+  d->prev_mv = NULL;
+  d->prev_ref = NULL;
+  d->seg_ids = d->prev_seg_ids = NULL;
+  d->above_part = d->left_part = d->above_segpred = d->left_segpred = NULL;
+}
+
+static inline int cats_vp9d_alloc_arrays(cats_vp9d *d)
+{
+  size_t n = (size_t)d->mi_cols * d->mi_rows;
+  int cols = d->sb_cols * 16 + 32, rows = d->sb_rows * 16 + 32;
+  cats_vp9d_free_arrays(d);
+  d->mi = (cats_vp9d_mi *)calloc(n + 1, sizeof(cats_vp9d_mi));
+  d->prev_mv = (cats_vp9d_mv *)calloc((n + 1) * 2, sizeof(cats_vp9d_mv));
+  d->prev_ref = (int8_t *)calloc((n + 1) * 2, 1);
+  d->seg_ids = (uint8_t *)calloc(n + 1, 1);
+  d->prev_seg_ids = (uint8_t *)calloc(n + 1, 1);
+  for (int i = 0; i < 3; i++) {
+    d->above_nz[i] = (uint8_t *)calloc((size_t)cols, 1);
+    d->left_nz[i] = (uint8_t *)calloc((size_t)rows, 1);
+  }
+  d->above_part = (uint8_t *)calloc((size_t)cols, 1);
+  d->left_part = (uint8_t *)calloc((size_t)rows, 1);
+  d->above_segpred = (uint8_t *)calloc((size_t)cols, 1);
+  d->left_segpred = (uint8_t *)calloc((size_t)rows, 1);
+  d->ctx_cols_alloc = cols;
+  d->ctx_rows_alloc = rows;
+  if (!d->mi || !d->prev_mv || !d->prev_ref || !d->seg_ids || !d->prev_seg_ids || !d->above_nz[2] || !d->left_nz[2] ||
+      !d->above_part || !d->left_part || !d->above_segpred || !d->left_segpred)
+    return -1;
+  return 0;
+}
+
+static inline int cats_vp9d_compute_size(cats_vp9d *d)
+{
+  int changed = !d->have_size || d->width != d->last_width || d->height != d->last_height;
+  d->mi_cols = (d->width + 7) >> 3;
+  d->mi_rows = (d->height + 7) >> 3;
+  d->sb_cols = (d->mi_cols + 7) >> 3;
+  d->sb_rows = (d->mi_rows + 7) >> 3;
+  if (changed) {
+    if (cats_vp9d_alloc_arrays(d)) return -1;
+  }
+  d->use_prev_mvs = d->have_size && !changed && d->last_show_frame && !d->err_res && !d->frame_is_intra;
+  d->have_size = 1;
+  return 0;
+}
+
+static inline void cats_vp9d_setup_past_independence(cats_vp9d *d)
+{
+  memset(d->feat_en, 0, sizeof d->feat_en);
+  memset(d->feat_data, 0, sizeof d->feat_data);
+  d->seg_abs = 0;
+  if (d->prev_seg_ids) memset(d->prev_seg_ids, 0, (size_t)d->mi_cols * d->mi_rows);
+  d->lf_delta_enabled = 1;
+  d->lf_ref_deltas[0] = 1;
+  d->lf_ref_deltas[1] = 0;
+  d->lf_ref_deltas[2] = -1;
+  d->lf_ref_deltas[3] = -1;
+  d->lf_mode_deltas[0] = d->lf_mode_deltas[1] = 0;
+  memset(d->sign_bias, 0, sizeof d->sign_bias);
+  cats_vp9d_default_probs(&d->fc);
+}
+
+static inline int cats_vp9d_color_config(cats_vp9d *d, cats_vp9d_br *b)
+{
+  if (d->profile >= 2) d->bd = cats_vp9d_br_f(b, 1) ? 12 : 10;
+  else d->bd = 8;
+  d->color_space = cats_vp9d_br_f(b, 3);
+  if (d->color_space != 7) {
+    d->color_range = cats_vp9d_br_f(b, 1);
+    if (d->profile == 1 || d->profile == 3) {
+      d->ssx = cats_vp9d_br_f(b, 1);
+      d->ssy = cats_vp9d_br_f(b, 1);
+      if (cats_vp9d_br_f(b, 1)) return -1;
+    } else d->ssx = d->ssy = 1;
+  } else {
+    d->color_range = 1;
+    if (d->profile == 1 || d->profile == 3) {
+      d->ssx = d->ssy = 0;
+      if (cats_vp9d_br_f(b, 1)) return -1;
+    } else return -1;
+  }
+  return 0;
+}
+
+static inline int cats_vp9d_frame_size(cats_vp9d *d, cats_vp9d_br *b)
+{
+  d->width = cats_vp9d_br_f(b, 16) + 1;
+  d->height = cats_vp9d_br_f(b, 16) + 1;
+  return 0;
+}
+
+static inline void cats_vp9d_render_size(cats_vp9d *d, cats_vp9d_br *b)
+{
+  if (cats_vp9d_br_f(b, 1)) {
+    cats_vp9d_br_f(b, 16);
+    cats_vp9d_br_f(b, 16);
+  }
+  (void)d;
+}
+
+/* parses the uncompressed header; returns 0 ok, 1 = show_existing handled (no more work), <0 error */
+static inline int cats_vp9d_parse_uncompressed(cats_vp9d *d, const uint8_t *data, size_t n, size_t *hdr_bytes)
+{
+  cats_vp9d_br b = {data, n, 0, 0};
+  int prev_w, prev_h;
+  if (cats_vp9d_br_f(&b, 2) != 2) return -1;
+  d->profile = cats_vp9d_br_f(&b, 1);
+  d->profile |= cats_vp9d_br_f(&b, 1) << 1;
+  if (d->profile == 3 && cats_vp9d_br_f(&b, 1)) return -1;
+  d->show_existing = cats_vp9d_br_f(&b, 1);
+  if (d->show_existing) {
+    int idx = cats_vp9d_br_f(&b, 3);
+    if (b.err || !d->ref[idx]) return -1;
+    d->refresh_flags = 0;
+    d->header_size = 0;
+    d->out = d->ref[idx];
+    d->show_frame = 1;
+    *hdr_bytes = (b.pos + 7) >> 3;
+    return 1;
+  }
+  d->last_frame_type = d->frame_type;
+  d->frame_type = cats_vp9d_br_f(&b, 1);
+  d->show_frame = cats_vp9d_br_f(&b, 1);
+  d->err_res = cats_vp9d_br_f(&b, 1);
+  prev_w = d->width;
+  prev_h = d->height;
+  d->last_width = prev_w;
+  d->last_height = prev_h;
+  if (d->frame_type == 0) {
+    if (cats_vp9d_br_f(&b, 8) != 0x49 || cats_vp9d_br_f(&b, 8) != 0x83 || cats_vp9d_br_f(&b, 8) != 0x42) return -1;
+    if (cats_vp9d_color_config(d, &b)) return -1;
+    cats_vp9d_frame_size(d, &b);
+    cats_vp9d_render_size(d, &b);
+    d->refresh_flags = 0xff;
+    d->frame_is_intra = 1;
+    d->intra_only = 0;
+    d->reset_ctx = 0;
+    if (cats_vp9d_compute_size(d)) return -1;
+  } else {
+    d->intra_only = d->show_frame ? 0 : cats_vp9d_br_f(&b, 1);
+    d->frame_is_intra = d->intra_only;
+    d->reset_ctx = d->err_res ? 0 : cats_vp9d_br_f(&b, 2);
+    if (d->intra_only) {
+      if (cats_vp9d_br_f(&b, 8) != 0x49 || cats_vp9d_br_f(&b, 8) != 0x83 || cats_vp9d_br_f(&b, 8) != 0x42) return -1;
+      if (d->profile > 0) {
+        if (cats_vp9d_color_config(d, &b)) return -1;
+      } else {
+        d->color_space = 2;
+        d->ssx = d->ssy = 1;
+        d->bd = 8;
+      }
+      d->refresh_flags = cats_vp9d_br_f(&b, 8);
+      cats_vp9d_frame_size(d, &b);
+      cats_vp9d_render_size(d, &b);
+      if (cats_vp9d_compute_size(d)) return -1;
+    } else {
+      int found = 0;
+      d->refresh_flags = cats_vp9d_br_f(&b, 8);
+      for (int i = 0; i < 3; i++) {
+        d->ref_idx[i] = cats_vp9d_br_f(&b, 3);
+        d->sign_bias[1 + i] = cats_vp9d_br_f(&b, 1);
+        if (!d->ref[d->ref_idx[i]]) return -1;
+      }
+      for (int i = 0; i < 3; i++) {
+        found = cats_vp9d_br_f(&b, 1);
+        if (found) {
+          d->width = d->ref[d->ref_idx[i]]->w;
+          d->height = d->ref[d->ref_idx[i]]->h;
+          break;
+        }
+      }
+      if (!found) cats_vp9d_frame_size(d, &b);
+      /* bit depth / subsampling are inherited from the references */
+      d->bd = d->ref[d->ref_idx[0]]->bd;
+      d->ssx = d->ref[d->ref_idx[0]]->ssx;
+      d->ssy = d->ref[d->ref_idx[0]]->ssy;
+      if (cats_vp9d_compute_size(d)) return -1;
+      cats_vp9d_render_size(d, &b);
+      d->allow_hp = cats_vp9d_br_f(&b, 1);
+      if (cats_vp9d_br_f(&b, 1)) d->interp_filter = CV9_SWITCHABLE;
+      else d->interp_filter = cats_vp9d_literal_to_type[cats_vp9d_br_f(&b, 2)];
+    }
+  }
+  if (!d->err_res) {
+    d->refresh_ctx = cats_vp9d_br_f(&b, 1);
+    d->parallel = cats_vp9d_br_f(&b, 1);
+  } else {
+    d->refresh_ctx = 0;
+    d->parallel = 1;
+  }
+  d->ctx_idx = cats_vp9d_br_f(&b, 2);
+  if (d->frame_is_intra || d->err_res) {
+    cats_vp9d_setup_past_independence(d);
+    if (d->frame_type == 0 || d->err_res || d->reset_ctx == 3) {
+      for (int i = 0; i < 4; i++) d->saved[i] = d->fc;
+      d->have_saved = 1;
+    } else if (d->reset_ctx == 2) d->saved[d->ctx_idx] = d->fc;
+    d->ctx_idx = 0;
+  }
+  /* loop filter */
+  d->lf_level = cats_vp9d_br_f(&b, 6);
+  d->lf_sharp = cats_vp9d_br_f(&b, 3);
+  d->lf_delta_enabled = cats_vp9d_br_f(&b, 1);
+  d->lf_delta_update = 0;
+  if (d->lf_delta_enabled) {
+    d->lf_delta_update = cats_vp9d_br_f(&b, 1);
+    if (d->lf_delta_update) {
+      for (int i = 0; i < 4; i++)
+        if (cats_vp9d_br_f(&b, 1)) d->lf_ref_deltas[i] = cats_vp9d_br_s(&b, 6);
+      for (int i = 0; i < 2; i++)
+        if (cats_vp9d_br_f(&b, 1)) d->lf_mode_deltas[i] = cats_vp9d_br_s(&b, 6);
+    }
+  }
+  /* quantization */
+  d->base_q = cats_vp9d_br_f(&b, 8);
+  d->dq_ydc = cats_vp9d_br_f(&b, 1) ? cats_vp9d_br_s(&b, 4) : 0;
+  d->dq_uvdc = cats_vp9d_br_f(&b, 1) ? cats_vp9d_br_s(&b, 4) : 0;
+  d->dq_uvac = cats_vp9d_br_f(&b, 1) ? cats_vp9d_br_s(&b, 4) : 0;
+  d->lossless = d->base_q == 0 && !d->dq_ydc && !d->dq_uvdc && !d->dq_uvac;
+  /* segmentation */
+  d->seg_enabled = cats_vp9d_br_f(&b, 1);
+  d->seg_update_map = d->seg_temporal = d->seg_update_data = 0;
+  if (d->seg_enabled) {
+    d->seg_update_map = cats_vp9d_br_f(&b, 1);
+    if (d->seg_update_map) {
+      for (int i = 0; i < 7; i++) d->seg_tree_probs[i] = cats_vp9d_br_f(&b, 1) ? (uint8_t)cats_vp9d_br_f(&b, 8) : 255;
+      d->seg_temporal = cats_vp9d_br_f(&b, 1);
+      for (int i = 0; i < 3; i++)
+        d->seg_pred_probs[i] = d->seg_temporal ? (cats_vp9d_br_f(&b, 1) ? (uint8_t)cats_vp9d_br_f(&b, 8) : 255) : 255;
+    }
+    d->seg_update_data = cats_vp9d_br_f(&b, 1);
+    if (d->seg_update_data) {
+      d->seg_abs = cats_vp9d_br_f(&b, 1);
+      for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 4; j++) {
+          int v = 0, en = cats_vp9d_br_f(&b, 1);
+          d->feat_en[i][j] = (uint8_t)en;
+          if (en) {
+            v = cats_vp9d_br_f(&b, cats_vp9d_segmentation_feature_bits[j]);
+            if (cats_vp9d_segmentation_feature_signed[j] && cats_vp9d_br_f(&b, 1)) v = -v;
+          }
+          d->feat_data[i][j] = (int16_t)v;
+        }
+    }
+  }
+  /* tile info */
+  {
+    int minl = 0, maxl = 1;
+    while ((64 << minl) < d->sb_cols) minl++;
+    while ((d->sb_cols >> maxl) >= 4) maxl++;
+    maxl--;
+    d->tile_cols_log2 = minl;
+    while (d->tile_cols_log2 < maxl) {
+      if (cats_vp9d_br_f(&b, 1)) d->tile_cols_log2++;
+      else break;
+    }
+    d->tile_rows_log2 = cats_vp9d_br_f(&b, 1);
+    if (d->tile_rows_log2) d->tile_rows_log2 += cats_vp9d_br_f(&b, 1);
+  }
+  d->header_size = cats_vp9d_br_f(&b, 16);
+  if (b.err) return -1;
+  *hdr_bytes = (b.pos + 7) >> 3;
+  return 0;
+}
+
+/* ---------------- compressed header ---------------- */
+static inline int cats_vp9d_inv_recenter(int v, int m)
+{
+  if (v > 2 * m) return v;
+  if (v & 1) return m - ((v + 1) >> 1);
+  return m + (v >> 1);
+}
+
+static inline int cats_vp9d_diff_update(cats_vp9d_bool *b, int prob)
+{
+  int delta, m, v;
+  if (!cats_vp9d_bd_read(b, 252)) return prob;
+  if (!cats_vp9d_bd_lit(b, 1)) delta = cats_vp9d_bd_lit(b, 4);
+  else if (!cats_vp9d_bd_lit(b, 1)) delta = cats_vp9d_bd_lit(b, 4) + 16;
+  else if (!cats_vp9d_bd_lit(b, 1)) delta = cats_vp9d_bd_lit(b, 5) + 32;
+  else {
+    v = cats_vp9d_bd_lit(b, 7);
+    if (v < 65) delta = v + 64;
+    else delta = (v << 1) - 1 + cats_vp9d_bd_lit(b, 1);
+  }
+  if (delta > 254) delta = 254;
+  v = cats_vp9d_inv_map_table[delta];
+  m = prob - 1;
+  if ((m << 1) <= 255) m = 1 + cats_vp9d_inv_recenter(v, m);
+  else m = 255 - cats_vp9d_inv_recenter(v, 255 - 1 - m);
+  return m < 1 ? 1 : m > 255 ? 255 : m;
+}
+
+static inline int cats_vp9d_mv_update(cats_vp9d_bool *b, int prob)
+{
+  if (cats_vp9d_bd_read(b, 252)) return (cats_vp9d_bd_lit(b, 7) << 1) | 1;
+  return prob;
+}
+
+static inline int cats_vp9d_parse_compressed(cats_vp9d *d, const uint8_t *data, size_t n)
+{
+  cats_vp9d_bool b;
+  cats_vp9d_probs *f = &d->fc;
+  if (cats_vp9d_bd_init(&b, data, n)) return -1;
+  if (d->lossless) d->tx_mode = 0;
+  else {
+    d->tx_mode = cats_vp9d_bd_lit(&b, 2);
+    if (d->tx_mode == 3) d->tx_mode += cats_vp9d_bd_lit(&b, 1);
+  }
+  if (d->tx_mode == 4) {
+    for (int i = 0; i < 2; i++) f->tx[1][i][0] = (uint8_t)cats_vp9d_diff_update(&b, f->tx[1][i][0]);
+    for (int i = 0; i < 2; i++)
+      for (int j = 0; j < 2; j++) f->tx[2][i][j] = (uint8_t)cats_vp9d_diff_update(&b, f->tx[2][i][j]);
+    for (int i = 0; i < 2; i++)
+      for (int j = 0; j < 3; j++) f->tx[3][i][j] = (uint8_t)cats_vp9d_diff_update(&b, f->tx[3][i][j]);
+  }
+  {
+    int maxtx = cats_vp9d_tx_mode_to_biggest_tx_size[d->tx_mode];
+    for (int t = 0; t <= maxtx; t++) {
+      if (!cats_vp9d_bd_lit(&b, 1)) continue;
+      for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++)
+          for (int k = 0; k < 6; k++)
+            for (int l = 0; l < (k == 0 ? 3 : 6); l++)
+              for (int m = 0; m < 3; m++)
+                f->coef[t][i][j][k][l][m] = (uint8_t)cats_vp9d_diff_update(&b, f->coef[t][i][j][k][l][m]);
+    }
+  }
+  for (int i = 0; i < 3; i++) f->skip[i] = (uint8_t)cats_vp9d_diff_update(&b, f->skip[i]);
+  if (!d->frame_is_intra) {
+    int comp_allowed = 0;
+    for (int i = 0; i < 7; i++)
+      for (int j = 0; j < 3; j++) f->inter_mode[i][j] = (uint8_t)cats_vp9d_diff_update(&b, f->inter_mode[i][j]);
+    if (d->interp_filter == CV9_SWITCHABLE)
+      for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 2; i++) f->interp[j][i] = (uint8_t)cats_vp9d_diff_update(&b, f->interp[j][i]);
+    for (int i = 0; i < 4; i++) f->is_inter[i] = (uint8_t)cats_vp9d_diff_update(&b, f->is_inter[i]);
+    for (int i = 1; i < 3; i++)
+      if (d->sign_bias[i + 1] != d->sign_bias[1]) comp_allowed = 1;
+    d->reference_mode = 0;
+    if (comp_allowed) {
+      if (cats_vp9d_bd_lit(&b, 1)) d->reference_mode = cats_vp9d_bd_lit(&b, 1) ? 2 : 1;
+    }
+    if (d->reference_mode != 0) {
+      if (d->sign_bias[1] == d->sign_bias[2]) {
+        d->comp_fixed_ref = 3;
+        d->comp_var_ref[0] = 1;
+        d->comp_var_ref[1] = 2;
+      } else if (d->sign_bias[1] == d->sign_bias[3]) {
+        d->comp_fixed_ref = 2;
+        d->comp_var_ref[0] = 1;
+        d->comp_var_ref[1] = 3;
+      } else {
+        d->comp_fixed_ref = 1;
+        d->comp_var_ref[0] = 2;
+        d->comp_var_ref[1] = 3;
+      }
+    }
+    if (d->reference_mode == 2)
+      for (int i = 0; i < 5; i++) f->comp_mode[i] = (uint8_t)cats_vp9d_diff_update(&b, f->comp_mode[i]);
+    if (d->reference_mode != 1)
+      for (int i = 0; i < 5; i++) {
+        f->single_ref[i][0] = (uint8_t)cats_vp9d_diff_update(&b, f->single_ref[i][0]);
+        f->single_ref[i][1] = (uint8_t)cats_vp9d_diff_update(&b, f->single_ref[i][1]);
+      }
+    if (d->reference_mode != 0)
+      for (int i = 0; i < 5; i++) f->comp_ref[i] = (uint8_t)cats_vp9d_diff_update(&b, f->comp_ref[i]);
+    for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 9; j++) f->y_mode[i][j] = (uint8_t)cats_vp9d_diff_update(&b, f->y_mode[i][j]);
+    for (int i = 0; i < 16; i++)
+      for (int j = 0; j < 3; j++) f->partition[i][j] = (uint8_t)cats_vp9d_diff_update(&b, f->partition[i][j]);
+    for (int j = 0; j < 3; j++) f->mv_joint[j] = (uint8_t)cats_vp9d_mv_update(&b, f->mv_joint[j]);
+    for (int i = 0; i < 2; i++) {
+      f->mv_sign[i] = (uint8_t)cats_vp9d_mv_update(&b, f->mv_sign[i]);
+      for (int j = 0; j < 10; j++) f->mv_class[i][j] = (uint8_t)cats_vp9d_mv_update(&b, f->mv_class[i][j]);
+      f->mv_class0_bit[i] = (uint8_t)cats_vp9d_mv_update(&b, f->mv_class0_bit[i]);
+      for (int j = 0; j < 10; j++) f->mv_bits[i][j] = (uint8_t)cats_vp9d_mv_update(&b, f->mv_bits[i][j]);
+    }
+    for (int i = 0; i < 2; i++) {
+      for (int j = 0; j < 2; j++)
+        for (int k = 0; k < 3; k++) f->mv_class0_fr[i][j][k] = (uint8_t)cats_vp9d_mv_update(&b, f->mv_class0_fr[i][j][k]);
+      for (int k = 0; k < 3; k++) f->mv_fr[i][k] = (uint8_t)cats_vp9d_mv_update(&b, f->mv_fr[i][k]);
+    }
+    if (d->allow_hp)
+      for (int i = 0; i < 2; i++) {
+        f->mv_class0_hp[i] = (uint8_t)cats_vp9d_mv_update(&b, f->mv_class0_hp[i]);
+        f->mv_hp[i] = (uint8_t)cats_vp9d_mv_update(&b, f->mv_hp[i]);
+      }
+  }
+  return 0;
+}
+
+/* ---------------- mode info ---------------- */
+static inline cats_vp9d_mi *cats_vp9d_mi_at(cats_vp9d *d, int r, int c)
+{
+  return &d->mi[(size_t)r * d->mi_cols + c];
+}
+
+static inline int cats_vp9d_seg_active(cats_vp9d *d, int feature)
+{
+  return d->seg_enabled && d->feat_en[d->seg_id][feature];
+}
+
+static inline int cats_vp9d_read_skip(cats_vp9d *d)
+{
+  int ctx = 0, v;
+  if (cats_vp9d_seg_active(d, 3)) return 1;
+  if (d->avail_u) ctx += cats_vp9d_mi_at(d, d->mi_row - 1, d->mi_col)->skip;
+  if (d->avail_l) ctx += cats_vp9d_mi_at(d, d->mi_row, d->mi_col - 1)->skip;
+  v = cats_vp9d_bd_read(&d->bd_, d->fc.skip[ctx]);
+  d->cnt.skip[ctx][v]++;
+  return v;
+}
+
+static inline int cats_vp9d_read_tx_size(cats_vp9d *d, int allow_select)
+{
+  int maxtx = cats_vp9d_max_txsize_lookup[d->mi_size];
+  if (allow_select && d->tx_mode == 4 && d->mi_size >= CV9_BLOCK_8X8) {
+    int above = maxtx, left = maxtx, ctx, v;
+    const int8_t *tree = maxtx == 3 ? cats_vp9d_t_tx32 : maxtx == 2 ? cats_vp9d_t_tx16 : cats_vp9d_t_tx8;
+    if (d->avail_u) {
+      cats_vp9d_mi *m = cats_vp9d_mi_at(d, d->mi_row - 1, d->mi_col);
+      if (!m->skip) above = m->tx;
+    }
+    if (d->avail_l) {
+      cats_vp9d_mi *m = cats_vp9d_mi_at(d, d->mi_row, d->mi_col - 1);
+      if (!m->skip) left = m->tx;
+    }
+    if (!d->avail_l) left = above;
+    if (!d->avail_u) above = left;
+    ctx = (above + left) > maxtx;
+    v = cats_vp9d_bd_tree(&d->bd_, tree, d->fc.tx[maxtx][ctx]);
+    d->cnt.tx[maxtx][ctx][v]++;
+    return v;
+  } else {
+    int big = cats_vp9d_tx_mode_to_biggest_tx_size[d->tx_mode];
+    return maxtx < big ? maxtx : big;
+  }
+}
+
+static inline int cats_vp9d_intra_mode_ctx_above(cats_vp9d *d, int idx, int idy, const uint8_t *sub)
+{
+  if (d->mi_size >= CV9_BLOCK_8X8) {
+    return d->avail_u ? cats_vp9d_mi_at(d, d->mi_row - 1, d->mi_col)->sub[2] : CV9_DC_PRED;
+  }
+  if (idy) return sub[idx];
+  return d->avail_u ? cats_vp9d_mi_at(d, d->mi_row - 1, d->mi_col)->sub[2 + idx] : CV9_DC_PRED;
+}
+
+static inline int cats_vp9d_intra_mode_ctx_left(cats_vp9d *d, int idx, int idy, const uint8_t *sub)
+{
+  if (d->mi_size >= CV9_BLOCK_8X8) {
+    return d->avail_l ? cats_vp9d_mi_at(d, d->mi_row, d->mi_col - 1)->sub[1] : CV9_DC_PRED;
+  }
+  if (idx) return sub[idy * 2];
+  return d->avail_l ? cats_vp9d_mi_at(d, d->mi_row, d->mi_col - 1)->sub[1 + idy * 2] : CV9_DC_PRED;
+}
+
+static inline void cats_vp9d_intra_frame_mode_info(cats_vp9d *d)
+{
+  d->seg_id = (d->seg_enabled && d->seg_update_map) ? cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_segment, d->seg_tree_probs) : 0;
+  d->skip = cats_vp9d_read_skip(d);
+  d->tx_size = cats_vp9d_read_tx_size(d, 1);
+  d->ref_frame[0] = CV9_INTRA_FRAME;
+  d->ref_frame[1] = CV9_NONE;
+  d->is_inter = 0;
+  if (d->mi_size >= CV9_BLOCK_8X8) {
+    int a = cats_vp9d_intra_mode_ctx_above(d, 0, 0, d->sub_modes), l = cats_vp9d_intra_mode_ctx_left(d, 0, 0, d->sub_modes);
+    d->ymode = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_intra, cats_vp9d_kf_y_mode_probs[a][l]);
+    for (int b = 0; b < 4; b++) d->sub_modes[b] = (uint8_t)d->ymode;
+  } else {
+    int w4 = cats_vp9d_num_4x4_blocks_wide_lookup[d->mi_size], h4 = cats_vp9d_num_4x4_blocks_high_lookup[d->mi_size], m = 0;
+    for (int idy = 0; idy < 2; idy += h4)
+      for (int idx = 0; idx < 2; idx += w4) {
+        int a = cats_vp9d_intra_mode_ctx_above(d, idx, idy, d->sub_modes), l = cats_vp9d_intra_mode_ctx_left(d, idx, idy, d->sub_modes);
+        m = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_intra, cats_vp9d_kf_y_mode_probs[a][l]);
+        for (int y2 = 0; y2 < h4; y2++)
+          for (int x2 = 0; x2 < w4; x2++) d->sub_modes[(idy + y2) * 2 + idx + x2] = (uint8_t)m;
+      }
+    d->ymode = m;
+  }
+  d->uvmode = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_intra, cats_vp9d_kf_uv_mode_probs[d->ymode]);
+}
+
+static inline int cats_vp9d_get_segment_id(cats_vp9d *d)
+{
+  int bw = cats_vp9d_num_8x8_blocks_wide_lookup[d->mi_size], bh = cats_vp9d_num_8x8_blocks_high_lookup[d->mi_size];
+  int xm = d->mi_cols - d->mi_col < bw ? d->mi_cols - d->mi_col : bw;
+  int ym = d->mi_rows - d->mi_row < bh ? d->mi_rows - d->mi_row : bh;
+  int seg = 7;
+  for (int y = 0; y < ym; y++)
+    for (int x = 0; x < xm; x++) {
+      int s = d->prev_seg_ids[(size_t)(d->mi_row + y) * d->mi_cols + d->mi_col + x];
+      if (s < seg) seg = s;
+    }
+  return seg;
+}
+
+static inline void cats_vp9d_inter_segment_id(cats_vp9d *d)
+{
+  if (!d->seg_enabled) {
+    d->seg_id = 0;
+    return;
+  }
+  {
+    int pred = cats_vp9d_get_segment_id(d);
+    if (d->seg_update_map) {
+      if (d->seg_temporal) {
+        int ctx = d->left_segpred[d->mi_row] + d->above_segpred[d->mi_col];
+        int p = cats_vp9d_bd_read(&d->bd_, d->seg_pred_probs[ctx]);
+        d->seg_id = p ? pred : cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_segment, d->seg_tree_probs);
+        for (int i = 0; i < cats_vp9d_num_8x8_blocks_wide_lookup[d->mi_size]; i++) d->above_segpred[d->mi_col + i] = (uint8_t)p;
+        for (int i = 0; i < cats_vp9d_num_8x8_blocks_high_lookup[d->mi_size]; i++) d->left_segpred[d->mi_row + i] = (uint8_t)p;
+      } else d->seg_id = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_segment, d->seg_tree_probs);
+    } else d->seg_id = pred;
+  }
+}
+
+static inline int cats_vp9d_ref_ctx_comp_mode(cats_vp9d *d)
+{
+  int fx = d->comp_fixed_ref;
+  if (d->avail_u && d->avail_l) {
+    if (d->above_single && d->left_single) return (d->above_ref[0] == fx) ^ (d->left_ref[0] == fx);
+    if (d->above_single) return 2 + (d->above_ref[0] == fx || d->above_intra);
+    if (d->left_single) return 2 + (d->left_ref[0] == fx || d->left_intra);
+    return 4;
+  }
+  if (d->avail_u) return d->above_single ? d->above_ref[0] == fx : 3;
+  if (d->avail_l) return d->left_single ? d->left_ref[0] == fx : 3;
+  return 1;
+}
+
+static inline int cats_vp9d_ref_ctx_comp_ref(cats_vp9d *d)
+{
+  int fix_idx = d->sign_bias[d->comp_fixed_ref], var_idx = !fix_idx;
+  int fx = d->comp_fixed_ref, v0 = d->comp_var_ref[0], v1 = d->comp_var_ref[1];
+  if (d->avail_u && d->avail_l) {
+    if (d->above_intra && d->left_intra) return 2;
+    if (d->left_intra) {
+      if (d->above_single) return 1 + 2 * (d->above_ref[0] != v1);
+      return 1 + 2 * (d->above_ref[var_idx] != v1);
+    }
+    if (d->above_intra) {
+      if (d->left_single) return 1 + 2 * (d->left_ref[0] != v1);
+      return 1 + 2 * (d->left_ref[var_idx] != v1);
+    }
+    {
+      int vrfa = d->above_single ? d->above_ref[0] : d->above_ref[var_idx];
+      int vrfl = d->left_single ? d->left_ref[0] : d->left_ref[var_idx];
+      if (vrfa == vrfl && v1 == vrfa) return 0;
+      if (d->left_single && d->above_single) {
+        if ((vrfa == fx && vrfl == v0) || (vrfl == fx && vrfa == v0)) return 4;
+        if (vrfa == vrfl) return 3;
+        return 1;
+      }
+      if (d->left_single || d->above_single) {
+        int vrfc = d->left_single ? vrfa : vrfl, rfs = d->above_single ? vrfa : vrfl;
+        if (vrfc == v1 && rfs != v1) return 1;
+        if (rfs == v1 && vrfc != v1) return 2;
+        return 4;
+      }
+      if (vrfa == vrfl) return 4;
+      return 2;
+    }
+  }
+  if (d->avail_u) {
+    if (d->above_intra) return 2;
+    if (d->above_single) return 3 * (d->above_ref[0] != v1);
+    return 4 * (d->above_ref[var_idx] != v1);
+  }
+  if (d->avail_l) {
+    if (d->left_intra) return 2;
+    if (d->left_single) return 3 * (d->left_ref[0] != v1);
+    return 4 * (d->left_ref[var_idx] != v1);
+  }
+  return 2;
+}
+
+static inline int cats_vp9d_ref_ctx_single_p1(cats_vp9d *d)
+{
+  const int L = CV9_LAST_FRAME;
+  int *a = d->above_ref, *l = d->left_ref;
+  if (d->avail_u && d->avail_l) {
+    if (d->above_intra && d->left_intra) return 2;
+    if (d->left_intra) {
+      if (d->above_single) return 4 * (a[0] == L);
+      return 1 + (a[0] == L || a[1] == L);
+    }
+    if (d->above_intra) {
+      if (d->left_single) return 4 * (l[0] == L);
+      return 1 + (l[0] == L || l[1] == L);
+    }
+    if (d->above_single && d->left_single) return 2 * (a[0] == L) + 2 * (l[0] == L);
+    if (!d->above_single && !d->left_single) return 1 + (a[0] == L || a[1] == L || l[0] == L || l[1] == L);
+    {
+      int rfs = d->above_single ? a[0] : l[0];
+      int crf1 = d->above_single ? l[0] : a[0];
+      int crf2 = d->above_single ? l[1] : a[1];
+      if (rfs == L) return 3 + (crf1 == L || crf2 == L);
+      return crf1 == L || crf2 == L;
+    }
+  }
+  if (d->avail_u) {
+    if (d->above_intra) return 2;
+    if (d->above_single) return 4 * (a[0] == L);
+    return 1 + (a[0] == L || a[1] == L);
+  }
+  if (d->avail_l) {
+    if (d->left_intra) return 2;
+    if (d->left_single) return 4 * (l[0] == L);
+    return 1 + (l[0] == L || l[1] == L);
+  }
+  return 2;
+}
+
+static inline int cats_vp9d_ref_ctx_single_p2(cats_vp9d *d)
+{
+  const int L = CV9_LAST_FRAME, G = CV9_GOLDEN_FRAME, A = CV9_ALTREF_FRAME;
+  int *a = d->above_ref, *l = d->left_ref;
+  if (d->avail_u && d->avail_l) {
+    if (d->above_intra && d->left_intra) return 2;
+    if (d->left_intra) {
+      if (d->above_single) {
+        if (a[0] == L) return 3;
+        return 4 * (a[0] == G);
+      }
+      return 1 + 2 * (a[0] == G || a[1] == G);
+    }
+    if (d->above_intra) {
+      if (d->left_single) {
+        if (l[0] == L) return 3;
+        return 4 * (l[0] == G);
+      }
+      return 1 + 2 * (l[0] == G || l[1] == G);
+    }
+    if (d->above_single && d->left_single) {
+      if (a[0] == L && l[0] == L) return 3;
+      if (a[0] == L) return 4 * (l[0] == G);
+      if (l[0] == L) return 4 * (a[0] == G);
+      return 2 * (a[0] == G) + 2 * (l[0] == G);
+    }
+    if (!d->above_single && !d->left_single) {
+      if (a[0] == l[0] && a[1] == l[1]) return 3 * (a[0] == G || a[1] == G);
+      return 2;
+    }
+    {
+      int rfs = d->above_single ? a[0] : l[0];
+      int crf1 = d->above_single ? l[0] : a[0];
+      int crf2 = d->above_single ? l[1] : a[1];
+      if (rfs == G) return 3 + (crf1 == G || crf2 == G);
+      if (rfs == A) return crf1 == G || crf2 == G;
+      return 1 + 2 * (crf1 == G || crf2 == G);
+    }
+  }
+  if (d->avail_u) {
+    if (d->above_intra || (a[0] == L && d->above_single)) return 2;
+    if (d->above_single) return 4 * (a[0] == G);
+    return 3 * (a[0] == G || a[1] == G);
+  }
+  if (d->avail_l) {
+    if (d->left_intra || (l[0] == L && d->left_single)) return 2;
+    if (d->left_single) return 4 * (l[0] == G);
+    return 3 * (l[0] == G || l[1] == G);
+  }
+  return 2;
+}
+
+static inline void cats_vp9d_read_ref_frames(cats_vp9d *d)
+{
+  if (cats_vp9d_seg_active(d, 2)) {
+    d->ref_frame[0] = (int8_t)d->feat_data[d->seg_id][2];
+    d->ref_frame[1] = CV9_NONE;
+    return;
+  }
+  {
+    int comp;
+    if (d->reference_mode == 2) {
+      int ctx = cats_vp9d_ref_ctx_comp_mode(d);
+      comp = cats_vp9d_bd_read(&d->bd_, d->fc.comp_mode[ctx]);
+      d->cnt.comp_mode[ctx][comp]++;
+    } else comp = d->reference_mode;
+    if (comp == 1) {
+      int idx = d->sign_bias[d->comp_fixed_ref], ctx = cats_vp9d_ref_ctx_comp_ref(d);
+      int v = cats_vp9d_bd_read(&d->bd_, d->fc.comp_ref[ctx]);
+      d->cnt.comp_ref[ctx][v]++;
+      d->ref_frame[idx] = (int8_t)d->comp_fixed_ref;
+      d->ref_frame[!idx] = (int8_t)d->comp_var_ref[v];
+    } else {
+      int ctx = cats_vp9d_ref_ctx_single_p1(d);
+      int p1 = cats_vp9d_bd_read(&d->bd_, d->fc.single_ref[ctx][0]);
+      d->cnt.single_ref[ctx][0][p1]++;
+      if (p1) {
+        int ctx2 = cats_vp9d_ref_ctx_single_p2(d);
+        int p2 = cats_vp9d_bd_read(&d->bd_, d->fc.single_ref[ctx2][1]);
+        d->cnt.single_ref[ctx2][1][p2]++;
+        d->ref_frame[0] = p2 ? CV9_ALTREF_FRAME : CV9_GOLDEN_FRAME;
+      } else d->ref_frame[0] = CV9_LAST_FRAME;
+      d->ref_frame[1] = CV9_NONE;
+    }
+  }
+}
+
+/* ---- motion vector prediction ---- */
+static inline int cats_vp9d_clamp(int v, int lo, int hi)
+{
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+static inline int cats_vp9d_clamp_mv_row(cats_vp9d *d, int mvec, int border)
+{
+  int bh = cats_vp9d_num_8x8_blocks_high_lookup[d->mi_size];
+  int top = -((d->mi_row * 8) * 8), bot = ((d->mi_rows - bh - d->mi_row) * 8) * 8;
+  return cats_vp9d_clamp(mvec, top - border, bot + border);
+}
+
+static inline int cats_vp9d_clamp_mv_col(cats_vp9d *d, int mvec, int border)
+{
+  int bw = cats_vp9d_num_8x8_blocks_wide_lookup[d->mi_size];
+  int left = -((d->mi_col * 8) * 8), right = ((d->mi_cols - bw - d->mi_col) * 8) * 8;
+  return cats_vp9d_clamp(mvec, left - border, right + border);
+}
+
+static inline int cats_vp9d_use_mv_hp(cats_vp9d_mv m)
+{
+  return (abs(m.r) >> 3) < 8 && (abs(m.c) >> 3) < 8;
+}
+
+static inline int cats_vp9d_mv_eq(cats_vp9d_mv a, cats_vp9d_mv b)
+{
+  return a.r == b.r && a.c == b.c;
+}
+
+static inline void cats_vp9d_add_mv_ref(cats_vp9d *d, cats_vp9d_mv mv)
+{
+  if (d->ref_mv_count >= 2) return;
+  if (d->ref_mv_count > 0 && cats_vp9d_mv_eq(mv, d->ref_list[0])) return;
+  d->ref_list[d->ref_mv_count++] = mv;
+}
+
+static inline void cats_vp9d_get_block_mv(cats_vp9d *d, int r, int c, int use_prev, cats_vp9d_mv *mv, int *fr)
+{
+  size_t i = (size_t)r * d->mi_cols + c;
+  if (use_prev) {
+    for (int j = 0; j < 2; j++) {
+      mv[j] = d->prev_mv[i * 2 + j];
+      fr[j] = d->prev_ref[i * 2 + j];
+    }
+  } else {
+    cats_vp9d_mi *m = &d->mi[i];
+    for (int j = 0; j < 2; j++) {
+      mv[j] = m->mv[j][3];
+      fr[j] = m->ref[j];
+    }
+  }
+}
+
+static inline void cats_vp9d_if_same_ref(cats_vp9d *d, int r, int c, int ref, int use_prev)
+{
+  cats_vp9d_mv mv[2];
+  int fr[2];
+  cats_vp9d_get_block_mv(d, r, c, use_prev, mv, fr);
+  for (int j = 0; j < 2; j++)
+    if (fr[j] == ref) {
+      cats_vp9d_add_mv_ref(d, mv[j]);
+      return;
+    }
+}
+
+static inline void cats_vp9d_scale_mv(cats_vp9d *d, cats_vp9d_mv *m, int cand_frame, int ref)
+{
+  if (d->sign_bias[cand_frame] != d->sign_bias[ref]) {
+    m->r = (int16_t)-m->r;
+    m->c = (int16_t)-m->c;
+  }
+}
+
+static inline void cats_vp9d_if_diff_ref(cats_vp9d *d, int r, int c, int ref, int use_prev)
+{
+  cats_vp9d_mv mv[2];
+  int fr[2], same;
+  cats_vp9d_get_block_mv(d, r, c, use_prev, mv, fr);
+  same = cats_vp9d_mv_eq(mv[0], mv[1]);
+  if (fr[0] > CV9_INTRA_FRAME && fr[0] != ref) {
+    cats_vp9d_scale_mv(d, &mv[0], fr[0], ref);
+    cats_vp9d_add_mv_ref(d, mv[0]);
+  }
+  if (fr[1] > CV9_INTRA_FRAME && fr[1] != ref && !same) {
+    cats_vp9d_scale_mv(d, &mv[1], fr[1], ref);
+    cats_vp9d_add_mv_ref(d, mv[1]);
+  }
+}
+
+static inline void cats_vp9d_find_mv_refs(cats_vp9d *d, int ref, int block)
+{
+  const int8_t(*search)[2] = cats_vp9d_mv_ref_blocks[d->mi_size];
+  int different = 0, counter = 0;
+  d->ref_mv_count = 0;
+  memset(d->ref_list, 0, sizeof d->ref_list);
+  for (int i = 0; i < 2; i++) {
+    int cr = d->mi_row + search[i][0], cc = d->mi_col + search[i][1];
+    if (cr >= 0 && cr < d->mi_rows && cc >= d->mi_col_start && cc < d->mi_col_end) {
+      cats_vp9d_mi *m = cats_vp9d_mi_at(d, cr, cc);
+      different = 1;
+      counter += cats_vp9d_mode_2_counter[m->ymode];
+      for (int j = 0; j < 2; j++)
+        if (m->ref[j] == ref) {
+          int idx = block >= 0 ? cats_vp9d_idx_n_column_to_subblock[block][search[i][1] == 0] : 3;
+          cats_vp9d_add_mv_ref(d, m->mv[j][idx]);
+          break;
+        }
+    }
+  }
+  for (int i = 2; i < 8; i++) {
+    int cr = d->mi_row + search[i][0], cc = d->mi_col + search[i][1];
+    if (cr >= 0 && cr < d->mi_rows && cc >= d->mi_col_start && cc < d->mi_col_end) {
+      different = 1;
+      cats_vp9d_if_same_ref(d, cr, cc, ref, 0);
+    }
+  }
+  if (d->use_prev_mvs) cats_vp9d_if_same_ref(d, d->mi_row, d->mi_col, ref, 1);
+  if (different)
+    for (int i = 0; i < 8; i++) {
+      int cr = d->mi_row + search[i][0], cc = d->mi_col + search[i][1];
+      if (cr >= 0 && cr < d->mi_rows && cc >= d->mi_col_start && cc < d->mi_col_end) cats_vp9d_if_diff_ref(d, cr, cc, ref, 0);
+    }
+  if (d->use_prev_mvs) cats_vp9d_if_diff_ref(d, d->mi_row, d->mi_col, ref, 1);
+  d->mode_ctx[ref] = cats_vp9d_counter_to_context[counter];
+  for (int i = 0; i < 2; i++) {
+    d->ref_list[i].r = (int16_t)cats_vp9d_clamp_mv_row(d, d->ref_list[i].r, 128);
+    d->ref_list[i].c = (int16_t)cats_vp9d_clamp_mv_col(d, d->ref_list[i].c, 128);
+  }
+}
+
+static inline void cats_vp9d_find_best_ref_mvs(cats_vp9d *d, int list)
+{
+  for (int i = 0; i < 2; i++) {
+    int dr = d->ref_list[i].r, dc = d->ref_list[i].c;
+    if (!d->allow_hp || !cats_vp9d_use_mv_hp(d->ref_list[i])) {
+      if (dr & 1) dr += dr > 0 ? -1 : 1;
+      if (dc & 1) dc += dc > 0 ? -1 : 1;
+    }
+    d->ref_list[i].r = (int16_t)cats_vp9d_clamp_mv_row(d, dr, (160 - 4) << 3);
+    d->ref_list[i].c = (int16_t)cats_vp9d_clamp_mv_col(d, dc, (160 - 4) << 3);
+  }
+  d->nearest[list] = d->ref_list[0];
+  d->near_[list] = d->ref_list[1];
+  d->best[list] = d->ref_list[0];
+}
+
+static inline void cats_vp9d_append_sub8x8(cats_vp9d *d, int block, int list)
+{
+  cats_vp9d_mv sub[2];
+  int dst = 0;
+  cats_vp9d_find_mv_refs(d, d->ref_frame[list], block);
+  memset(sub, 0, sizeof sub);
+  if (block == 0) {
+    sub[0] = d->ref_list[0];
+    sub[1] = d->ref_list[1];
+    dst = 2;
+  } else if (block <= 2) sub[dst++] = d->block_mvs[list][0];
+  else {
+    sub[dst++] = d->block_mvs[list][2];
+    for (int idx = 1; idx >= 0 && dst < 2; idx--)
+      if (!cats_vp9d_mv_eq(d->block_mvs[list][idx], sub[0])) sub[dst++] = d->block_mvs[list][idx];
+  }
+  for (int n = 0; n < 2 && dst < 2; n++)
+    if (!cats_vp9d_mv_eq(d->ref_list[n], sub[0])) sub[dst++] = d->ref_list[n];
+  if (dst < 2) {
+    sub[dst].r = sub[dst].c = 0;
+    dst++;
+  }
+  d->nearest[list] = sub[0];
+  d->near_[list] = sub[1];
+}
+
+static inline int cats_vp9d_read_mv_component(cats_vp9d *d, int comp, int use_hp)
+{
+  cats_vp9d_probs *f = &d->fc;
+  cats_vp9d_counts *c = &d->cnt;
+  int sign = cats_vp9d_bd_read(&d->bd_, f->mv_sign[comp]), cls, mag;
+  c->mv_sign[comp][sign]++;
+  cls = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_mv_class, f->mv_class[comp]);
+  c->mv_class[comp][cls]++;
+  if (cls == 0) {
+    int b = cats_vp9d_bd_read(&d->bd_, f->mv_class0_bit[comp]), fr, hp = 1;
+    c->mv_class0_bit[comp][b]++;
+    fr = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_mv_fr, f->mv_class0_fr[comp][b]);
+    c->mv_class0_fr[comp][b][fr]++;
+    if (use_hp) hp = cats_vp9d_bd_read(&d->bd_, f->mv_class0_hp[comp]);
+    c->mv_class0_hp[comp][hp]++;
+    mag = ((b << 3) | (fr << 1) | hp) + 1;
+  } else {
+    int dd = 0, fr, hp = 1;
+    for (int i = 0; i < cls; i++) {
+      int bit = cats_vp9d_bd_read(&d->bd_, f->mv_bits[comp][i]);
+      c->mv_bits[comp][i][bit]++;
+      dd |= bit << i;
+    }
+    mag = 2 << (cls + 2);
+    fr = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_mv_fr, f->mv_fr[comp]);
+    c->mv_fr[comp][fr]++;
+    if (use_hp) hp = cats_vp9d_bd_read(&d->bd_, f->mv_hp[comp]);
+    c->mv_hp[comp][hp]++;
+    mag += ((dd << 3) | (fr << 1) | hp) + 1;
+  }
+  return sign ? -mag : mag;
+}
+
+static inline cats_vp9d_mv cats_vp9d_read_mv(cats_vp9d *d, int ref)
+{
+  int use_hp = d->allow_hp && cats_vp9d_use_mv_hp(d->best[ref]);
+  int joint = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_mv_joint, d->fc.mv_joint);
+  int dr = 0, dc = 0;
+  cats_vp9d_mv mv;
+  d->cnt.mv_joint[joint]++;
+  if (joint == CV9_MV_JOINT_HZVNZ || joint == CV9_MV_JOINT_HNZVNZ) dr = cats_vp9d_read_mv_component(d, 0, use_hp);
+  if (joint == CV9_MV_JOINT_HNZVZ || joint == CV9_MV_JOINT_HNZVNZ) dc = cats_vp9d_read_mv_component(d, 1, use_hp);
+  mv.r = (int16_t)(d->best[ref].r + dr);
+  mv.c = (int16_t)(d->best[ref].c + dc);
+  return mv;
+}
+
+static inline void cats_vp9d_assign_mv(cats_vp9d *d, int compound, cats_vp9d_mv *out)
+{
+  out[1].r = out[1].c = 0;
+  for (int i = 0; i < 1 + compound; i++) {
+    if (d->ymode == CV9_NEWMV) out[i] = cats_vp9d_read_mv(d, i);
+    else if (d->ymode == CV9_NEARESTMV) out[i] = d->nearest[i];
+    else if (d->ymode == CV9_NEARMV) out[i] = d->near_[i];
+    else out[i].r = out[i].c = 0;
+  }
+}
+
+static inline int cats_vp9d_read_inter_mode(cats_vp9d *d)
+{
+  int ctx = d->mode_ctx[d->ref_frame[0]];
+  int v = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_inter_mode, d->fc.inter_mode[ctx]);
+  d->cnt.inter_mode[ctx][v]++;
+  return v;
+}
+
+static inline void cats_vp9d_inter_block_mode_info(cats_vp9d *d)
+{
+  int compound;
+  cats_vp9d_read_ref_frames(d);
+  memset(d->block_mvs, 0, sizeof d->block_mvs);
+  for (int j = 0; j < 2; j++)
+    if (d->ref_frame[j] > CV9_INTRA_FRAME) {
+      cats_vp9d_find_mv_refs(d, d->ref_frame[j], -1);
+      cats_vp9d_find_best_ref_mvs(d, j);
+    }
+  compound = d->ref_frame[1] > CV9_INTRA_FRAME;
+  if (cats_vp9d_seg_active(d, 3)) d->ymode = CV9_ZEROMV;
+  else if (d->mi_size >= CV9_BLOCK_8X8) d->ymode = CV9_NEARESTMV + cats_vp9d_read_inter_mode(d);
+  if (d->interp_filter == CV9_SWITCHABLE) {
+    int li = (d->avail_l && d->left_ref[0] > CV9_INTRA_FRAME) ? cats_vp9d_mi_at(d, d->mi_row, d->mi_col - 1)->interp : 3;
+    int ai = (d->avail_u && d->above_ref[0] > CV9_INTRA_FRAME) ? cats_vp9d_mi_at(d, d->mi_row - 1, d->mi_col)->interp : 3;
+    int ctx = li == ai ? li : (li == 3 && ai != 3) ? ai : (li != 3 && ai == 3) ? li : 3;
+    d->interp = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_interp, d->fc.interp[ctx]);
+    d->cnt.interp[ctx][d->interp]++;
+  } else d->interp = d->interp_filter;
+  if (d->mi_size < CV9_BLOCK_8X8) {
+    int w4 = cats_vp9d_num_4x4_blocks_wide_lookup[d->mi_size], h4 = cats_vp9d_num_4x4_blocks_high_lookup[d->mi_size];
+    for (int idy = 0; idy < 2; idy += h4)
+      for (int idx = 0; idx < 2; idx += w4) {
+        cats_vp9d_mv mv[2];
+        d->ymode = CV9_NEARESTMV + cats_vp9d_read_inter_mode(d);
+        if (d->ymode == CV9_NEARESTMV || d->ymode == CV9_NEARMV)
+          for (int j = 0; j < 1 + compound; j++) cats_vp9d_append_sub8x8(d, idy * 2 + idx, j);
+        cats_vp9d_assign_mv(d, compound, mv);
+        for (int y2 = 0; y2 < h4; y2++)
+          for (int x2 = 0; x2 < w4; x2++) {
+            int blk = (idy + y2) * 2 + idx + x2;
+            for (int rl = 0; rl < 1 + compound; rl++) d->block_mvs[rl][blk] = mv[rl];
+          }
+      }
+  } else {
+    cats_vp9d_mv mv[2];
+    cats_vp9d_assign_mv(d, compound, mv);
+    for (int rl = 0; rl < 1 + compound; rl++)
+      for (int b = 0; b < 4; b++) d->block_mvs[rl][b] = mv[rl];
+  }
+}
+
+static inline void cats_vp9d_intra_block_mode_info(cats_vp9d *d)
+{
+  d->ref_frame[0] = CV9_INTRA_FRAME;
+  d->ref_frame[1] = CV9_NONE;
+  if (d->mi_size >= CV9_BLOCK_8X8) {
+    int ctx = cats_vp9d_size_group_lookup[d->mi_size];
+    d->ymode = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_intra, d->fc.y_mode[ctx]);
+    d->cnt.intra_mode[ctx][d->ymode]++;
+    for (int b = 0; b < 4; b++) d->sub_modes[b] = (uint8_t)d->ymode;
+  } else {
+    int w4 = cats_vp9d_num_4x4_blocks_wide_lookup[d->mi_size], h4 = cats_vp9d_num_4x4_blocks_high_lookup[d->mi_size], m = 0;
+    for (int idy = 0; idy < 2; idy += h4)
+      for (int idx = 0; idx < 2; idx += w4) {
+        m = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_intra, d->fc.y_mode[0]);
+        d->cnt.intra_mode[0][m]++;
+        for (int y2 = 0; y2 < h4; y2++)
+          for (int x2 = 0; x2 < w4; x2++) d->sub_modes[(idy + y2) * 2 + idx + x2] = (uint8_t)m;
+      }
+    d->ymode = m;
+  }
+  d->uvmode = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_intra, d->fc.uv_mode[d->ymode]);
+  d->cnt.uv_mode[d->ymode][d->uvmode]++;
+}
+
+static inline void cats_vp9d_inter_frame_mode_info(cats_vp9d *d)
+{
+  cats_vp9d_mi *lm = d->avail_l ? cats_vp9d_mi_at(d, d->mi_row, d->mi_col - 1) : NULL;
+  cats_vp9d_mi *am = d->avail_u ? cats_vp9d_mi_at(d, d->mi_row - 1, d->mi_col) : NULL;
+  d->left_ref[0] = lm ? lm->ref[0] : CV9_INTRA_FRAME;
+  d->above_ref[0] = am ? am->ref[0] : CV9_INTRA_FRAME;
+  d->left_ref[1] = lm ? lm->ref[1] : CV9_NONE;
+  d->above_ref[1] = am ? am->ref[1] : CV9_NONE;
+  d->left_intra = d->left_ref[0] <= CV9_INTRA_FRAME;
+  d->above_intra = d->above_ref[0] <= CV9_INTRA_FRAME;
+  d->left_single = d->left_ref[1] <= CV9_NONE;
+  d->above_single = d->above_ref[1] <= CV9_NONE;
+  cats_vp9d_inter_segment_id(d);
+  d->skip = cats_vp9d_read_skip(d);
+  if (cats_vp9d_seg_active(d, 2)) d->is_inter = d->feat_data[d->seg_id][2] != CV9_INTRA_FRAME;
+  else {
+    int ctx;
+    if (d->avail_u && d->avail_l) ctx = (d->left_intra && d->above_intra) ? 3 : (d->left_intra || d->above_intra);
+    else if (d->avail_u || d->avail_l) ctx = 2 * (d->avail_u ? d->above_intra : d->left_intra);
+    else ctx = 0;
+    d->is_inter = cats_vp9d_bd_read(&d->bd_, d->fc.is_inter[ctx]);
+    d->cnt.is_inter[ctx][d->is_inter]++;
+  }
+  d->tx_size = cats_vp9d_read_tx_size(d, !d->skip || !d->is_inter);
+  if (d->is_inter) cats_vp9d_inter_block_mode_info(d);
+  else cats_vp9d_intra_block_mode_info(d);
+}
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(CATS_NO_OPT_PRAGMA)
+#pragma GCC push_options
+#pragma GCC optimize("O3")
+#endif
+/* ---------------- inverse transforms ---------------- */
+#if defined(__GNUC__) || defined(__clang__)
+#define CV9_AI static inline __attribute__((always_inline))
+#else
+#define CV9_AI static inline
+#endif
+CV9_AI int32_t cats_vp9d_cos64(int angle)
+{
+  int a = angle & 127;
+  if (a <= 32) return cats_vp9d_cos64_lookup[a];
+  if (a <= 64) return -(int32_t)cats_vp9d_cos64_lookup[64 - a];
+  if (a <= 96) return -(int32_t)cats_vp9d_cos64_lookup[a - 64];
+  return cats_vp9d_cos64_lookup[128 - a];
+}
+
+CV9_AI int32_t cats_vp9d_sin64(int angle)
+{
+  return cats_vp9d_cos64(angle - 32);
+}
+
+#define CV9_R2(x, n) ((int32_t)(((int64_t)(x) + ((int64_t)1 << ((n)-1))) >> (n)))
+
+CV9_AI int cats_vp9d_brev(int nbits, int x)
+{
+  int t = 0;
+  for (int i = 0; i < nbits; i++) t += ((x >> i) & 1) << (nbits - 1 - i);
+  return t;
+}
+
+CV9_AI void cats_vp9d_B(int32_t *T, int a, int b, int angle, int flip)
+{
+  int64_t x = (int64_t)T[a] * cats_vp9d_cos64(angle) - (int64_t)T[b] * cats_vp9d_sin64(angle);
+  int64_t y = (int64_t)T[a] * cats_vp9d_sin64(angle) + (int64_t)T[b] * cats_vp9d_cos64(angle);
+  T[a] = CV9_R2(x, 14);
+  T[b] = CV9_R2(y, 14);
+  if (flip) {
+    int32_t t = T[a];
+    T[a] = T[b];
+    T[b] = t;
+  }
+}
+
+CV9_AI void cats_vp9d_H(int32_t *T, int a, int b, int flip)
+{
+  int32_t x, y;
+  if (flip) {
+    int t = a;
+    a = b;
+    b = t;
+  }
+  x = T[a];
+  y = T[b];
+  T[a] = x + y;
+  T[b] = x - y;
+}
+
+/* 32-bit butterfly (bit depth 8: conformant streams keep T within 16 bits, so products fit 32 bits; unsigned math avoids UB) */
+CV9_AI void cats_vp9d_Bn(int32_t *T, int a, int b, int angle, int flip)
+{
+  uint32_t c = (uint32_t)cats_vp9d_cos64(angle), sn = (uint32_t)cats_vp9d_sin64(angle);
+  uint32_t ta = (uint32_t)T[a], tb = (uint32_t)T[b];
+  int32_t x = (int32_t)(ta * c - tb * sn + 8192u) >> 14;
+  int32_t y = (int32_t)(ta * sn + tb * c + 8192u) >> 14;
+  if (flip) {
+    T[a] = y;
+    T[b] = x;
+  } else {
+    T[a] = x;
+    T[b] = y;
+  }
+}
+
+#define CV9_BFW(T, wide, a, b, ang, flip) do { if (wide) cats_vp9d_B(T, a, b, ang, flip); else cats_vp9d_Bn(T, a, b, ang, flip); } while (0)
+CV9_AI void cats_vp9d_idct_body(int32_t *T, int n, int wide)
+{
+  int n0 = 1 << n, n1 = n0 >> 1, n2 = n0 >> 2, n3 = n0 >> 3;
+  for (int i = 0; i < n2; i++) CV9_BFW(T, wide, n1 + i, n0 - 1 - i, 32 - cats_vp9d_brev(5, n1 + i), 0);
+  if (n >= 3)
+    for (int i = 0; i < n3; i++)
+      for (int j = 0; j < 2; j++) cats_vp9d_H(T, n1 + 4 * i + 2 * j, n1 + 1 + 4 * i + 2 * j, j);
+  if (n == 5) {
+    for (int i = 0; i < 2; i++)
+      for (int j = 0; j < 2; j++)
+        CV9_BFW(T, wide, n0 - n + 3 - n2 * j - 4 * i, n1 + n - 4 + n2 * j + 4 * i, 28 - 16 * i + 56 * j, 1);
+    for (int i = 0; i < 2; i++)
+      for (int j = 0; j < 4; j++) cats_vp9d_H(T, n1 + n3 * j + i, n1 + n2 - 5 + n3 * j - i, j & 1);
+  }
+  if (n >= 4) {
+    for (int i = 0; i <= (n == 5); i++)
+      for (int j = 0; j < 2; j++) CV9_BFW(T, wide, n0 - n + 2 - i - n2 * j, n1 + n - 3 + i + n2 * j, 24 + 48 * j, 1);
+    for (int i = 0; i <= 2 * n - 7; i++)
+      for (int j = 0; j < 2; j++) cats_vp9d_H(T, n1 + n2 * j + i, n1 + n2 - 1 + n2 * j - i, j & 1);
+  }
+  if (n >= 3)
+    for (int i = 0; i < n3; i++) CV9_BFW(T, wide, n0 - n3 - 1 - i, n1 + n3 + i, 16, 1);
+  for (int i = 0; i < n1; i++) cats_vp9d_H(T, i, n0 - 1 - i, 0);
+}
+
+CV9_AI void cats_vp9d_idct_core2(int32_t *T, int wide)
+{
+  CV9_BFW(T, wide, 0, 1, 16, 1);
+  cats_vp9d_idct_body(T, 2, wide);
+}
+CV9_AI void cats_vp9d_idct_core3(int32_t *T, int wide)
+{
+  cats_vp9d_idct_core2(T, wide);
+  cats_vp9d_idct_body(T, 3, wide);
+}
+CV9_AI void cats_vp9d_idct_core4(int32_t *T, int wide)
+{
+  cats_vp9d_idct_core3(T, wide);
+  cats_vp9d_idct_body(T, 4, wide);
+}
+CV9_AI void cats_vp9d_idct_core5(int32_t *T, int wide)
+{
+  cats_vp9d_idct_core4(T, wide);
+  cats_vp9d_idct_body(T, 5, wide);
+}
+
+#define CV9_IDCT_N(N)                                          \
+  {                                                            \
+    int32_t c[1 << (N)];                                       \
+    memcpy(c, T, sizeof c);                                    \
+    for (int i = 0; i < (1 << (N)); i++) T[i] = c[cats_vp9d_brev(N, i)]; \
+    cats_vp9d_idct_core##N(T, wide);                                 \
+  }
+static inline void cats_vp9d_idct(int32_t *T, int n, int wide)
+{
+  switch (n) {
+  case 2: CV9_IDCT_N(2) break;
+  case 3: CV9_IDCT_N(3) break;
+  case 4: CV9_IDCT_N(4) break;
+  default: CV9_IDCT_N(5) break;
+  }
+}
+#undef CV9_IDCT_N
+
+static inline void cats_vp9d_SB(int64_t *S, const int32_t *T, int a, int b, int angle, int flip)
+{
+  int64_t x = (int64_t)T[a] * cats_vp9d_cos64(angle) - (int64_t)T[b] * cats_vp9d_sin64(angle);
+  int64_t y = (int64_t)T[a] * cats_vp9d_sin64(angle) + (int64_t)T[b] * cats_vp9d_cos64(angle);
+  if (flip) {
+    S[a] = y;
+    S[b] = x;
+  } else {
+    S[a] = x;
+    S[b] = y;
+  }
+}
+
+static inline void cats_vp9d_SH(int32_t *T, const int64_t *S, int a, int b)
+{
+  int64_t sa = S[a], sb = S[b];
+  T[a] = CV9_R2(sa + sb, 14);
+  T[b] = CV9_R2(sa - sb, 14);
+}
+
+static inline void cats_vp9d_adst_in_perm(int32_t *T, int n)
+{
+  int32_t c[16];
+  int n0 = 1 << n, n1 = n0 >> 1;
+  memcpy(c, T, sizeof(int32_t) * (size_t)n0);
+  for (int i = 0; i < n1; i++) {
+    T[2 * i] = c[n0 - 1 - 2 * i];
+    T[2 * i + 1] = c[2 * i];
+  }
+}
+
+static inline void cats_vp9d_adst_out_perm(int32_t *T, int n)
+{
+  int32_t c[16];
+  memcpy(c, T, sizeof(int32_t) * (size_t)(1 << n));
+  if (n == 4) {
+    for (int a = 0; a < 2; a++)
+      for (int b = 0; b < 2; b++)
+        for (int cc = 0; cc < 2; cc++)
+          for (int dd = 0; dd < 2; dd++)
+            T[8 * a + 4 * b + 2 * cc + dd] = c[8 * (dd ^ cc) + 4 * (cc ^ b) + 2 * (b ^ a) + a];
+  } else {
+    for (int a = 0; a < 2; a++)
+      for (int b = 0; b < 2; b++)
+        for (int cc = 0; cc < 2; cc++) T[4 * a + 2 * b + cc] = c[4 * (cc ^ b) + 2 * (b ^ a) + a];
+  }
+}
+
+static inline void cats_vp9d_adst4(int32_t *T)
+{
+  const int64_t s1_9 = 5283, s2_9 = 9929, s3_9 = 13377, s4_9 = 15212;
+  int64_t s0 = s1_9 * T[0], s1 = s2_9 * T[0], s2 = s3_9 * T[1], s3 = s4_9 * T[2], s4 = s1_9 * T[2], s5 = s2_9 * T[3],
+          s6 = s4_9 * T[3], s7, x0, x1, x2, x3;
+  int64_t v = (int64_t)T[0] - T[2] + T[3];
+  s7 = s3_9 * v;
+  x0 = s0 + s3 + s5;
+  x1 = s1 - s4 - s6;
+  x2 = s7;
+  x3 = s2;
+  s0 = x0 + x3;
+  s1 = x1 + x3;
+  s2 = x2;
+  s3 = x0 + x1 - x3;
+  T[0] = CV9_R2(s0, 14);
+  T[1] = CV9_R2(s1, 14);
+  T[2] = CV9_R2(s2, 14);
+  T[3] = CV9_R2(s3, 14);
+}
+
+static inline void cats_vp9d_adst8(int32_t *T)
+{
+  int64_t S[8];
+  cats_vp9d_adst_in_perm(T, 3);
+  for (int i = 0; i < 4; i++) cats_vp9d_SB(S, T, 2 * i, 1 + 2 * i, 30 - 8 * i, 1);
+  for (int i = 0; i < 4; i++) cats_vp9d_SH(T, S, i, 4 + i);
+  for (int i = 0; i < 2; i++) cats_vp9d_SB(S, T, 4 + 3 * i, 5 + i, 24 - 16 * i, 1);
+  for (int i = 0; i < 2; i++) cats_vp9d_SH(T, S, 4 + i, 6 + i);
+  for (int i = 0; i < 2; i++) cats_vp9d_H(T, i, 2 + i, 0);
+  for (int i = 0; i < 2; i++) cats_vp9d_B(T, 2 + 4 * i, 3 + 4 * i, 16, 1);
+  cats_vp9d_adst_out_perm(T, 3);
+  for (int i = 0; i < 4; i++) T[1 + 2 * i] = -T[1 + 2 * i];
+}
+
+static inline void cats_vp9d_adst16(int32_t *T)
+{
+  int64_t S[16];
+  cats_vp9d_adst_in_perm(T, 4);
+  for (int i = 0; i < 8; i++) cats_vp9d_SB(S, T, 2 * i, 1 + 2 * i, 31 - 4 * i, 1);
+  for (int i = 0; i < 8; i++) cats_vp9d_SH(T, S, i, 8 + i);
+  for (int i = 0; i < 4; i++) cats_vp9d_SB(S, T, 8 + 2 * i, 9 + 2 * i, 28 - 16 * i, 1);
+  for (int i = 0; i < 4; i++) cats_vp9d_SH(T, S, 8 + i, 12 + i);
+  for (int i = 0; i < 4; i++) cats_vp9d_H(T, i, 4 + i, 0);
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) cats_vp9d_SB(S, T, 4 + 8 * i + 3 * j, 5 + 8 * i + j, 24 - 16 * j, 1);
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) cats_vp9d_SH(T, S, 4 + 8 * j + i, 6 + 8 * j + i);
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) cats_vp9d_H(T, 8 * j + i, 2 + 8 * j + i, 0);
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) cats_vp9d_B(T, 2 + 4 * j + 8 * i, 3 + 4 * j + 8 * i, 48 + 64 * (i ^ j), 0);
+  cats_vp9d_adst_out_perm(T, 4);
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) T[1 + 12 * j + 2 * i] = -T[1 + 12 * j + 2 * i];
+}
+
+static inline void cats_vp9d_iadst(int32_t *T, int n)
+{
+  if (n == 2) cats_vp9d_adst4(T);
+  else if (n == 3) cats_vp9d_adst8(T);
+  else cats_vp9d_adst16(T);
+}
+
+static inline void cats_vp9d_iwht(int32_t *T, int shift)
+{
+  int32_t a = T[0] >> shift, c = T[1] >> shift, dd = T[2] >> shift, b = T[3] >> shift, e;
+  a += c;
+  dd -= b;
+  e = (a - dd) >> 1;
+  b = e - b;
+  c = e - c;
+  a -= b;
+  dd += c;
+  T[0] = a;
+  T[1] = b;
+  T[2] = c;
+  T[3] = dd;
+}
+
+/* in-place 2D inverse transform of coef block (n0 x n0, row-major); result added by caller */
+static inline void cats_vp9d_itx2d(cats_vp9d *d, int32_t *blk, int n, int tx_type, int eob_rows)
+{
+  int n0 = 1 << n;
+  int32_t T[32];
+  for (int i = 0; i < n0; i++) {
+    int32_t *row = blk + i * n0;
+    int nz = 0;
+    if (i >= eob_rows) {
+      continue;
+    }
+    for (int j = 0; j < n0; j++) {
+      T[j] = row[j];
+      nz |= row[j];
+    }
+    if (!nz) continue;
+    if (d->lossless) cats_vp9d_iwht(T, 2);
+    else if (tx_type == CV9_DCT_DCT || tx_type == CV9_ADST_DCT) cats_vp9d_idct(T, n, d->bd > 8);
+    else cats_vp9d_iadst(T, n);
+    for (int j = 0; j < n0; j++) row[j] = T[j];
+  }
+  for (int j = 0; j < n0; j++) {
+    for (int i = 0; i < n0; i++) T[i] = blk[i * n0 + j];
+    if (d->lossless) cats_vp9d_iwht(T, 0);
+    else if (tx_type == CV9_DCT_DCT || tx_type == CV9_DCT_ADST) cats_vp9d_idct(T, n, d->bd > 8);
+    else cats_vp9d_iadst(T, n);
+    if (d->lossless)
+      for (int i = 0; i < n0; i++) blk[i * n0 + j] = T[i];
+    else {
+      int sh = n + 2 < 6 ? n + 2 : 6;
+      for (int i = 0; i < n0; i++) blk[i * n0 + j] = CV9_R2(T[i], sh);
+    }
+  }
+}
+
+/* ---------------- prediction ---------------- */
+static inline void cats_vp9d_predict_intra(cats_vp9d *d, int plane, int x, int y, int have_left, int have_above, int not_right, int txsz, int mode)
+{
+  cats_vp9d_frame *f = d->cur;
+  uint16_t *buf = f->p[plane];
+  int stride = f->stride[plane];
+  int ssx = plane ? d->ssx : 0, ssy = plane ? d->ssy : 0;
+  int size = 4 << txsz, log2 = txsz + 2;
+  int max_x = ((d->mi_cols * 8) >> ssx) - 1, max_y = ((d->mi_rows * 8) >> ssy) - 1;
+  int base = 1 << (d->bd - 1), maxv = (1 << d->bd) - 1;
+  int abuf[1 + 64 + 8], left[32];
+  int *above = abuf + 1;
+  int pred[32][32];
+  uint16_t *dst = buf + (size_t)y * stride + x;
+  if (!have_above) for (int i = 0; i < 2 * size; i++) above[i] = base - 1;
+  else {
+    const uint16_t *row = buf + (size_t)(y - 1) * stride;
+    for (int i = 0; i < size; i++) above[i] = row[x + i < max_x ? x + i : max_x];
+    if (not_right && txsz == 0) for (int i = size; i < 2 * size; i++) above[i] = row[x + i < max_x ? x + i : max_x];
+    else for (int i = size; i < 2 * size; i++) above[i] = above[size - 1];
+  }
+  if (have_above && have_left) above[-1] = buf[(size_t)(y - 1) * stride + (x - 1 < max_x ? x - 1 : max_x)];
+  else if (have_above) above[-1] = base + 1;
+  else above[-1] = base - 1;
+  for (int i = 0; i < size; i++) left[i] = have_left ? buf[(size_t)(y + i < max_y ? y + i : max_y) * stride + x - 1] : base + 1;
+  switch (mode) {
+  case CV9_V_PRED:
+    for (int i = 0; i < size; i++) for (int j = 0; j < size; j++) pred[i][j] = above[j];
+    break;
+  case CV9_H_PRED:
+    for (int i = 0; i < size; i++) for (int j = 0; j < size; j++) pred[i][j] = left[i];
+    break;
+  case CV9_D207_PRED:
+    for (int j = 0; j < size; j++) pred[size - 1][j] = left[size - 1];
+    for (int i = 0; i < size - 1; i++) pred[i][0] = (left[i] + left[i + 1] + 1) >> 1;
+    for (int i = 0; i < size - 2; i++) pred[i][1] = (left[i] + 2 * left[i + 1] + left[i + 2] + 2) >> 2;
+    pred[size - 2][1] = (left[size - 2] + 3 * left[size - 1] + 2) >> 2;
+    for (int j = 2; j < size; j++)
+      for (int i = size - 2; i >= 0; i--) pred[i][j] = pred[i + 1][j - 2];
+    break;
+  case CV9_D45_PRED:
+    for (int i = 0; i < size; i++)
+      for (int j = 0; j < size; j++)
+        pred[i][j] = (i + j + 2 < size * 2) ? (above[i + j] + above[i + j + 1] * 2 + above[i + j + 2] + 2) >> 2 : above[2 * size - 1];
+    break;
+  case CV9_D63_PRED:
+    for (int i = 0; i < size; i++)
+      for (int j = 0; j < size; j++) {
+        int i2 = i / 2;
+        pred[i][j] = (i & 1) ? (above[i2 + j] + above[i2 + j + 1] * 2 + above[i2 + j + 2] + 2) >> 2 : (above[i2 + j] + above[i2 + j + 1] + 1) >> 1;
+      }
+    break;
+  case CV9_D117_PRED:
+    for (int j = 0; j < size; j++) pred[0][j] = (above[j - 1] + above[j] + 1) >> 1;
+    pred[1][0] = (left[0] + 2 * above[-1] + above[0] + 2) >> 2;
+    for (int j = 1; j < size; j++) pred[1][j] = (above[j - 2] + 2 * above[j - 1] + above[j] + 2) >> 2;
+    pred[2][0] = (above[-1] + 2 * left[0] + left[1] + 2) >> 2;
+    for (int i = 3; i < size; i++) pred[i][0] = (left[i - 3] + 2 * left[i - 2] + left[i - 1] + 2) >> 2;
+    for (int i = 2; i < size; i++)
+      for (int j = 1; j < size; j++) pred[i][j] = pred[i - 2][j - 1];
+    break;
+  case CV9_D135_PRED:
+    pred[0][0] = (left[0] + 2 * above[-1] + above[0] + 2) >> 2;
+    for (int j = 1; j < size; j++) pred[0][j] = (above[j - 2] + 2 * above[j - 1] + above[j] + 2) >> 2;
+    pred[1][0] = (above[-1] + 2 * left[0] + left[1] + 2) >> 2;
+    for (int i = 2; i < size; i++) pred[i][0] = (left[i - 2] + 2 * left[i - 1] + left[i] + 2) >> 2;
+    for (int i = 1; i < size; i++)
+      for (int j = 1; j < size; j++) pred[i][j] = pred[i - 1][j - 1];
+    break;
+  case CV9_D153_PRED:
+    pred[0][0] = (left[0] + above[-1] + 1) >> 1;
+    for (int i = 1; i < size; i++) pred[i][0] = (left[i - 1] + left[i] + 1) >> 1;
+    pred[0][1] = (left[0] + 2 * above[-1] + above[0] + 2) >> 2;
+    pred[1][1] = (above[-1] + 2 * left[0] + left[1] + 2) >> 2;
+    for (int i = 2; i < size; i++) pred[i][1] = (left[i - 2] + 2 * left[i - 1] + left[i] + 2) >> 2;
+    for (int j = 2; j < size; j++) pred[0][j] = (above[j - 3] + 2 * above[j - 2] + above[j - 1] + 2) >> 2;
+    for (int i = 1; i < size; i++)
+      for (int j = 2; j < size; j++) pred[i][j] = pred[i - 1][j - 2];
+    break;
+  case CV9_TM_PRED:
+    for (int i = 0; i < size; i++)
+      for (int j = 0; j < size; j++) {
+        int v = above[j] + left[i] - above[-1];
+        pred[i][j] = v < 0 ? 0 : v > maxv ? maxv : v;
+      }
+    break;
+  default: {
+    int sum = 0, avg;
+    if (have_left && have_above) {
+      for (int k = 0; k < size; k++) sum += left[k] + above[k];
+      avg = (sum + size) >> (log2 + 1);
+    } else if (have_left) {
+      for (int k = 0; k < size; k++) sum += left[k];
+      avg = (sum + (1 << (log2 - 1))) >> log2;
+    } else if (have_above) {
+      for (int k = 0; k < size; k++) sum += above[k];
+      avg = (sum + (1 << (log2 - 1))) >> log2;
+    } else avg = base;
+    for (int i = 0; i < size; i++) for (int j = 0; j < size; j++) pred[i][j] = avg;
+  }
+  }
+  for (int i = 0; i < size; i++) for (int j = 0; j < size; j++) dst[(size_t)i * stride + j] = (uint16_t)pred[i][j];
+}
+
+static inline int cats_vp9d_round_q2(int v) { return (v < 0 ? v - 1 : v + 1) / 2; }
+static inline int cats_vp9d_round_q4(int v) { return (v < 0 ? v - 2 : v + 2) / 4; }
+
+/* block inter prediction into out[h][w] */
+static inline void cats_vp9d_block_inter(cats_vp9d *d, const cats_vp9d_frame *ref, int plane, int sx, int sy, int xstep, int ystep, int w, int h, uint16_t *out)
+{
+  int subx = plane ? d->ssx : 0, suby = plane ? d->ssy : 0;
+  int last_x = ((ref->w + subx) >> subx) - 1, last_y = ((ref->h + suby) >> suby) - 1;
+  int maxv = (1 << d->bd) - 1;
+  const uint16_t *rp = ref->p[plane];
+  int rs = ref->stride[plane];
+  const int16_t(*filt)[8] = cats_vp9d_subpel_filters[d->cur_interp];
+  int x0 = (sx >> 4) - 3;
+  if (xstep == 16 && ystep == 16) {
+    /* unscaled: one fractional phase per axis */
+    int fx = sx & 15, fy = sy & 15, y0 = (sy >> 4) - 3;
+    int rows = fy ? h + 7 : h, rfirst = fy ? 0 : 3;
+    int inside = x0 >= 0 && x0 + w + 7 <= last_x + 1 && y0 + rfirst >= 0 && y0 + rfirst + rows - 1 <= last_y;
+    if (!fx && !fy) {
+      int bx = x0 + 3, by = y0 + 3;
+      if (inside) {
+        for (int r = 0; r < h; r++) memcpy(out + r * w, rp + (size_t)(by + r) * rs + bx, sizeof(uint16_t) * (size_t)w);
+      } else {
+        for (int r = 0; r < h; r++) {
+          int ry = by + r;
+          const uint16_t *row;
+          ry = ry < 0 ? 0 : ry > last_y ? last_y : ry;
+          row = rp + (size_t)ry * rs;
+          for (int c = 0; c < w; c++) {
+            int xx = bx + c;
+            xx = xx < 0 ? 0 : xx > last_x ? last_x : xx;
+            out[r * w + c] = row[xx];
+          }
+        }
+      }
+      return;
+    }
+    {
+      int32_t *inter = d->inter_buf;
+      const int16_t *kx = filt[fx], *ky = filt[fy];
+      /* horizontal pass into inter[rows][64] */
+      for (int r = 0; r < rows; r++) {
+        int ry = y0 + rfirst + r;
+        const uint16_t *row;
+        int32_t *dst = inter + r * 64;
+        ry = ry < 0 ? 0 : ry > last_y ? last_y : ry;
+        row = rp + (size_t)ry * rs;
+        if (!fx) {
+          if (inside || (x0 + 3 >= 0 && x0 + 3 + w - 1 <= last_x)) for (int c = 0; c < w; c++) dst[c] = row[x0 + 3 + c];
+          else for (int c = 0; c < w; c++) {
+            int xx = x0 + 3 + c;
+            dst[c] = row[xx < 0 ? 0 : xx > last_x ? last_x : xx];
+          }
+        } else if (x0 >= 0 && x0 + w + 7 <= last_x + 1) {
+          const uint16_t *src = row + x0;
+          for (int c = 0; c < w; c++) {
+            int sum = kx[0] * src[c] + kx[1] * src[c + 1] + kx[2] * src[c + 2] + kx[3] * src[c + 3] + kx[4] * src[c + 4] + kx[5] * src[c + 5] +
+                      kx[6] * src[c + 6] + kx[7] * src[c + 7];
+            sum = (sum + 64) >> 7;
+            dst[c] = sum < 0 ? 0 : sum > maxv ? maxv : sum;
+          }
+        } else {
+          for (int c = 0; c < w; c++) {
+            int sum = 0;
+            for (int t = 0; t < 8; t++) {
+              int xx = x0 + c + t;
+              sum += kx[t] * row[xx < 0 ? 0 : xx > last_x ? last_x : xx];
+            }
+            sum = (sum + 64) >> 7;
+            dst[c] = sum < 0 ? 0 : sum > maxv ? maxv : sum;
+          }
+        }
+      }
+      if (!fy) {
+        for (int r = 0; r < h; r++)
+          for (int c = 0; c < w; c++) out[r * w + c] = (uint16_t)inter[r * 64 + c];
+      } else {
+        for (int r = 0; r < h; r++) {
+          const int32_t *col = inter + r * 64;
+          for (int c = 0; c < w; c++) {
+            int sum = ky[0] * col[c] + ky[1] * col[64 + c] + ky[2] * col[128 + c] + ky[3] * col[192 + c] + ky[4] * col[256 + c] + ky[5] * col[320 + c] +
+                      ky[6] * col[384 + c] + ky[7] * col[448 + c];
+            sum = (sum + 64) >> 7;
+            out[r * w + c] = (uint16_t)(sum < 0 ? 0 : sum > maxv ? maxv : sum);
+          }
+        }
+      }
+      return;
+    }
+  }
+  {
+    int ih = (((h - 1) * ystep + 15) >> 4) + 8;
+    int32_t *inter = d->inter_buf;
+    if (ih > 160) ih = 160;
+    for (int r = 0; r < ih; r++) {
+      int ry = (sy >> 4) + r - 3;
+      const uint16_t *row;
+      ry = ry < 0 ? 0 : ry > last_y ? last_y : ry;
+      row = rp + (size_t)ry * rs;
+      for (int c = 0; c < w; c++) {
+        int p = (sx & 15) + xstep * c, fx = p & 15, bx = x0 + (p >> 4);
+        int s = 0;
+        if (fx == 0) {
+          int xx = bx + 3;
+          xx = xx < 0 ? 0 : xx > last_x ? last_x : xx;
+          inter[r * 64 + c] = row[xx];
+        } else {
+          const int16_t *k = filt[fx];
+          if (bx >= 0 && bx + 7 <= last_x) {
+            for (int t = 0; t < 8; t++) s += k[t] * row[bx + t];
+          } else {
+            for (int t = 0; t < 8; t++) {
+              int xx = bx + t;
+              xx = xx < 0 ? 0 : xx > last_x ? last_x : xx;
+              s += k[t] * row[xx];
+            }
+          }
+          s = (s + 64) >> 7;
+          inter[r * 64 + c] = s < 0 ? 0 : s > maxv ? maxv : s;
+        }
+      }
+    }
+    for (int r = 0; r < h; r++) {
+      int p = (sy & 15) + ystep * r, fy = p & 15, by = p >> 4;
+      for (int c = 0; c < w; c++) {
+        if (fy == 0) out[r * w + c] = (uint16_t)inter[(by + 3) * 64 + c];
+        else {
+          const int16_t *k = filt[fy];
+          int s = 0;
+          for (int t = 0; t < 8; t++) s += k[t] * inter[(by + t) * 64 + c];
+          s = (s + 64) >> 7;
+          out[r * w + c] = (uint16_t)(s < 0 ? 0 : s > maxv ? maxv : s);
+        }
+      }
+    }
+  }
+}
+
+static inline void cats_vp9d_predict_inter(cats_vp9d *d, int plane, int x, int y, int w, int h, int block_idx)
+{
+  int compound = d->ref_frame[1] > CV9_INTRA_FRAME;
+  int ssx = plane ? d->ssx : 0, ssy = plane ? d->ssy : 0;
+  for (int rl = 0; rl < 1 + compound; rl++) {
+    cats_vp9d_mv mv, cm;
+    const cats_vp9d_frame *ref = d->ref[d->ref_idx[d->ref_frame[rl] - 1]];
+    int bh = cats_vp9d_num_8x8_blocks_high_lookup[d->mi_size], bw = cats_vp9d_num_8x8_blocks_wide_lookup[d->mi_size];
+    int to_top, to_bot, to_left, to_right, spel_l, spel_r, spel_t, spel_b;
+    int64_t xs, ys, base_x, base_y, frac_x, frac_y, dx, dy;
+    int step_x, step_y, start_x, start_y;
+    const cats_vp9d_mv *bm = d->block_mvs[rl];
+    if (plane == 0 || d->mi_size >= CV9_BLOCK_8X8) mv = bm[block_idx];
+    else if (!ssx && !ssy) mv = bm[block_idx];
+    else if (!ssx && ssy) {
+      mv.r = (int16_t)cats_vp9d_round_q2(bm[block_idx].r + bm[block_idx + 2].r);
+      mv.c = (int16_t)cats_vp9d_round_q2(bm[block_idx].c + bm[block_idx + 2].c);
+    } else if (ssx && !ssy) {
+      mv.r = (int16_t)cats_vp9d_round_q2(bm[block_idx].r + bm[block_idx + 1].r);
+      mv.c = (int16_t)cats_vp9d_round_q2(bm[block_idx].c + bm[block_idx + 1].c);
+    } else {
+      mv.r = (int16_t)cats_vp9d_round_q4(bm[0].r + bm[1].r + bm[2].r + bm[3].r);
+      mv.c = (int16_t)cats_vp9d_round_q4(bm[0].c + bm[1].c + bm[2].c + bm[3].c);
+    }
+    to_top = -((d->mi_row * 8) * 16) >> ssy;
+    to_bot = (((d->mi_rows - bh - d->mi_row) * 8) * 16) >> ssy;
+    to_left = -((d->mi_col * 8) * 16) >> ssx;
+    to_right = (((d->mi_cols - bw - d->mi_col) * 8) * 16) >> ssx;
+    spel_l = (4 + ((bw * 8) >> ssx)) << 4;
+    spel_r = spel_l - 16;
+    spel_t = (4 + ((bh * 8) >> ssy)) << 4;
+    spel_b = spel_t - 16;
+    cm.r = (int16_t)cats_vp9d_clamp((2 * mv.r) >> ssy, to_top - spel_t, to_bot + spel_b);
+    cm.c = (int16_t)cats_vp9d_clamp((2 * mv.c) >> ssx, to_left - spel_l, to_right + spel_r);
+    xs = ((int64_t)ref->w << 14) / d->width;
+    ys = ((int64_t)ref->h << 14) / d->height;
+    base_x = ((int64_t)x * xs) >> 14;
+    base_y = ((int64_t)y * ys) >> 14;
+    frac_x = ((16 * (int64_t)(plane ? x << d->ssx : x) * xs) >> 14) & 15;
+    frac_y = ((16 * (int64_t)(plane ? y << d->ssy : y) * ys) >> 14) & 15;
+    dx = (((int64_t)cm.c * xs) >> 14) + frac_x;
+    dy = (((int64_t)cm.r * ys) >> 14) + frac_y;
+    step_x = (int)((16 * xs) >> 14);
+    step_y = (int)((16 * ys) >> 14);
+    start_x = (int)((base_x << 4) + dx);
+    start_y = (int)((base_y << 4) + dy);
+    cats_vp9d_block_inter(d, ref, plane, start_x, start_y, step_x, step_y, w, h, d->pred_tmp[rl]);
+  }
+  {
+    cats_vp9d_frame *f = d->cur;
+    uint16_t *dst = f->p[plane] + (size_t)y * f->stride[plane] + x;
+    for (int i = 0; i < h; i++)
+      for (int j = 0; j < w; j++) {
+        int v = d->pred_tmp[0][i * w + j];
+        if (compound) v = (v + d->pred_tmp[1][i * w + j] + 1) >> 1;
+        dst[(size_t)i * f->stride[plane] + j] = (uint16_t)v;
+      }
+  }
+}
+
+/* ---------------- residual ---------------- */
+static inline int cats_vp9d_plane_bsize(cats_vp9d *d, int bsize, int plane)
+{
+  return cats_vp9d_ss_size_lookup[bsize][plane ? d->ssx : 0][plane ? d->ssy : 0];
+}
+
+static inline int cats_vp9d_uv_tx_size(cats_vp9d *d)
+{
+  int t;
+  if (d->mi_size < CV9_BLOCK_8X8) return CV9_TX_4X4;
+  t = cats_vp9d_max_txsize_lookup[cats_vp9d_plane_bsize(d, d->mi_size, 1)];
+  return d->tx_size < t ? d->tx_size : t;
+}
+
+static inline int cats_vp9d_tokens(cats_vp9d *d, int plane, int sx, int sy, int txsz, int block_idx, int *eob_out, const void **scan_out)
+{
+  int seg_eob = 16 << (txsz << 1);
+  int ptype = plane > 0, c;
+  int tx_type;
+  const uint8_t *scan8 = NULL;
+  const uint16_t *scan16 = NULL;
+  int n = 4 << txsz;
+  uint8_t *tc = d->token_cache;
+  const uint8_t(*pr)[6][3];
+  int ctx, dqd, band;
+  cats_vp9d_probs *f = &d->fc;
+  /* tx type + scan */
+  if (plane > 0 || txsz == CV9_TX_32X32) tx_type = CV9_DCT_DCT;
+  else if (txsz == CV9_TX_4X4) {
+    if (d->lossless || d->is_inter) tx_type = CV9_DCT_DCT;
+    else tx_type = cats_vp9d_mode2txfm_map[d->mi_size < CV9_BLOCK_8X8 ? d->sub_modes[block_idx] : d->ymode];
+  } else tx_type = cats_vp9d_mode2txfm_map[d->ymode];
+  d->tx_type = tx_type;
+  switch (txsz) {
+  case 0: scan8 = tx_type == CV9_ADST_DCT ? cats_vp9d_row_scan_4x4 : tx_type == CV9_DCT_ADST ? cats_vp9d_col_scan_4x4 : cats_vp9d_default_scan_4x4; break;
+  case 1: scan8 = tx_type == CV9_ADST_DCT ? cats_vp9d_row_scan_8x8 : tx_type == CV9_DCT_ADST ? cats_vp9d_col_scan_8x8 : cats_vp9d_default_scan_8x8; break;
+  case 2: scan8 = tx_type == CV9_ADST_DCT ? cats_vp9d_row_scan_16x16 : tx_type == CV9_DCT_ADST ? cats_vp9d_col_scan_16x16 : cats_vp9d_default_scan_16x16; break;
+  default: scan16 = cats_vp9d_default_scan_32x32; break;
+  }
+  *scan_out = scan8 ? (const void *)scan8 : (const void *)scan16;
+  /* initial context */
+  {
+    int ssx = plane ? d->ssx : 0, ssy = plane ? d->ssy : 0;
+    int max_x = (2 * d->mi_cols) >> ssx, max_y = (2 * d->mi_rows) >> ssy;
+    int x4 = sx >> 2, y4 = sy >> 2, above = 0, left = 0;
+    for (int i = 0; i < (1 << txsz); i++) {
+      if (x4 + i < max_x) above |= d->above_nz[plane][x4 + i];
+      if (y4 + i < max_y) left |= d->left_nz[plane][y4 + i];
+    }
+    ctx = above + left;
+  }
+  pr = (const uint8_t(*)[6][3])f->coef[txsz][ptype][d->is_inter];
+  dqd = txsz == CV9_TX_32X32 ? 2 : 1;
+  (void)dqd;
+  for (c = 0, band = 0; c < seg_eob;) {
+    int pos, tok, check_eob = 1, val;
+    const uint8_t *p;
+    pos = scan8 ? scan8[c] : scan16[c];
+    band = txsz == 0 ? cats_vp9d_coefband_4x4[c] : cats_vp9d_coefband_8x8plus[c];
+    if (c > 0) {
+      int i = pos / n, j = pos % n, a, a2, n0, n1;
+      if (i > 0 && j > 0) {
+        a = (i - 1) * n + j;
+        a2 = i * n + j - 1;
+        if (tx_type == CV9_DCT_ADST) n0 = n1 = a;
+        else if (tx_type == CV9_ADST_DCT) n0 = n1 = a2;
+        else { n0 = a; n1 = a2; }
+      } else if (i > 0) n0 = n1 = (i - 1) * n + j;
+      else n0 = n1 = i * n + j - 1;
+      ctx = (1 + tc[n0] + tc[n1]) >> 1;
+    }
+    (void)check_eob;
+    /* more_coefs is checked at the top of the loop; zero tokens continue below */
+    p = f->coef[txsz][ptype][d->is_inter][band][ctx];
+    if (!cats_vp9d_bd_read(&d->bd_, p[0])) {
+      d->cnt.more_coefs[txsz][ptype][d->is_inter][band][ctx][0]++;
+      break;
+    }
+    d->cnt.more_coefs[txsz][ptype][d->is_inter][band][ctx][1]++;
+    for (;;) {
+      /* read token at position c */
+      const uint8_t *pp = f->coef[txsz][ptype][d->is_inter][band][ctx];
+      if (!cats_vp9d_bd_read(&d->bd_, pp[1])) {
+        d->cnt.token[txsz][ptype][d->is_inter][band][ctx][0]++;
+        tc[pos] = 0;
+        c++;
+        if (c >= seg_eob) goto done;
+        pos = scan8 ? scan8[c] : scan16[c];
+        band = txsz == 0 ? cats_vp9d_coefband_4x4[c] : cats_vp9d_coefband_8x8plus[c];
+        {
+          int i = pos / n, j = pos % n, a, a2, n0, n1;
+          if (i > 0 && j > 0) {
+            a = (i - 1) * n + j;
+            a2 = i * n + j - 1;
+            if (tx_type == CV9_DCT_ADST) n0 = n1 = a;
+            else if (tx_type == CV9_ADST_DCT) n0 = n1 = a2;
+            else { n0 = a; n1 = a2; }
+          } else if (i > 0) n0 = n1 = (i - 1) * n + j;
+          else n0 = n1 = i * n + j - 1;
+          ctx = (1 + tc[n0] + tc[n1]) >> 1;
+        }
+        continue;
+      }
+      if (!cats_vp9d_bd_read(&d->bd_, pp[2])) {
+        tok = 1;
+        d->cnt.token[txsz][ptype][d->is_inter][band][ctx][1]++;
+      } else {
+        int px = (pp[2] - 1) / 2;
+        uint8_t par[8];
+        d->cnt.token[txsz][ptype][d->is_inter][band][ctx][2]++;
+        (void)px;
+        memcpy(par, d->pareto[pp[2]], 8);
+        if (!cats_vp9d_bd_read(&d->bd_, par[0])) {
+          if (!cats_vp9d_bd_read(&d->bd_, par[1])) tok = 2;
+          else tok = 3 + cats_vp9d_bd_read(&d->bd_, par[2]);
+        } else if (!cats_vp9d_bd_read(&d->bd_, par[3])) {
+          tok = 5 + cats_vp9d_bd_read(&d->bd_, par[4]);
+        } else if (!cats_vp9d_bd_read(&d->bd_, par[5])) {
+          tok = 7 + cats_vp9d_bd_read(&d->bd_, par[6]);
+        } else tok = 9 + cats_vp9d_bd_read(&d->bd_, par[7]);
+      }
+      tc[pos] = cats_vp9d_energy_class[tok];
+      /* coefficient value */
+      if (tok < 5) val = tok;
+      else {
+        int cat = cats_vp9d_extra_bits[tok][0], ne = cats_vp9d_extra_bits[tok][1];
+        val = cats_vp9d_extra_bits[tok][2];
+        if (tok == CV9_DCT_VAL_CATEGORY6)
+          for (int e = 0; e < d->bd - 8; e++) val += cats_vp9d_bd_read(&d->bd_, 255) << (5 + d->bd - e);
+        for (int e = 0; e < ne; e++) val += cats_vp9d_bd_read(&d->bd_, cats_vp9d_cat_probs[cat][e]) << (ne - 1 - e);
+      }
+      {
+        int64_t q = (int64_t)val * d->dq_cur[c == 0 ? 0 : 1];
+        if (txsz == CV9_TX_32X32) q /= 2;
+        if (cats_vp9d_bd_read(&d->bd_, 128)) q = -q;
+        d->coefs[pos] = (int32_t)q;
+      }
+      c++;
+      break;
+    }
+  }
+done:
+  *eob_out = c;
+  return c > 0;
+}
+
+static inline void cats_vp9d_reconstruct(cats_vp9d *d, int plane, int x, int y, int txsz, int eob, const void *scan)
+{
+  cats_vp9d_frame *f = d->cur;
+  int n = txsz + 2, n0 = 1 << n, maxv = (1 << d->bd) - 1, stride = f->stride[plane];
+  uint16_t *dst = f->p[plane] + (size_t)y * stride + x;
+  if (eob == 1 && !d->lossless && d->tx_type == CV9_DCT_DCT) {
+    /* DC only: every row/column stage reduces to a single multiply by cos(pi/4) */
+    int sh = n + 2 < 6 ? n + 2 : 6;
+    int dc = CV9_R2(CV9_R2((int64_t)d->coefs[0] * 11585, 14) * (int64_t)11585, 14);
+    dc = CV9_R2(dc, sh);
+    d->coefs[0] = 0;
+    for (int i = 0; i < n0; i++) {
+      uint16_t *row = dst + (size_t)i * stride;
+      for (int j = 0; j < n0; j++) {
+        int v = row[j] + dc;
+        row[j] = (uint16_t)(v < 0 ? 0 : v > maxv ? maxv : v);
+      }
+    }
+    return;
+  }
+  {
+    int maxrow = 0;
+    if (txsz < 3) {
+      const uint8_t *sc = (const uint8_t *)scan;
+      for (int k = 0; k < eob; k++) if ((sc[k] >> n) > maxrow) maxrow = sc[k] >> n;
+    } else {
+      const uint16_t *sc = (const uint16_t *)scan;
+      for (int k = 0; k < eob; k++) if ((sc[k] >> n) > maxrow) maxrow = sc[k] >> n;
+    }
+    cats_vp9d_itx2d(d, d->coefs, n, d->tx_type, maxrow + 1);
+  }
+  for (int i = 0; i < n0; i++) {
+    uint16_t *row = dst + (size_t)i * stride;
+    const int32_t *c = d->coefs + i * n0;
+    for (int j = 0; j < n0; j++) {
+      int v = row[j] + c[j];
+      row[j] = (uint16_t)(v < 0 ? 0 : v > maxv ? maxv : v);
+    }
+  }
+  memset(d->coefs, 0, sizeof(int32_t) * (size_t)n0 * n0);
+}
+
+/* ---------------- block / partition / tile ---------------- */
+static inline void cats_vp9d_residual(cats_vp9d *d)
+{
+  int bsize = d->mi_size < CV9_BLOCK_8X8 ? CV9_BLOCK_8X8 : d->mi_size;
+  d->cur_interp = d->interp;
+  for (int plane = 0; plane < 3; plane++) {
+    int txsz = plane > 0 ? cats_vp9d_uv_tx_size(d) : d->tx_size;
+    int step = 1 << txsz;
+    int plane_sz = cats_vp9d_plane_bsize(d, bsize, plane);
+    int w4 = cats_vp9d_num_4x4_blocks_wide_lookup[plane_sz], h4 = cats_vp9d_num_4x4_blocks_high_lookup[plane_sz];
+    int ssx = plane > 0 ? d->ssx : 0, ssy = plane > 0 ? d->ssy : 0;
+    int base_x = (d->mi_col * 8) >> ssx, base_y = (d->mi_row * 8) >> ssy;
+    int max_x = (d->mi_cols * 8) >> ssx, max_y = (d->mi_rows * 8) >> ssy;
+    int block_idx = 0;
+    d->dq_cur[0] = d->dq[d->seg_id][plane > 0][0];
+    d->dq_cur[1] = d->dq[d->seg_id][plane > 0][1];
+    if (d->is_inter) {
+      if (d->mi_size < CV9_BLOCK_8X8) {
+        for (int y = 0; y < h4; y++)
+          for (int x = 0; x < w4; x++) cats_vp9d_predict_inter(d, plane, base_x + 4 * x, base_y + 4 * y, 4, 4, y * w4 + x);
+      } else cats_vp9d_predict_inter(d, plane, base_x, base_y, w4 * 4, h4 * 4, 0);
+    }
+    for (int y = 0; y < h4; y += step)
+      for (int x = 0; x < w4; x += step) {
+        int sx = base_x + 4 * x, sy = base_y + 4 * y, nonzero = 0;
+        if (sx < max_x && sy < max_y) {
+          if (!d->is_inter) {
+            int mode = plane > 0 ? d->uvmode : (d->mi_size >= CV9_BLOCK_8X8 ? d->ymode : d->sub_modes[block_idx]);
+            cats_vp9d_predict_intra(d, plane, sx, sy, d->avail_l || x > 0, d->avail_u || y > 0, (x + step) < w4, txsz, mode);
+          }
+          if (!d->skip) {
+            int eob = 0;
+            const void *scan = NULL;
+            nonzero = cats_vp9d_tokens(d, plane, sx, sy, txsz, block_idx, &eob, &scan);
+            d->eob_total += nonzero;
+            if (eob > 0) cats_vp9d_reconstruct(d, plane, sx, sy, txsz, eob, scan);
+          }
+        }
+        for (int i = 0; i < step; i++) {
+          d->above_nz[plane][(sx >> 2) + i] = (uint8_t)nonzero;
+          d->left_nz[plane][(sy >> 2) + i] = (uint8_t)nonzero;
+        }
+        block_idx++;
+      }
+  }
+}
+
+static inline void cats_vp9d_decode_block(cats_vp9d *d, int r, int c, int subsize)
+{
+  cats_vp9d_mi m;
+  int bh, bw;
+  d->mi_row = r;
+  d->mi_col = c;
+  d->mi_size = subsize;
+  d->avail_u = r > 0;
+  d->avail_l = c > d->mi_col_start;
+  d->interp = 0;
+  if (d->frame_is_intra) cats_vp9d_intra_frame_mode_info(d);
+  else cats_vp9d_inter_frame_mode_info(d);
+  d->eob_total = 0;
+  cats_vp9d_residual(d);
+  if (d->is_inter && subsize >= CV9_BLOCK_8X8 && d->eob_total == 0) d->skip = 1;
+  memset(&m, 0, sizeof m);
+  m.size = (uint8_t)subsize;
+  m.skip = (uint8_t)d->skip;
+  m.tx = (uint8_t)d->tx_size;
+  m.ymode = (uint8_t)d->ymode;
+  m.seg = (uint8_t)d->seg_id;
+  m.is_inter = (uint8_t)d->is_inter;
+  m.ref[0] = d->ref_frame[0];
+  m.ref[1] = d->ref_frame[1];
+  if (d->is_inter) {
+    m.interp = (uint8_t)d->interp;
+    memcpy(m.mv, d->block_mvs, sizeof m.mv);
+  } else memcpy(m.sub, d->sub_modes, 4);
+  bh = cats_vp9d_num_8x8_blocks_high_lookup[subsize];
+  bw = cats_vp9d_num_8x8_blocks_wide_lookup[subsize];
+  for (int y = 0; y < bh && r + y < d->mi_rows; y++)
+    for (int x = 0; x < bw && c + x < d->mi_cols; x++) {
+      *cats_vp9d_mi_at(d, r + y, c + x) = m;
+      d->seg_ids[(size_t)(r + y) * d->mi_cols + c + x] = (uint8_t)d->seg_id;
+    }
+}
+
+static inline void cats_vp9d_decode_partition(cats_vp9d *d, int r, int c, int bsize)
+{
+  int num8 = cats_vp9d_num_8x8_blocks_wide_lookup[bsize], half = num8 >> 1;
+  int has_rows, has_cols, partition, subsize, ctx;
+  const uint8_t *probs;
+  if (r >= d->mi_rows || c >= d->mi_cols) return;
+  has_rows = (r + half) < d->mi_rows;
+  has_cols = (c + half) < d->mi_cols;
+  {
+    int above = 0, left = 0, bsl = cats_vp9d_mi_width_log2_lookup[bsize], boff = 3 - bsl;
+    for (int i = 0; i < num8; i++) {
+      above |= d->above_part[c + i];
+      left |= d->left_part[r + i];
+    }
+    above = (above & (1 << boff)) > 0;
+    left = (left & (1 << boff)) > 0;
+    ctx = bsl * 4 + left * 2 + above;
+  }
+  probs = d->frame_is_intra ? cats_vp9d_kf_partition_probs[ctx] : d->fc.partition[ctx];
+  if (has_rows && has_cols) partition = cats_vp9d_bd_tree(&d->bd_, cats_vp9d_t_partition, probs);
+  else if (has_cols) partition = cats_vp9d_bd_read(&d->bd_, probs[1]) ? CV9_PARTITION_SPLIT : CV9_PARTITION_HORZ;
+  else if (has_rows) partition = cats_vp9d_bd_read(&d->bd_, probs[2]) ? CV9_PARTITION_SPLIT : CV9_PARTITION_VERT;
+  else partition = CV9_PARTITION_SPLIT;
+  d->cnt.partition[ctx][partition]++;
+  subsize = cats_vp9d_subsize_lookup[partition][bsize];
+  if (subsize < CV9_BLOCK_8X8 || partition == CV9_PARTITION_NONE) cats_vp9d_decode_block(d, r, c, subsize);
+  else if (partition == CV9_PARTITION_HORZ) {
+    cats_vp9d_decode_block(d, r, c, subsize);
+    if (has_rows) cats_vp9d_decode_block(d, r + half, c, subsize);
+  } else if (partition == CV9_PARTITION_VERT) {
+    cats_vp9d_decode_block(d, r, c, subsize);
+    if (has_cols) cats_vp9d_decode_block(d, r, c + half, subsize);
+  } else {
+    cats_vp9d_decode_partition(d, r, c, subsize);
+    cats_vp9d_decode_partition(d, r, c + half, subsize);
+    cats_vp9d_decode_partition(d, r + half, c, subsize);
+    cats_vp9d_decode_partition(d, r + half, c + half, subsize);
+  }
+  if (bsize == CV9_BLOCK_8X8 || partition != CV9_PARTITION_SPLIT)
+    for (int i = 0; i < num8; i++) {
+      d->above_part[c + i] = (uint8_t)(15 >> cats_vp9d_b_width_log2_lookup[subsize]);
+      d->left_part[r + i] = (uint8_t)(15 >> cats_vp9d_b_height_log2_lookup[subsize]);
+    }
+}
+
+static inline int cats_vp9d_tile_offset(int tile, int mis, int log2)
+{
+  int sbs = (mis + 7) >> 3;
+  int off = ((tile * sbs) >> log2) << 3;
+  return off < mis ? off : mis;
+}
+
+static inline int cats_vp9d_decode_tiles(cats_vp9d *d, const uint8_t *data, size_t sz)
+{
+  int tcols = 1 << d->tile_cols_log2, trows = 1 << d->tile_rows_log2;
+  for (int i = 0; i < 3; i++) memset(d->above_nz[i], 0, (size_t)d->ctx_cols_alloc);
+  memset(d->above_part, 0, (size_t)d->ctx_cols_alloc);
+  memset(d->above_segpred, 0, (size_t)d->ctx_cols_alloc);
+  for (int tr = 0; tr < trows; tr++)
+    for (int tc = 0; tc < tcols; tc++) {
+      int last = tr == trows - 1 && tc == tcols - 1;
+      size_t tsz;
+      if (last) tsz = sz;
+      else {
+        if (sz < 4) return -1;
+        tsz = ((size_t)data[0] << 24) | ((size_t)data[1] << 16) | ((size_t)data[2] << 8) | data[3];
+        data += 4;
+        sz -= 4;
+        if (tsz > sz) return -1;
+      }
+      d->mi_row_start = cats_vp9d_tile_offset(tr, d->mi_rows, d->tile_rows_log2);
+      d->mi_row_end = cats_vp9d_tile_offset(tr + 1, d->mi_rows, d->tile_rows_log2);
+      d->mi_col_start = cats_vp9d_tile_offset(tc, d->mi_cols, d->tile_cols_log2);
+      d->mi_col_end = cats_vp9d_tile_offset(tc + 1, d->mi_cols, d->tile_cols_log2);
+      if (cats_vp9d_bd_init(&d->bd_, data, tsz)) return -1;
+      for (int r = d->mi_row_start; r < d->mi_row_end; r += 8) {
+        for (int i = 0; i < 3; i++) memset(d->left_nz[i], 0, (size_t)d->ctx_rows_alloc);
+        memset(d->left_part, 0, (size_t)d->ctx_rows_alloc);
+        memset(d->left_segpred, 0, (size_t)d->ctx_rows_alloc);
+        for (int c = d->mi_col_start; c < d->mi_col_end; c += 8) cats_vp9d_decode_partition(d, r, c, CV9_BLOCK_64X64);
+      }
+      data += tsz;
+      sz -= tsz;
+    }
+  return 0;
+}
+
+/* ---------------- loop filter ---------------- */
+static inline void cats_vp9d_lf_frame_init(cats_vp9d *d)
+{
+  int nshift = d->lf_level >> 5;
+  for (int lvl = 0; lvl < 64; lvl++) {
+    int shift = d->lf_sharp > 4 ? 2 : d->lf_sharp > 0 ? 1 : 0, limit;
+    if (d->lf_sharp > 0) limit = cats_vp9d_clamp(lvl >> shift, 1, 9 - d->lf_sharp);
+    else limit = (lvl >> shift) > 1 ? (lvl >> shift) : 1;
+    d->lf_limit[lvl] = (uint8_t)limit;
+    d->lf_blimit[lvl] = (uint8_t)(2 * (lvl + 2) + limit);
+    d->lf_thresh[lvl] = (uint8_t)(lvl >> 4);
+  }
+  for (int seg = 0; seg < 8; seg++) {
+    int lvl_seg = d->lf_level;
+    if (d->seg_enabled && d->feat_en[seg][1]) {
+      lvl_seg = d->seg_abs ? d->feat_data[seg][1] : d->feat_data[seg][1] + d->lf_level;
+      lvl_seg = cats_vp9d_clamp(lvl_seg, 0, 63);
+    }
+    if (!d->lf_delta_enabled) {
+      for (int ref = 0; ref < 4; ref++)
+        for (int mode = 0; mode < 2; mode++) d->lvl_lookup[seg][ref][mode] = (uint8_t)lvl_seg;
+    } else {
+      int scale = 1 << nshift;
+      d->lvl_lookup[seg][0][0] = d->lvl_lookup[seg][0][1] = (uint8_t)cats_vp9d_clamp(lvl_seg + d->lf_ref_deltas[0] * scale, 0, 63);
+      for (int ref = 1; ref < 4; ref++)
+        for (int mode = 0; mode < 2; mode++)
+          d->lvl_lookup[seg][ref][mode] = (uint8_t)cats_vp9d_clamp(lvl_seg + d->lf_ref_deltas[ref] * scale + d->lf_mode_deltas[mode] * scale, 0, 63);
+    }
+  }
+}
+
+static inline int cats_vp9d_iabs(int v) { return v < 0 ? -v : v; }
+
+/* One edge sample set (q points at the first sample after the edge, st steps across it). */
+static inline void cats_vp9d_lf_sample(int bd, uint16_t *q, ptrdiff_t st, int filter_size, int limit, int blimit, int thresh)
+{
+  int bdsh = bd - 8;
+  int q0 = q[0], q1 = q[st], q2 = q[2 * st], q3 = q[3 * st];
+  int p0 = q[-st], p1 = q[-2 * st], p2 = q[-3 * st], p3 = q[-4 * st];
+  int thr_bd = thresh << bdsh, lim_bd = limit << bdsh, blim_bd = blimit << bdsh, one = 1 << bdsh;
+  int ap1p0 = cats_vp9d_iabs(p1 - p0), aq1q0 = cats_vp9d_iabs(q1 - q0);
+  int hev, flat = 0;
+  if (cats_vp9d_iabs(p3 - p2) > lim_bd || cats_vp9d_iabs(p2 - p1) > lim_bd || ap1p0 > lim_bd || aq1q0 > lim_bd || cats_vp9d_iabs(q2 - q1) > lim_bd ||
+      cats_vp9d_iabs(q3 - q2) > lim_bd || cats_vp9d_iabs(p0 - q0) * 2 + cats_vp9d_iabs(p1 - q1) / 2 > blim_bd)
+    return;
+  hev = ap1p0 > thr_bd || aq1q0 > thr_bd;
+  if (filter_size >= CV9_TX_8X8)
+    flat = ap1p0 <= one && aq1q0 <= one && cats_vp9d_iabs(p2 - p0) <= one && cats_vp9d_iabs(q2 - q0) <= one && cats_vp9d_iabs(p3 - p0) <= one &&
+           cats_vp9d_iabs(q3 - q0) <= one;
+  if (!flat) {
+    int lo = -(1 << (bd - 1)), hi = (1 << (bd - 1)) - 1, off = 0x80 << bdsh;
+    int ps1 = p1 - off, ps0 = p0 - off, qs0 = q0 - off, qs1 = q1 - off, filter, f1, f2;
+#define CV9_C4(v) cats_vp9d_clamp((v), lo, hi)
+    filter = hev ? CV9_C4(ps1 - qs1) : 0;
+    filter = CV9_C4(filter + 3 * (qs0 - ps0));
+    f1 = CV9_C4(filter + 4) >> 3;
+    f2 = CV9_C4(filter + 3) >> 3;
+    q[0] = (uint16_t)(CV9_C4(qs0 - f1) + off);
+    q[-st] = (uint16_t)(CV9_C4(ps0 + f2) + off);
+    if (!hev) {
+      filter = (f1 + 1) >> 1;
+      q[st] = (uint16_t)(CV9_C4(qs1 - filter) + off);
+      q[-2 * st] = (uint16_t)(CV9_C4(ps1 + filter) + off);
+    }
+#undef CV9_C4
+    return;
+  }
+  if (filter_size >= CV9_TX_16X16) {
+    int m = 0;
+    for (int k = 4; k < 8 && !m; k++) m |= cats_vp9d_iabs(q[-(k + 1) * st] - p0) > one || cats_vp9d_iabs(q[k * st] - q0) > one;
+    if (!m) {
+      /* 15-tap wide filter via a sliding window: out[i] = (a[i] + sum_{j=-7..7} a[clamp(i+j,-8,7)] + 8) >> 4 */
+      int a[16], out[14], sum = 0;
+      for (int i = -8; i < 8; i++) a[i + 8] = q[i * st];
+      /* window for i = -7 covers clamp(-14..0): index -8 (clamped) and -7..0 */
+      for (int j = -7; j <= 7; j++) {
+        int idx = -7 + j;
+        idx = idx < -8 ? -8 : idx > 7 ? 7 : idx;
+        sum += a[idx + 8];
+      }
+      for (int i = -7; i <= 6; i++) {
+        out[i + 7] = (sum + a[i + 8] + 8) >> 4;
+        {
+          int drop = i - 7, add = i + 8;
+          drop = drop < -8 ? -8 : drop;
+          add = add > 7 ? 7 : add;
+          sum += a[add + 8] - a[drop + 8];
+        }
+      }
+      for (int i = -7; i <= 6; i++) q[i * st] = (uint16_t)out[i + 7];
+      return;
+    }
+  }
+  /* 7-tap filter: out[i] = (a[i] + sum_{j=-3..3} a[clamp(i+j,-4,3)] + 4) >> 3 */
+  {
+    int a0 = p3, a1 = p2, a2 = p1, a3 = p0, a4 = q0, a5 = q1, a6 = q2, a7 = q3;
+    q[-3 * st] = (uint16_t)((a0 + a0 + a0 + 2 * a1 + a2 + a3 + a4 + 4) >> 3);
+    q[-2 * st] = (uint16_t)((a0 + a0 + a1 + 2 * a2 + a3 + a4 + a5 + 4) >> 3);
+    q[-st] = (uint16_t)((a0 + a1 + a2 + 2 * a3 + a4 + a5 + a6 + 4) >> 3);
+    q[0] = (uint16_t)((a1 + a2 + a3 + 2 * a4 + a5 + a6 + a7 + 4) >> 3);
+    q[st] = (uint16_t)((a2 + a3 + a4 + 2 * a5 + a6 + a7 + a7 + 4) >> 3);
+    q[2 * st] = (uint16_t)((a3 + a4 + a5 + 2 * a6 + a7 + a7 + a7 + 4) >> 3);
+  }
+}
+
+static inline void cats_vp9d_loop_filter(cats_vp9d *d)
+{
+  cats_vp9d_frame *f = d->cur;
+  cats_vp9d_lf_frame_init(d);
+  for (int row = 0; row < d->mi_rows; row += 8)
+    for (int col = 0; col < d->mi_cols; col += 8)
+      for (int plane = 0; plane < 3; plane++)
+        for (int pass = 0; pass < 2; pass++) {
+          int subx = plane ? d->ssx : 0, suby = plane ? d->ssy : 0;
+          int dx = pass == 0, dy = pass == 1;
+          int sub = pass == 0 ? subx : suby;
+          int edge_len = pass == 0 ? 64 >> suby : 64 >> subx;
+          int stride = f->stride[plane];
+          int step = pass == 0 ? 1 : stride;
+          (void)dx;
+          (void)dy;
+          int ulen = 8 >> (pass == 0 ? suby : subx);
+          ptrdiff_t along = pass == 0 ? stride : 1;
+          for (int edge = 0; edge < (16 >> sub); edge++)
+            for (int i = 0; i < edge_len; i += ulen) {
+              int x, y, loop_col, loop_row, msize, txsz, sbsize, skip, intra, block_edge, tx_edge, is32, on, apply, fsize, base_size;
+              int lvl, limit, blimit, thresh, shift;
+              cats_vp9d_mi *m;
+              if (pass == 0) {
+                x = col * 8 + edge * (4 << subx);
+                y = row * 8 + (i << suby);
+              } else {
+                x = col * 8 + (i << subx);
+                y = row * 8 + edge * (4 << suby);
+              }
+              if (x >= 8 * d->mi_cols || y >= 8 * d->mi_rows) continue;
+              if (pass == 0 && x == 0) continue;
+              if (pass == 1 && y == 0) continue;
+              loop_col = ((x >> 3) >> subx) << subx;
+              loop_row = ((y >> 3) >> suby) << suby;
+              m = cats_vp9d_mi_at(d, loop_row, loop_col);
+              msize = m->size;
+              txsz = m->tx;
+              if (plane > 0) {
+                if (msize < CV9_BLOCK_8X8) txsz = CV9_TX_4X4;
+                else {
+                  int t = cats_vp9d_max_txsize_lookup[cats_vp9d_ss_size_lookup[msize][d->ssx][d->ssy]];
+                  txsz = txsz < t ? txsz : t;
+                }
+              }
+              sbsize = sub == 0 ? msize : (msize > CV9_BLOCK_16X16 ? msize : CV9_BLOCK_16X16);
+              skip = m->skip;
+              intra = m->ref[0] <= CV9_INTRA_FRAME;
+              if (pass == 0) block_edge = (x & (8 * cats_vp9d_num_8x8_blocks_wide_lookup[sbsize] - 1)) == 0;
+              else block_edge = (y & (8 * cats_vp9d_num_8x8_blocks_high_lookup[sbsize] - 1)) == 0;
+              if (pass == 1 && subx == 1 && (d->mi_cols & 1) && (edge & 1) && (x + 8) >= d->mi_cols * 8) tx_edge = 0;
+              else tx_edge = (edge & ((1 << txsz) - 1)) == 0;
+              is32 = (edge & 7) == 0;
+              on = 1;
+              apply = block_edge || (tx_edge && intra) || (tx_edge && !skip);
+              (void)on;
+              if (!apply) continue;
+              base_size = (txsz == CV9_TX_4X4 && is32) ? CV9_TX_8X8 : (txsz < CV9_TX_16X16 ? txsz : CV9_TX_16X16);
+              fsize = base_size;
+              if (pass == 0 && subx == 1 && base_size == CV9_TX_16X16 && (x >> 3) == d->mi_cols - 1) fsize = CV9_TX_8X8;
+              else if (pass == 1 && suby == 1 && base_size == CV9_TX_16X16 && (y >> 3) == d->mi_rows - 1) fsize = CV9_TX_8X8;
+              {
+                int mode = m->ymode, mt = (mode == CV9_NEARESTMV || mode == CV9_NEARMV || mode == CV9_NEWMV) ? 1 : 0;
+                lvl = d->lvl_lookup[m->seg][m->ref[0] < 0 ? 0 : m->ref[0]][mt];
+              }
+              if (!lvl) continue;
+              (void)shift;
+              limit = d->lf_limit[lvl];
+              blimit = d->lf_blimit[lvl];
+              thresh = d->lf_thresh[lvl];
+              {
+                uint16_t *q = f->p[plane] + (size_t)(y >> suby) * stride + (x >> subx);
+                for (int k = 0; k < ulen; k++, q += along) cats_vp9d_lf_sample(d->bd, q, step, fsize, limit, blimit, thresh);
+              }
+            }
+        }
+}
+
+/* ---------------- frame driver ---------------- */
+static inline cats_vp9d *cats_vp9d_create(void)
+{
+  cats_vp9d *d = (cats_vp9d *)calloc(1, sizeof *d);
+  if (!d) return NULL;
+  for (int p = 1; p < 256; p++)
+    for (int k = 0; k < 8; k++) {
+      int x = (p - 1) / 2;
+      d->pareto[p][k] = (p & 1) ? cats_vp9d_pareto_table[x][k]
+                                : (uint8_t)((cats_vp9d_pareto_table[x][k] + cats_vp9d_pareto_table[x + 1][k]) >> 1);
+    }
+  return d;
+}
+
+static inline void cats_vp9d_free(cats_vp9d *d)
+{
+  if (!d) return;
+  for (int i = 0; i < 8; i++) cats_vp9d_frame_unref(&d->ref[i]);
+  cats_vp9d_frame_unref(&d->cur);
+  cats_vp9d_free_arrays(d);
+  free(d);
+}
+
+static inline int cats_vp9d_decode_frame(cats_vp9d *d, const uint8_t *data, size_t n)
+{
+  size_t hb = 0;
+  int rc;
+  cats_vp9d_frame *nf;
+  rc = cats_vp9d_parse_uncompressed(d, data, n, &hb);
+  if (rc < 0) return -3;
+  if (rc == 1) return 0; /* show existing */
+  if (d->header_size == 0 || hb + d->header_size > n) return -3;
+  if (!d->frame_is_intra) {
+    int ok = 0;
+    for (int i = 0; i < 3; i++) {
+      cats_vp9d_frame *r = d->ref[d->ref_idx[i]];
+      if (!r) return -3;
+      if (r->bd != d->bd || r->ssx != d->ssx || r->ssy != d->ssy) return -3;
+      if (2 * d->width >= r->w && 2 * d->height >= r->h && d->width <= 16 * r->w && d->height <= 16 * r->h) ok = 1;
+    }
+    if (!ok) return -3;
+  }
+  if (!d->have_saved) return -3;
+  nf = cats_vp9d_frame_new(d->width, d->height, d->ssx, d->ssy, d->bd);
+  if (!nf) return -5;
+  cats_vp9d_frame_unref(&d->cur);
+  d->cur = nf;
+  d->fc = d->saved[d->ctx_idx];
+  memset(&d->cnt, 0, sizeof d->cnt);
+  if (cats_vp9d_parse_compressed(d, data + hb, d->header_size)) return -3;
+  /* dequant tables */
+  for (int seg = 0; seg < 8; seg++) {
+    int q = d->base_q;
+    if (d->seg_enabled && d->feat_en[seg][0]) {
+      q = d->feat_data[seg][0];
+      if (!d->seg_abs) q += d->base_q;
+      q = cats_vp9d_clamp(q, 0, 255);
+    }
+    {
+      int bi = (d->bd - 8) >> 1;
+      d->dq[seg][0][0] = cats_vp9d_dc_qlookup[bi][cats_vp9d_clamp(q + d->dq_ydc, 0, 255)];
+      d->dq[seg][0][1] = cats_vp9d_ac_qlookup[bi][cats_vp9d_clamp(q, 0, 255)];
+      d->dq[seg][1][0] = cats_vp9d_dc_qlookup[bi][cats_vp9d_clamp(q + d->dq_uvdc, 0, 255)];
+      d->dq[seg][1][1] = cats_vp9d_ac_qlookup[bi][cats_vp9d_clamp(q + d->dq_uvac, 0, 255)];
+    }
+  }
+  memset(d->mi, 0, sizeof(cats_vp9d_mi) * (size_t)d->mi_cols * d->mi_rows);
+  if (cats_vp9d_decode_tiles(d, data + hb + d->header_size, n - hb - d->header_size)) return -3;
+  if (d->lf_level) cats_vp9d_loop_filter(d);
+  /* refresh probs */
+  if (!d->err_res && !d->parallel) {
+    cats_vp9d_probs *s = &d->saved[d->ctx_idx];
+    cats_vp9d_probs keep = d->fc;
+    d->fc = *s;
+    memcpy(d->fc.tx, keep.tx, sizeof keep.tx);
+    memcpy(d->fc.skip, keep.skip, sizeof keep.skip);
+    cats_vp9d_adapt_coef(d);
+    if (!d->frame_is_intra) {
+      memcpy(d->fc.tx, s->tx, sizeof s->tx);
+      memcpy(d->fc.skip, s->skip, sizeof s->skip);
+      cats_vp9d_adapt_noncoef(d);
+    }
+  }
+  if (d->refresh_ctx) d->saved[d->ctx_idx] = d->fc;
+  /* segmentation map */
+  if (d->seg_enabled && d->seg_update_map) memcpy(d->prev_seg_ids, d->seg_ids, (size_t)d->mi_cols * d->mi_rows);
+  /* reference update */
+  for (int i = 0; i < 8; i++)
+    if ((d->refresh_flags >> i) & 1) {
+      cats_vp9d_frame_unref(&d->ref[i]);
+      d->ref[i] = d->cur;
+      d->cur->refs++;
+    }
+  {
+    size_t cells = (size_t)d->mi_cols * d->mi_rows;
+    for (size_t i = 0; i < cells; i++)
+      for (int j = 0; j < 2; j++) {
+        d->prev_ref[i * 2 + j] = d->mi[i].ref[j];
+        d->prev_mv[i * 2 + j] = d->mi[i].mv[j][3];
+      }
+  }
+  d->last_show_frame = d->show_frame;
+  d->out = d->show_frame ? d->cur : NULL;
+  return 0;
+}
+
+/* Decodes a packet (possibly a superframe). On success d->out is the last shown frame (or NULL). */
+static inline int cats_vp9d_decode(cats_vp9d *d, const uint8_t *data, size_t n)
+{
+  size_t sizes[8], total = 0;
+  int frames = 0;
+  d->out = NULL;
+  if (!n) return -3;
+  {
+    uint8_t marker = data[n - 1];
+    if ((marker & 0xe0) == 0xc0) {
+      int cnt = (marker & 7) + 1, mag = ((marker >> 3) & 3) + 1;
+      size_t idx = 2 + (size_t)mag * cnt;
+      if (n >= idx && data[n - idx] == marker) {
+        const uint8_t *x = data + n - idx + 1;
+        for (int i = 0; i < cnt; i++) {
+          size_t s = 0;
+          for (int j = 0; j < mag; j++) s |= (size_t)*x++ << (j * 8);
+          sizes[i] = s;
+          total += s;
+        }
+        if (total + idx > n) return -3;
+        frames = cnt;
+      }
+    }
+  }
+  if (!frames) {
+    int rc = cats_vp9d_decode_frame(d, data, n);
+    return rc;
+  }
+  {
+    cats_vp9d_frame *last_out = NULL;
+    size_t off = 0;
+    for (int i = 0; i < frames; i++) {
+      int rc;
+      if (!sizes[i]) continue;
+      rc = cats_vp9d_decode_frame(d, data + off, sizes[i]);
+      if (rc) return rc;
+      if (d->out) last_out = d->out;
+      off += sizes[i];
+    }
+    d->out = last_out;
+  }
+  return 0;
+}
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(CATS_NO_OPT_PRAGMA)
+#pragma GCC pop_options
+#endif
+
+/* Animation decoder: VP8L and lossy VP8(+ALPH) frames with blend and dispose,
+ * composited to full canvases. max_rgba_bytes=0 defaults to 256 MiB.
+ * Returns -3 for unsupported syntax, -4 for output size cap. */
+static inline void cats_webp_anim_free_v1736(cats_webp_anim_result_v1736 *r)
+{
+  if (r) {
+    free(r->rgba);
+    free(r->duration_ms);
+    memset(r, 0, sizeof(*r));
+  }
+}
+static inline int cats_webp_decode_animation_v1736(const uint8_t *src, size_t bytes, size_t max_rgba_bytes, cats_webp_anim_result_v1736 *out)
+{
+  if (!src || !out || bytes < 44u || memcmp(src, "RIFF", 4) || cats_webp_read32(src + 4) != (uint64_t)bytes - 8u || memcmp(src + 8, "WEBPVP8X", 8) || cats_webp_read32(src + 16) != 10u)return -1;
+  if (src[20] & 0xc1u || src[21] || src[22] || src[23])return -1;
+  if (!(src[20] & 2u))return -3;
+  cats_webp_anim_result_v1736 result;
+  memset(&result, 0, sizeof(result));
+  result.width = 1u+cats_webp_anim_read24_v1736(src + 24);
+  result.height = 1u+cats_webp_anim_read24_v1736(src + 27);
+  result.has_alpha = (src[20] >> 4) & 1u;
+  if (!cats_webp_anim_dims_v1736(result.width, result.height))return -1;
+  size_t framebytes = (size_t)result.width * result.height * 4u, count = 0;
+  unsigned anim = 0, actual_alpha = 0;
+  if (!max_rgba_bytes)max_rgba_bytes = 256u * 1024u * 1024u;
+  /* Validate and count frames before allocating expanded output. */
+  for (size_t off = 30; off < bytes;) {
+    if (bytes - off < 8u)return -1;
+    const uint8_t *d = src + off;
+    size_t n = cats_webp_read32(d + 4);
+    if (n > bytes - off - 8u || (n & 1u) > bytes - off - 8u-n)return -1;
+    if (!memcmp(d, "ANIM", 4)) {
+      if (anim || count || n != 6u)return -1;
+      anim = 1;
+      result.background_rgba[0] = d[10];
+      result.background_rgba[1] = d[9];
+      result.background_rgba[2] = d[8];
+      result.background_rgba[3] = d[11];
+      result.loop = (unsigned)d[12] | ((unsigned)d[13] << 8);
+    } else if (!memcmp(d, "ANMF", 4)) {
+      if (!anim || n < 30u || d[23] & 0xfcu)return -1;
+      if (memcmp(d + 24, "VP8L", 4) && memcmp(d + 24, "VP8 ", 4) && memcmp(d + 24, "ALPH", 4))return -3;
+      unsigned x = 2u * cats_webp_anim_read24_v1736(d + 8), y = 2u * cats_webp_anim_read24_v1736(d + 11), w = 1u+cats_webp_anim_read24_v1736(d + 14), h = 1u+cats_webp_anim_read24_v1736(d + 17);
+      if (w > result.width || h > result.height || x > result.width - w || y > result.height - h)return -1;
+      if (++count > max_rgba_bytes / framebytes || count > SIZE_MAX / sizeof(unsigned))return -4;
+    } else if (!memcmp(d, "VP8 ", 4) || !memcmp(d, "VP8L", 4) || !memcmp(d, "ALPH", 4) || !memcmp(d, "VP8X", 4))return -3;
+    off += 8u+n + (n & 1u);
+  }
+  (void)actual_alpha;
+  if (!anim || !count)return -1;
+  result.frames = count;
+  result.rgba_bytes = count * framebytes;
+  result.rgba = (uint8_t*)malloc(result.rgba_bytes);
+  result.duration_ms = (unsigned*)malloc(count * sizeof(unsigned));
+  if (!result.rgba || !result.duration_ms) {
+    cats_webp_anim_free_v1736(&result);
+    return -2;
+  }
+  size_t i = 0;
+  int rc = -2;
+  uint8_t *prev = (uint8_t*)malloc(framebytes);
+  if (!prev) {
+    cats_webp_anim_free_v1736(&result);
+    return -2;
+  }
+  for (size_t off = 30; off < bytes;) {
+    const uint8_t *d = src + off;
+    size_t n = cats_webp_read32(d + 4);
+    if (!memcmp(d, "ANMF", 4)) {
+      unsigned x = 2u * cats_webp_anim_read24_v1736(d + 8), y = 2u * cats_webp_anim_read24_v1736(d + 11), w = 1u+cats_webp_anim_read24_v1736(d + 14), h = 1u+cats_webp_anim_read24_v1736(d + 17);
+      int wrap = !memcmp(d + 24, "ALPH", 4);
+      size_t stillbytes = 12u + (wrap ? 18u : 0u) + n - 16u;
+      uint8_t *still = (uint8_t*)malloc(stillbytes),*crop = NULL;
+      size_t cropbytes = 0;
+      cats_webp_info info;
+      if (!still)goto fail;
+      memcpy(still, "RIFF", 4);
+      cats_webp_le32(still + 4, (uint32_t)(stillbytes - 8u));
+      memcpy(still + 8, "WEBP", 4);
+      if (wrap) {
+        memcpy(still + 12, "VP8X", 4);
+        cats_webp_le32(still + 16, 10u);
+        memset(still + 20, 0, 10);
+        still[20] = 16u;
+        cats_webp_anim_le24_v1736(still + 24, w - 1u);
+        cats_webp_anim_le24_v1736(still + 27, h - 1u);
+      }
+      memcpy(still + 12 + (wrap ? 18 : 0), d + 24, n - 16u);
+      if (!memcmp(d + 24, "VP8L", 4)) {
+        rc = cats_webp_decode(still, stillbytes, &crop, &cropbytes, &info);
+      } else {
+        unsigned lw = 0, lh = 0;
+        int la = 0;
+        rc = cats_webp_lossy_decode(still, stillbytes, &crop, &lw, &lh, &la);
+        info.width = lw;
+        info.height = lh;
+        cropbytes = (size_t)lw * lh * 4u;
+      }
+      free(still);
+      if (rc || info.width != w || info.height != h || cropbytes != (size_t)w * h * 4u) {
+        free(crop);
+        if (!rc)rc = -1;
+        goto fail;
+      }
+      uint8_t *canvas = result.rgba + i * framebytes;
+      if (i)memcpy(canvas, prev, framebytes);
+      else memset(canvas, 0, framebytes);
+      for (unsigned yy = 0; yy < h; yy++) {
+        uint8_t *dst = canvas + 4u * ((size_t)(y + yy) * result.width + x);
+        const uint8_t *srcp = crop + (size_t)yy * w * 4u;
+        if (d[23] & 2u)memcpy(dst, srcp, (size_t)w * 4u);
+        else for (unsigned xx = 0; xx < w; xx++, dst += 4, srcp += 4) {
+          unsigned sa = srcp[3];
+          if (sa == 255u)memcpy(dst, srcp, 4);
+          else if (sa) {
+            unsigned df = ((unsigned)dst[3] * (256u - sa)) >> 8, ba = sa + df;
+            uint64_t scale = ((uint64_t)1 << 24) / ba;
+            for (int ch = 0; ch < 3; ch++)dst[ch] = (uint8_t)((((uint64_t)srcp[ch] * sa + (uint64_t)dst[ch] * df) * scale) >> 24);
+            dst[3] = (uint8_t)ba;
+          }
+        }
+      }
+      memcpy(prev, canvas, framebytes);
+      if (d[23] & 1u)for (unsigned yy = 0; yy < h; yy++)memset(prev + 4u * ((size_t)(y + yy) * result.width + x), 0, (size_t)w * 4u);
+      free(crop);
+      result.duration_ms[i++] = cats_webp_anim_read24_v1736(d + 20);
+      rc = -2;
+    }
+    off += 8u+n + (n & 1u);
+  }
+  free(prev);
+  *out = result;
+  return 0;
+fail: free(prev);
+  cats_webp_anim_free_v1736(&result);
+  return rc;
+}
+
 #ifdef __cplusplus
 }
 #endif
@@ -9256,14 +15103,275 @@ static inline int cats_vpx_video_encode(const cats_video *in, const cats_options
   return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 
+/* ---- VP8 / VP9 video decode (IVF and WebM/Matroska input) ---- */
+typedef struct {
+  const uint8_t *p;
+  size_t n;
+  int64_t pts;
+} cats_vpx__pkt;
+
+typedef struct {
+  cats_vpx__pkt *v;
+  size_t n, cap;
+  int codec; /* 8 = VP8, 9 = VP9 */
+  uint32_t fps_num, fps_den;
+} cats_vpx__pkts;
+
+static inline int cats_vpx__pkts_add(cats_vpx__pkts *k, const uint8_t *p, size_t n, int64_t pts)
+{
+  if (k->n == k->cap) {
+    size_t nc = k->cap ? k->cap * 2 : 64;
+    cats_vpx__pkt *nv = (cats_vpx__pkt *)realloc(k->v, nc * sizeof *nv);
+    if (!nv) return -1;
+    k->v = nv;
+    k->cap = nc;
+  }
+  k->v[k->n].p = p;
+  k->v[k->n].n = n;
+  k->v[k->n].pts = pts;
+  k->n++;
+  return 0;
+}
+
+static inline int cats_vpx__ebml_vint(const uint8_t *p, size_t n, size_t *len, uint64_t *val, int keep_marker)
+{
+  int l = 1;
+  uint8_t m = 0x80;
+  uint64_t v;
+  if (!n) return -1;
+  while (l <= 8 && !(p[0] & m)) {
+    l++;
+    m >>= 1;
+  }
+  if (l > 8 || (size_t)l > n) return -1;
+  v = keep_marker ? p[0] : (uint64_t)(p[0] & (m - 1));
+  for (int i = 1; i < l; i++) v = (v << 8) | p[i];
+  *len = (size_t)l;
+  *val = v;
+  return 0;
+}
+
+static inline int cats_vpx__mkv_walk(const uint8_t *p, size_t n, cats_vpx__pkts *k, int64_t cluster_tc, int depth)
+{
+  size_t pos = 0;
+  while (pos < n) {
+    size_t il, sl;
+    uint64_t id, size;
+    size_t body, end;
+    if (cats_vpx__ebml_vint(p + pos, n - pos, &il, &id, 1)) return -1;
+    if (cats_vpx__ebml_vint(p + pos + il, n - pos - il, &sl, &size, 0)) return -1;
+    body = pos + il + sl;
+    if (size == ((1ull << (7 * sl)) - 1) || body + size > n) end = n;
+    else end = body + (size_t)size;
+    if (id == 0x18538067u || id == 0x1F43B675u || id == 0xA0u || id == 0x1654AE6Bu || id == 0xAEu) {
+      if (depth > 6) return -1;
+      if (id == 0x1F43B675u) cluster_tc = 0;
+      if (cats_vpx__mkv_walk(p + body, end - body, k, cluster_tc, depth + 1)) return -1;
+    } else if (id == 0xE7u) {
+      uint64_t v = 0;
+      for (size_t i = body; i < end; i++) v = (v << 8) | p[i];
+      cluster_tc = (int64_t)v;
+    } else if (id == 0x86u) {
+      if (end - body >= 5 && !memcmp(p + body, "V_VP8", 5)) k->codec = 8;
+      else if (end - body >= 5 && !memcmp(p + body, "V_VP9", 5)) k->codec = 9;
+    } else if (id == 0xA3u || id == 0xA1u) {
+      size_t tl;
+      uint64_t tr;
+      if (cats_vpx__ebml_vint(p + body, end - body, &tl, &tr, 0) == 0 && end - body >= tl + 3) {
+        int16_t rel = (int16_t)(((unsigned)p[body + tl] << 8) | p[body + tl + 1]);
+        uint8_t flags = p[body + tl + 2];
+        if (!(flags & 0x06)) { /* no lacing */
+          if (cats_vpx__pkts_add(k, p + body + tl + 3, end - body - tl - 3, cluster_tc + rel)) return -1;
+        }
+      }
+    }
+    pos = end;
+  }
+  return 0;
+}
+
+static inline int cats_vpx__collect_packets(const uint8_t *src, size_t n, cats_vpx__pkts *k)
+{
+  memset(k, 0, sizeof *k);
+  k->fps_num = 30;
+  k->fps_den = 1;
+  if (n >= 32 && !memcmp(src, "DKIF", 4)) {
+    size_t hl = (size_t)src[6] | ((size_t)src[7] << 8), pos;
+    uint32_t den = (uint32_t)src[16] | ((uint32_t)src[17] << 8) | ((uint32_t)src[18] << 16) | ((uint32_t)src[19] << 24);
+    uint32_t num = (uint32_t)src[20] | ((uint32_t)src[21] << 8) | ((uint32_t)src[22] << 16) | ((uint32_t)src[23] << 24);
+    if (!memcmp(src + 8, "VP80", 4)) k->codec = 8;
+    else if (!memcmp(src + 8, "VP90", 4)) k->codec = 9;
+    else return CATS_ERR_FORMAT;
+    if (den && num) {
+      k->fps_num = den;
+      k->fps_den = num;
+    }
+    pos = hl < 32 ? 32 : hl;
+    while (pos + 12 <= n) {
+      size_t fs = (size_t)src[pos] | ((size_t)src[pos + 1] << 8) | ((size_t)src[pos + 2] << 16) | ((size_t)src[pos + 3] << 24);
+      if (fs > n - pos - 12) break;
+      if (cats_vpx__pkts_add(k, src + pos + 12, fs, 0)) return CATS_ERR_NOMEM;
+      pos += 12 + fs;
+    }
+    return k->n ? CATS_OK : CATS_ERR_DECODE;
+  }
+  if (n >= 4 && src[0] == 0x1A && src[1] == 0x45 && src[2] == 0xDF && src[3] == 0xA3) {
+    if (cats_vpx__mkv_walk(src, n, k, 0, 0)) {
+      free(k->v);
+      return CATS_ERR_DECODE;
+    }
+    if (k->codec != 8 && k->codec != 9) {
+      free(k->v);
+      return CATS_ERR_FORMAT;
+    }
+    if (k->n >= 2 && k->v[1].pts > k->v[0].pts) {
+      k->fps_num = 1000;
+      k->fps_den = (uint32_t)(k->v[1].pts - k->v[0].pts);
+    }
+    return k->n ? CATS_OK : CATS_ERR_DECODE;
+  }
+  return CATS_ERR_FORMAT;
+}
+
+static inline void cats_vpx__resample_nn(const uint8_t *s, unsigned sw, unsigned sh, uint8_t *d, unsigned dw, unsigned dh)
+{
+  for (unsigned y = 0; y < dh; y++)
+    for (unsigned x = 0; x < dw; x++)
+      memcpy(d + ((size_t)y * dw + x) * 4, s + ((size_t)(y * sh / dh) * sw + x * sw / dw) * 4, 4);
+}
+
 static inline int cats_vpx_video_decode(const uint8_t *src, size_t n, cats_video *out)
 {
-  (void)src;
-  (void)n;
-  if (out) {
-    memset(out, 0, sizeof *out);
+  cats_vpx__pkts k;
+  cats_vp8d *d8 = NULL;
+  cats_vp9d *d9 = NULL;
+  uint8_t *frames = NULL, *yuv = NULL, *tmp = NULL;
+  size_t nframes = 0, cap = 0;
+  unsigned W = 0, H = 0;
+  int rc;
+  if (out) memset(out, 0, sizeof *out);
+  if (!src || !out) return CATS_ERR_ARG;
+  rc = cats_vpx__collect_packets(src, n, &k);
+  if (rc) return rc;
+  if (k.codec == 8) d8 = cats_vp8d_create();
+  else d9 = cats_vp9d_create();
+  if (!d8 && !d9) {
+    free(k.v);
+    return CATS_ERR_NOMEM;
   }
-  return CATS_ERR_UNSUPPORTED;
+  rc = CATS_OK;
+  for (size_t i = 0; i < k.n && rc == CATS_OK; i++) {
+    unsigned w, h, cw, ch;
+    int shown = 0;
+    if (d8) {
+      if (cats_vp8d_decode(d8, k.v[i].p, k.v[i].n)) {
+        if (nframes) continue; /* tolerate a damaged tail */
+        rc = CATS_ERR_DECODE;
+        break;
+      }
+      shown = d8->show_frame;
+      w = d8->width;
+      h = d8->height;
+    } else {
+      if (cats_vp9d_decode(d9, k.v[i].p, k.v[i].n)) {
+        if (nframes) continue;
+        rc = CATS_ERR_DECODE;
+        break;
+      }
+      shown = d9->out != NULL;
+      w = shown ? (unsigned)d9->out->w : 0;
+      h = shown ? (unsigned)d9->out->h : 0;
+    }
+    if (!shown || !w || !h) continue;
+    cw = (w + 1) / 2;
+    ch = (h + 1) / 2;
+    free(yuv);
+    yuv = (uint8_t *)malloc((size_t)w * h + 2 * (size_t)cw * ch + 16);
+    if (!yuv) {
+      rc = CATS_ERR_NOMEM;
+      break;
+    }
+    for (int pl = 0; pl < 3; pl++) {
+      unsigned pw = pl ? cw : w, ph = pl ? ch : h;
+      uint8_t *dst = yuv + (pl == 0 ? 0 : pl == 1 ? (size_t)w * h : (size_t)w * h + (size_t)cw * ch);
+      for (unsigned y = 0; y < ph; y++) {
+        if (d8) memcpy(dst + (size_t)y * pw, d8->fr[0]->plane[pl] + (size_t)y * d8->fr[0]->stride[pl], pw);
+        else {
+          const cats_vp9d_frame *f = d9->out;
+          int sh = f->bd - 8;
+          for (unsigned x = 0; x < pw; x++) {
+            unsigned xx = x, yy = y;
+            dst[(size_t)y * pw + x] = (uint8_t)(f->p[pl][(size_t)yy * f->stride[pl] + xx] >> sh);
+          }
+        }
+      }
+    }
+    if (d9 && (d9->out->ssx != 1 || d9->out->ssy != 1)) {
+      /* average chroma down to 4:2:0 */
+      const cats_vp9d_frame *f = d9->out;
+      int sh = f->bd - 8;
+      for (int pl = 1; pl < 3; pl++) {
+        uint8_t *dst = yuv + (pl == 1 ? (size_t)w * h : (size_t)w * h + (size_t)cw * ch);
+        for (unsigned y = 0; y < ch; y++)
+          for (unsigned x = 0; x < cw; x++) {
+            unsigned sxs = f->ssx ? 1 : 2, sys = f->ssy ? 1 : 2, acc = 0, cnt = 0;
+            for (unsigned dy = 0; dy < sys; dy++)
+              for (unsigned dx = 0; dx < sxs; dx++) {
+                unsigned xx = f->ssx ? x : x * 2 + dx, yy = f->ssy ? y : y * 2 + dy;
+                unsigned pw = f->ssx ? cw : w, ph = f->ssy ? ch : h;
+                if (xx >= pw) xx = pw - 1;
+                if (yy >= ph) yy = ph - 1;
+                acc += f->p[pl][(size_t)yy * f->stride[pl] + xx] >> sh;
+                cnt++;
+              }
+            dst[(size_t)y * cw + x] = (uint8_t)((acc + cnt / 2) / cnt);
+          }
+      }
+    }
+    if (!W) {
+      W = w;
+      H = h;
+    }
+    if (nframes == cap) {
+      size_t nc = cap ? cap * 2 : 16;
+      uint8_t *nb = (uint8_t *)realloc(frames, nc * (size_t)W * H * 4);
+      if (!nb) {
+        rc = CATS_ERR_NOMEM;
+        break;
+      }
+      frames = nb;
+      cap = nc;
+    }
+    if (w == W && h == H) cats__planar_to_rgba(yuv, w, h, 2, 2, frames + nframes * (size_t)W * H * 4);
+    else {
+      tmp = (uint8_t *)realloc(tmp, (size_t)w * h * 4);
+      if (!tmp) {
+        rc = CATS_ERR_NOMEM;
+        break;
+      }
+      cats__planar_to_rgba(yuv, w, h, 2, 2, tmp);
+      cats_vpx__resample_nn(tmp, w, h, frames + nframes * (size_t)W * H * 4, W, H);
+    }
+    nframes++;
+  }
+  cats_vp8d_free(d8);
+  cats_vp9d_free(d9);
+  free(yuv);
+  free(tmp);
+  if (rc == CATS_OK && !nframes) rc = CATS_ERR_DECODE;
+  if (rc != CATS_OK) {
+    free(frames);
+    free(k.v);
+    return rc;
+  }
+  out->width = W;
+  out->height = H;
+  out->fps_num = k.fps_num;
+  out->fps_den = k.fps_den;
+  out->frames = nframes;
+  out->rgba = frames;
+  free(k.v);
+  return CATS_OK;
 }
 #endif /* CATS_VPX_API_V1 */
 

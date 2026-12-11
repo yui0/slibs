@@ -11,10 +11,47 @@
 #include <math.h>
 #include <string.h>
 #include "libavresample/avresample.h"
-#include "swresample_internal.h"
+#include "libswresample/swresample.h"
+
+/* Hooks implemented in swresample.c (shared, not part of the public swresample API). */
+int cats_swr_available(const struct SwrContext *s);
+int cats_swr_read(struct SwrContext *s, uint8_t **out, int count);
+int cats_swr_input_delay(const struct SwrContext *s);
+int cats_swr_set_matrix(struct SwrContext *s, const double *matrix, int stride);
+int cats_swr_set_channel_map(struct SwrContext *s, const int *map);
+void cats_swr_force_resampling(struct SwrContext *s, int force);
+int cats_swr_set_filter(struct SwrContext *s, int size, int shift, int interpolate,
+                        double cutoff, int type, int beta);
+int cats_swr_set_compensation(struct SwrContext *s, int delta, int distance);
 
 #ifdef CATS_AVRESAMPLE_ABI_52
-#include "avresample_abi52.h"
+/* Layout of AVOption and AVClass in Berry Linux's LIBAVUTIL_52. */
+enum {
+  AV52_OPT_INT = 1, AV52_OPT_INT64 = 2, AV52_OPT_DOUBLE = 3, AV52_OPT_CONST = 128,
+  AV52_OPT_AUDIO = 8
+};
+
+typedef struct {
+  const char *name, *help;
+  int offset, type;
+  union { int64_t i64; double dbl; const char *str; AVRational q; } default_val;
+  double min, max;
+  int flags;
+  const char *unit;
+} Av52Option;
+
+struct Av52OptionRanges;
+typedef struct ResampleClass {
+  const char *class_name;
+  const char *(*item_name)(void *);
+  const Av52Option *option;
+  int version, log_level_offset_offset, parent_log_context_offset;
+  void *(*child_next)(void *, void *);
+  const struct ResampleClass *(*child_class_next)(const struct ResampleClass *);
+  int category;
+  int (*get_category)(void *);
+  int (*query_ranges)(struct Av52OptionRanges **, void *, const char *, int);
+} ResampleClass;
 typedef int OptionInt;
 #else
 typedef AVClass ResampleClass;

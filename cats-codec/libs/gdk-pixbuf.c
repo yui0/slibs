@@ -14,12 +14,22 @@
 #include "cats_gif.h"
 #include "cats_png.h"
 #include "cats_webp.h"
+#include "cats_svg.h"
+#include "cats_dng.h"
+#include "cats_raw.h"
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
 
 static GdkPixbuf *cats_pixbuf_decode(const guint8 *, gsize, const char *, const char *, GError **);
-static GdkPixbufAnimation *cats_pixbuf_load_file(const char *, gboolean, GError **);
+typedef struct {
+  int width, height;
+  gboolean preserve;
+  gboolean scalable_only, applied;
+} LoadScale;
+
+static GdkPixbufAnimation *cats_pixbuf_load_file(const char *, gboolean, LoadScale *, GError **);
+static void request_scale(GdkPixbufLoader *, int, int, gpointer);
 static GdkPixbufFormat *cats_pixbuf_format_find(const char *, gboolean);
 static gboolean format_is_plugin(GdkPixbufFormat *);
 static gboolean cats_pixbuf_plugin_save(GdkPixbufFormat *, GdkPixbuf *, gchar **, gsize *,
@@ -302,16 +312,152 @@ typedef struct {
   int (*encode)(const cats_image *, const cats_options *, uint8_t **, size_t *);
 } ImageCodec;
 
+
+/* ICO / CUR: PNG payloads and BMP DIB payloads (1/4/8/24/32 bit, AND mask). */
+static unsigned ico_u16(const uint8_t *p) { return p[0] | (p[1] << 8); }
+static uint32_t ico_u32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+static int ico_decode_dib(const uint8_t *d, size_t n, cats_image *out)
+{
+  if (n < 40 || ico_u32(d) < 40 || ico_u32(d) > n) {
+    return CATS_ERR_DECODE;
+  }
+  uint32_t hdr = ico_u32(d);
+  int32_t w = (int32_t)ico_u32(d + 4), h2 = (int32_t)ico_u32(d + 8);
+  unsigned bpp = ico_u16(d + 14);
+  uint32_t comp = ico_u32(d + 16), used = ico_u32(d + 32);
+  if (w <= 0 || w > 4096 || h2 == 0 || abs(h2) > 8192 || (comp != 0 && !(comp == 3 && bpp == 32))) {
+    return CATS_ERR_DECODE;
+  }
+  gboolean top_down = h2 < 0;
+  unsigned width = w, height = (unsigned)(abs(h2) / 2);
+  if (!height || (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24 && bpp != 32)) {
+    return CATS_ERR_DECODE;
+  }
+  uint32_t ncolors = bpp <= 8 ? (used ? used : 1u << bpp) : 0;
+  if (ncolors > 256) {
+    return CATS_ERR_DECODE;
+  }
+  size_t pal = hdr + (comp == 3 ? 12 : 0), xor_off = pal + (size_t)ncolors * 4;
+  size_t xor_stride = (((size_t)width * bpp + 31) / 32) * 4, and_stride = ((width + 31) / 32) * 4;
+  size_t and_off = xor_off + xor_stride * height;
+  if (xor_off > n || and_off > n) {
+    return CATS_ERR_DECODE;
+  }
+  gboolean have_and = and_off + and_stride * height <= n;
+  uint8_t *rgba = malloc((size_t)width * height * 4);
+  if (!rgba) {
+    return CATS_ERR_NOMEM;
+  }
+  gboolean any_alpha = FALSE;
+  for (unsigned y = 0; y < height; y++) {
+    unsigned sy = top_down ? y : height - 1 - y;
+    const uint8_t *row = d + xor_off + xor_stride * sy, *mask = d + and_off + and_stride * sy;
+    uint8_t *o = rgba + (size_t)y * width * 4;
+    for (unsigned x = 0; x < width; x++, o += 4) {
+      const uint8_t *c;
+      uint8_t tmp[4];
+      if (bpp == 32) {
+        c = row + x * 4;
+      } else if (bpp == 24) {
+        tmp[0] = row[x * 3]; tmp[1] = row[x * 3 + 1]; tmp[2] = row[x * 3 + 2]; tmp[3] = 255; c = tmp;
+      } else {
+        unsigned idx = bpp == 8 ? row[x] : (row[x * bpp / 8] >> (8 - bpp - (x * bpp % 8))) & ((1u << bpp) - 1);
+        c = idx < ncolors ? d + pal + idx * 4 : (memset(tmp, 0, 4), tmp);
+      }
+      o[0] = c[2]; o[1] = c[1]; o[2] = c[0];
+      o[3] = bpp == 32 ? c[3] : 255;
+      if (bpp == 32 && c[3]) {
+        any_alpha = TRUE;
+      }
+      if (bpp != 32 && have_and && (mask[x >> 3] >> (7 - (x & 7)) & 1)) {
+        o[3] = 0;
+      }
+    }
+  }
+  if (bpp == 32 && !any_alpha) {
+    for (unsigned y = 0; y < height; y++) {
+      unsigned sy = top_down ? y : height - 1 - y;
+      const uint8_t *mask = d + and_off + and_stride * sy;
+      for (unsigned x = 0; x < width; x++) {
+        rgba[((size_t)y * width + x) * 4 + 3] = have_and && (mask[x >> 3] >> (7 - (x & 7)) & 1) ? 0 : 255;
+      }
+    }
+  }
+  out->width = width;
+  out->height = height;
+  out->rgba = rgba;
+  return CATS_OK;
+}
+
+static int cats_shared_ico_decode(const uint8_t *src, size_t n, cats_image *out)
+{
+  if (n < 6 || src[0] || src[1] || (src[2] != 1 && src[2] != 2) || src[3]) {
+    return CATS_ERR_FORMAT;
+  }
+  unsigned count = ico_u16(src + 4), best = count;
+  if (!count || n < 6 + (size_t)count * 16) {
+    return CATS_ERR_DECODE;
+  }
+  unsigned best_area = 0, best_bpp = 0;
+  for (unsigned i = 0; i < count; i++) {
+    const uint8_t *e = src + 6 + i * 16;
+    uint32_t size = ico_u32(e + 8), off = ico_u32(e + 12);
+    if (off > n || size > n - off) {
+      continue;
+    }
+    unsigned area = (e[0] ? e[0] : 256) * (e[1] ? e[1] : 256), bpp = ico_u16(e + 6);
+    if (area > best_area || (area == best_area && bpp > best_bpp)) {
+      best = i; best_area = area; best_bpp = bpp;
+    }
+  }
+  if (best == count) {
+    return CATS_ERR_DECODE;
+  }
+  const uint8_t *e = src + 6 + best * 16, *d = src + ico_u32(e + 12);
+  size_t size = ico_u32(e + 8);
+  if (size >= 8 && !memcmp(d, "\211PNG\r\n\032\n", 8)) {
+    return cats_shared_png_decode(d, size, out);
+  }
+  return ico_decode_dib(d, size, out);
+}
+
+static int cats_shared_ico_encode(const cats_image *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  if (!in || !in->rgba || !in->width || !in->height || in->width > 256 || in->height > 256) {
+    return CATS_ERR_ARG;
+  }
+  uint8_t *png;
+  size_t png_n;
+  int rc = cats_shared_png_encode(in, opt, &png, &png_n);
+  if (rc != CATS_OK) {
+    return rc;
+  }
+  uint8_t *buf = malloc(22 + png_n);
+  if (!buf) {
+    free(png);
+    return CATS_ERR_NOMEM;
+  }
+  const uint8_t head[22] = {0, 0, 1, 0, 1, 0, in->width & 255, in->height & 255, 0, 0, 1, 0, 32, 0,
+                            png_n & 255, (png_n >> 8) & 255, (png_n >> 16) & 255, (png_n >> 24) & 255, 22, 0, 0, 0};
+  memcpy(buf, head, 22);
+  memcpy(buf + 22, png, png_n);
+  free(png);
+  *out = buf;
+  *out_n = 22 + png_n;
+  return CATS_OK;
+}
+
 #define IMAGE(name) {#name, cats_shared_##name##_decode, cats_shared_##name##_encode}
 static const ImageCodec codecs[] = {
-  IMAGE(png), IMAGE(jpeg), IMAGE(gif), IMAGE(bmp), IMAGE(tiff), IMAGE(pnm),
-  IMAGE(qoi), IMAGE(webp), IMAGE(dds), IMAGE(tga), IMAGE(jpeg2000)
+  IMAGE(png), IMAGE(jpeg), IMAGE(gif), IMAGE(bmp), IMAGE(dng), IMAGE(raw), IMAGE(tiff), IMAGE(pnm),
+  IMAGE(qoi), IMAGE(webp), IMAGE(dds), IMAGE(tga), IMAGE(jpeg2000), IMAGE(ico), IMAGE(jxl), IMAGE(hdr), IMAGE(exr), IMAGE(avif), IMAGE(heic)
 };
 #undef IMAGE
 
 GdkPixbuf *gdk_pixbuf_new_from_file(const char *filename, GError **error)
 {
-  g_autoptr(GdkPixbufAnimation) animation = cats_pixbuf_load_file(filename, FALSE, error);
+  g_autoptr(GdkPixbufAnimation) animation = cats_pixbuf_load_file(filename, FALSE, NULL, error);
   GdkPixbuf *pixbuf = animation ? gdk_pixbuf_animation_get_static_image(animation) : NULL;
   return pixbuf ? g_object_ref(pixbuf) : NULL;
 }
@@ -526,6 +672,7 @@ GdkPixbuf *cats_pixbuf_decode(const guint8 *contents, gsize bytes, const char *f
     return NULL;
   }
   size_t count = (size_t)image.width * image.height;
+  if (!g_strcmp0(decoded_type, "gif")) alpha = TRUE; /* gdk-pixbuf's GIF loader always returns RGBA */
   for (size_t i = 0; i < count && !alpha; i++) {
     alpha = image.rgba[4 * i + 3] != 255;
   }
@@ -556,6 +703,16 @@ GdkPixbuf *cats_pixbuf_decode(const guint8 *contents, gsize bytes, const char *f
     read_png_metadata(p, contents, bytes);
   } else if (!g_strcmp0(decoded_type, "tiff")) {
     read_tiff_metadata(p, contents, bytes, TRUE);
+  } else if (!g_strcmp0(decoded_type, "jxl")) {
+    uint8_t *profile;
+    size_t size;
+    int xyb;
+    if (cats_shared_jxl_read_icc(contents, bytes, &profile, &size, &xyb) == CATS_OK) {
+      if (!xyb && size >= 128 && size <= MAX_PROFILE_SIZE && !memcmp(profile + 16, "RGB ", 4)) {
+        set_profile(p, profile, size);
+      }
+      cats_free(profile);
+    }
   }
   return p;
 }
@@ -583,8 +740,11 @@ GdkPixbuf *gdk_pixbuf_new_from_file_at_scale(const char *filename, int width, in
     g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION, "Invalid image dimensions");
     return NULL;
   }
-  GdkPixbuf *p = gdk_pixbuf_new_from_file(filename, error);
-  if (!p || (width == -1 && height == -1)) {
+  LoadScale scale = {.width = width, .height = height, .preserve = preserve_aspect, .scalable_only = TRUE};
+  g_autoptr(GdkPixbufAnimation) animation = cats_pixbuf_load_file(filename, FALSE, &scale, error);
+  GdkPixbuf *frame = animation ? gdk_pixbuf_animation_get_static_image(animation) : NULL;
+  GdkPixbuf *p = frame ? g_object_ref(frame) : NULL;
+  if (!p || scale.applied || (width == -1 && height == -1)) {
     return p;
   }
   if (preserve_aspect || width == -1 || height == -1) {
@@ -1051,6 +1211,13 @@ PATTERNS(pnm, {"P1", NULL, 100}, {"P2", NULL, 100}, {"P3", NULL, 100},
 PATTERNS(qoi, {"qoif", NULL, 100});
 PATTERNS(webp, {"RIFF    WEBP", "    xxxx    ", 100});
 PATTERNS(dds, {"DDS ", NULL, 100});
+PATTERNS(ico, {"  \001 ", "zz z", 100}, {"  \002 ", "zz z", 100});
+PATTERNS(jxl, {"\377\012", NULL, 100}, {"   \014JXL \015\012\207\012", "zzz         ", 100});
+PATTERNS(hdr, {"#?RADIANCE", NULL, 100}, {"#?RGBE", NULL, 100});
+PATTERNS(exr, {"v/1\001", NULL, 100});
+PATTERNS(heic, {"    ftypheic", "xxxx        ", 100}, {"    ftypheix", "xxxx        ", 100},
+         {"    ftypheim", "xxxx        ", 100}, {"    ftypheis", "xxxx        ", 100});
+PATTERNS(avif, {"    ftypavif", "xxxx        ", 100}, {"    ftypavis", "xxxx        ", 100});
 #undef PATTERNS
 
 #define BUILTIN(id, patterns, desc, mimes, exts) { \
@@ -1070,12 +1237,28 @@ static Format builtins[] = {
   BUILTIN(jpeg2000, jpeg2000, "JPEG 2000", LIST("image/jp2", "image/j2c"), LIST("jp2", "j2k", "j2c", "jpc")),
   BUILTIN(gif, gif, "GIF", LIST("image/gif"), LIST("gif")),
   BUILTIN(bmp, bmp, "BMP", LIST("image/bmp", "image/x-bmp", "image/x-MS-bmp"), LIST("bmp")),
+  { .info = {"dng", NULL, NULL, "Digital Negative RAW", LIST("image/x-adobe-dng"), LIST("dng"),
+             GDK_PIXBUF_FORMAT_THREADSAFE, FALSE, "MPL-2.0"} },
+  { .info = {"raw", NULL, NULL, "Camera RAW preview", LIST("image/x-canon-cr2", "image/x-canon-cr3", "image/x-nikon-nef", "image/x-sony-arw",
+             "image/x-olympus-orf", "image/x-panasonic-rw2", "image/x-pentax-pef", "image/x-fuji-raf", "image/x-samsung-srw", "image/x-hasselblad-3fr",
+             "image/x-raw"), LIST("cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "orf", "rw2", "raw", "pef", "raf", "srw", "3fr", "rwl", "kdc", "dcr"),
+             GDK_PIXBUF_FORMAT_THREADSAFE, FALSE, "MPL-2.0"} },
   BUILTIN(tiff, tiff, "TIFF", LIST("image/tiff"), LIST("tiff", "tif")),
   BUILTIN(pnm, pnm, "Portable anymap", LIST("image/x-portable-anymap", "image/x-portable-bitmap",
   "image/x-portable-graymap", "image/x-portable-pixmap"), LIST("pnm", "pbm", "pgm", "ppm", "pam")),
   BUILTIN(qoi, qoi, "Quite OK Image", LIST("image/qoi"), LIST("qoi")),
   BUILTIN(webp, webp, "WebP", LIST("image/webp"), LIST("webp")),
   BUILTIN(dds, dds, "DirectDraw Surface", LIST("image/x-dds"), LIST("dds")),
+  BUILTIN(ico, ico, "Windows icon", LIST("image/x-icon", "image/x-ico", "image/vnd.microsoft.icon"), LIST("ico", "cur")),
+  BUILTIN(jxl, jxl, "JPEG XL", LIST("image/jxl"), LIST("jxl")),
+  BUILTIN(hdr, hdr, "Radiance RGBE", LIST("image/vnd.radiance"), LIST("hdr", "pic")),
+  BUILTIN(exr, exr, "OpenEXR", LIST("image/aces", "image/x-exr"), LIST("exr")),
+  { .info = {"heic", heic, NULL, "HEVC Image File", LIST("image/heic", "image/heif"), LIST("heic", "heif"),
+             GDK_PIXBUF_FORMAT_THREADSAFE, FALSE, "MPL-2.0"} },
+  { .info = {"avif", avif, NULL, "AV1 Image File Format", LIST("image/avif"), LIST("avif"),
+             GDK_PIXBUF_FORMAT_THREADSAFE, FALSE, "MPL-2.0"} },
+  { .info = {"svg", NULL, NULL, "Scalable Vector Graphics", LIST("image/svg+xml"), LIST("svg", "svgz"),
+             GDK_PIXBUF_FORMAT_SCALABLE | GDK_PIXBUF_FORMAT_THREADSAFE, FALSE, "MPL-2.0"} },
   BUILTIN(tga, NULL, "Targa", LIST("image/x-tga"), LIST("tga"))
 };
 #undef BUILTIN
@@ -1421,17 +1604,45 @@ static gboolean pattern_matches(const GdkPixbufModulePattern *p, const guint8 *d
   return FALSE;
 }
 
+/* Generic HEIF major brands can advertise HEVC in the compatible brand list. */
+static gboolean is_heic_brand(const guint8 *data, gsize size)
+{
+  if (size < 16 || memcmp(data + 4, "ftyp", 4)) return FALSE;
+  guint32 length = ((guint32)data[0] << 24) | ((guint32)data[1] << 16) | ((guint32)data[2] << 8) | data[3];
+  if (length < 16) return FALSE;
+  size = MIN(size, length);
+  for (gsize i = 8; i + 4 <= size; i += i == 8 ? 8 : 4)
+    if (!memcmp(data + i, "heic", 4) || !memcmp(data + i, "heix", 4) ||
+        !memcmp(data + i, "heim", 4) || !memcmp(data + i, "heis", 4))
+      return TRUE;
+  return FALSE;
+}
+
 static GdkPixbufFormat *cats_pixbuf_format_detect(const guint8 *data, gsize size, const char *filename, gboolean final)
 {
   g_autoptr(GSList) formats = gdk_pixbuf_get_formats();
   GdkPixbufFormat *best = NULL;
   int relevance = 0;
+  if (cats_dng_detect(data, size)) {
+    GdkPixbufFormat *dng = cats_pixbuf_format_find("dng", FALSE);
+    if (dng) return dng;
+  }
+  if (cats_raw_detect(data, size)) {
+    GdkPixbufFormat *raw = cats_pixbuf_format_find("raw", FALSE);
+    if (raw) return raw;
+  }
   size = MIN(size, 4096);
   for (GSList *item = formats; item; item = item->next) {
     GdkPixbufFormat *f = item->data;
     if (gdk_pixbuf_format_is_disabled(f)) {
       continue;
     }
+    if (relevance < 100 && !f->signature && !strcmp(f->name, "svg") &&
+        cats_svg_detect(data, size)) {
+      return f;
+    }
+    if (relevance < 100 && !strcmp(f->name, "heic") && is_heic_brand(data, size))
+      return f;
     for (GdkPixbufModulePattern *p = f->signature; p && p->prefix; p++) {
       if (p->relevance > relevance && pattern_matches(p, data, size)) {
         best = f;
@@ -1979,7 +2190,7 @@ static GdkPixbufAnimation *decode_webp_animation(const guint8 *data, gsize size,
 
 GdkPixbufAnimation *gdk_pixbuf_animation_new_from_file(const char *filename, GError **error)
 {
-  return cats_pixbuf_load_file(filename, TRUE, error);
+  return cats_pixbuf_load_file(filename, TRUE, NULL, error);
 }
 G_GNUC_END_IGNORE_DEPRECATIONS
 
@@ -2165,6 +2376,96 @@ static gboolean is_apng(const guint8 *data, gsize size)
   return FALSE;
 }
 
+static gboolean is_avis(const guint8 *data, gsize size)
+{
+  if (size < 16 || memcmp(data + 4, "ftyp", 4)) {
+    return FALSE;
+  }
+  gsize end = ((gsize)data[0] << 24 | data[1] << 16 | data[2] << 8 | data[3]);
+  if (end > size) {
+    end = size;
+  }
+  for (gsize i = 8; i + 4 <= end; i += 4) {
+    if (i != 12 && !memcmp(data + i, "avis", 4)) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static int jxl_animation_frame(void *user, const cats_image *image, unsigned delay, unsigned loops)
+{
+  GdkPixbufSimpleAnim *animation = user;
+  if (image->width > G_MAXINT || image->height > G_MAXINT) return CATS_ERR_NOMEM;
+  if (!animation->width) animation->width = (int)image->width;
+  if (!animation->height) animation->height = (int)image->height;
+  if (!animation->frames->len) animation->plays = loops;
+  int out_stride = gdk_pixbuf_calculate_rowstride(GDK_COLORSPACE_RGB, TRUE, 8,
+                                                 animation->width, animation->height);
+  if (out_stride <= 0 ||
+      (guint64)out_stride * animation->height > MAX_ANIMATION_BYTES / (1u + animation->frames->len))
+    return CATS_ERR_NOMEM;
+  if (!store_animation_frame(animation, image->rgba, image->width, image->height, FALSE, (int)delay))
+    return CATS_ERR_NOMEM;
+  return CATS_OK;
+}
+
+static GdkPixbufAnimation *decode_jxl_animation(const guint8 *data, gsize size,
+                                                int width, int height, GError **error)
+{
+  g_autoptr(GdkPixbufSimpleAnim) animation = g_object_new(GDK_TYPE_PIXBUF_SIMPLE_ANIM, NULL);
+  animation->width = MAX(0, width);
+  animation->height = MAX(0, height);
+  int rc = cats_shared_jxl_anim_decode(data, size, jxl_animation_frame, animation);
+  if (rc == CATS_ERR_FORMAT) return NULL;
+  if (rc != CATS_OK) {
+    GdkPixbufError code = rc == CATS_ERR_NOMEM ? GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY :
+                          rc == CATS_ERR_UNSUPPORTED ? GDK_PIXBUF_ERROR_UNSUPPORTED_OPERATION :
+                          GDK_PIXBUF_ERROR_CORRUPT_IMAGE;
+    g_set_error_literal(error, GDK_PIXBUF_ERROR, code, "Cannot decode JPEG XL animation");
+    return NULL;
+  }
+  uint8_t *profile = NULL;
+  size_t profile_size = 0;
+  int xyb;
+  if (cats_shared_jxl_read_icc(data, size, &profile, &profile_size, &xyb) == CATS_OK &&
+      profile_size && !xyb)
+    for (guint i = 0; i < animation->frames->len; i++)
+      set_profile(frame_at(animation, i)->pixbuf, profile, profile_size);
+  free(profile);
+  return GDK_PIXBUF_ANIMATION(g_steal_pointer(&animation));
+}
+
+static GdkPixbufAnimation *decode_avif_animation(const guint8 *data, gsize size, int out_width, int out_height, GError **error)
+{
+  unsigned w = 0, h = 0, count = 0, *delays = NULL;
+  uint8_t *rgba = NULL;
+  int rc = cats_shared_avif_anim_decode(data, size, &w, &h, &count, &rgba, &delays);
+  if (rc != CATS_OK) {
+    g_set_error_literal(error, GDK_PIXBUF_ERROR, rc == CATS_ERR_NOMEM ? GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY :
+                        GDK_PIXBUF_ERROR_CORRUPT_IMAGE, "Cannot decode AVIF animation");
+    return NULL;
+  }
+  GdkPixbufSimpleAnim *a = g_object_new(GDK_TYPE_PIXBUF_SIMPLE_ANIM, NULL);
+  a->width = out_width > 0 ? out_width : (int)w;
+  a->height = out_height > 0 ? out_height : (int)h;
+  a->plays = 0;
+  for (unsigned i = 0; i < count; i++) {
+    if (!store_animation_frame(a, rgba + (gsize)i * w * h * 4, (int)w, (int)h, FALSE, delays[i] ? MAX(20, (int)delays[i]) : 100)) {
+      g_object_unref(a);
+      a = NULL;
+      break;
+    }
+  }
+  free(rgba);
+  free(delays);
+  if (!a) {
+    g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY, "Cannot store AVIF animation");
+    return NULL;
+  }
+  return GDK_PIXBUF_ANIMATION(a);
+}
+
 static gboolean is_extended_webp(const guint8 *data, gsize size)
 {
   return size >= 30 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBPVP8X", 8) &&
@@ -2335,9 +2636,50 @@ static GdkPixbufAnimation *atomic_module_load(Loader *l, GError **error)
   return animation;
 }
 
+static GdkPixbuf *load_svg(GdkPixbufLoader *loader, const guint8 *data, gsize size, GError **error)
+{
+  g_autoptr(GError) svg_error = NULL;
+  CatsSvg *svg = cats_svg_open(data, size, &svg_error);
+  GdkPixbuf *pixbuf = NULL;
+  if (svg) {
+    double natural_w, natural_h;
+    cats_svg_size(svg, &natural_w, &natural_h);
+    if (natural_w > G_MAXINT || natural_h > G_MAXINT) {
+      g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY, "SVG dimensions are too large");
+    } else {
+      int width = MAX(1, (int)ceil(natural_w)), height = MAX(1, (int)ceil(natural_h));
+      size_prepared(&width, &height, loader);
+      if (width > 0 && height > 0) {
+        guint8 *rgba = cats_svg_render(svg, width, height, &svg_error);
+        if (rgba) {
+          pixbuf = gdk_pixbuf_new_from_data(rgba, GDK_COLORSPACE_RGB, TRUE, 8,
+                                            width, height, width * 4, free_glib_pixels, NULL);
+          if (!pixbuf) g_free(rgba);
+        }
+      }
+    }
+    cats_svg_free(svg);
+  }
+  if (svg_error) {
+    int code = svg_error->code == CATS_SVG_ERROR_LIMIT ? GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY :
+               GDK_PIXBUF_ERROR_CORRUPT_IMAGE;
+    g_set_error_literal(error, GDK_PIXBUF_ERROR, code, svg_error->message);
+  }
+  return pixbuf;
+}
+
 static void finish_buffer(GdkPixbufLoader *loader, GError **error)
 {
   Loader *l = loader->priv;
+  if (l->format && !l->module && !strcmp(l->format->name, "tiff") &&
+      cats_dng_detect(l->buffer->data, l->buffer->len)) {
+    GdkPixbufFormat *dng = cats_pixbuf_format_find("dng", FALSE);
+    if (dng) l->format = dng;
+  }
+  if (l->format && !l->module && !strcmp(l->format->name, "tiff") && cats_raw_detect(l->buffer->data, l->buffer->len)) {
+    GdkPixbufFormat *raw = cats_pixbuf_format_find("raw", FALSE);
+    if (raw) l->format = raw;
+  }
   if (!l->format) {
     l->format = cats_pixbuf_format_detect(l->buffer->data, l->buffer->len, l->filename, TRUE);
     if (l->format && !append_input(loader, NULL, 0, error)) {
@@ -2362,10 +2704,20 @@ static void finish_buffer(GdkPixbufLoader *loader, GError **error)
     const char *type = l->format ? l->format->name : "";
     int width = l->requested_width > 0 ? l->requested_width : l->width;
     int height = l->requested_height > 0 ? l->requested_height : l->height;
-    if (l->sized && !l->still && !strcmp(type, "gif")) {
+    if (!strcmp(type, "svg")) {
+      pixbuf = load_svg(loader, data, size, error);
+    } else if (l->sized && !l->still && !strcmp(type, "gif")) {
       animation = cats_pixbuf_decode_gif(data, size, width, height, error);
     } else if (l->sized && !l->still && !strcmp(type, "png") && is_apng(data, size)) {
       animation = decode_apng(data, size, l->width, l->height, width, height, error);
+    } else if (!l->still && !strcmp(type, "avif") && is_avis(data, size)) {
+      animation = decode_avif_animation(data, size, l->requested_width > 0 ? l->requested_width : 0,
+                                        l->requested_height > 0 ? l->requested_height : 0, error);
+    } else if (!l->still && !strcmp(type, "jxl")) {
+      g_autoptr(GError) animation_error = NULL;
+      animation = decode_jxl_animation(data, size, l->requested_width, l->requested_height, &animation_error);
+      if (animation_error) g_propagate_error(error, g_steal_pointer(&animation_error));
+      else if (!animation) pixbuf = cats_pixbuf_decode(data, size, l->filename, type, error);
     } else if (l->sized && !strcmp(type, "webp") && is_extended_webp(data, size) && (data[20] & 2)) {
       animation = decode_webp_animation(data, size, l->width, l->height, width, height, l->still, error);
     } else {
@@ -2454,12 +2806,13 @@ static gboolean feed_stream(GdkPixbufLoader *loader, GInputStream *stream, GCanc
   return gdk_pixbuf_loader_close(loader, error);
 }
 
-GdkPixbufAnimation *cats_pixbuf_load_file(const char *filename, gboolean animation, GError **error)
+GdkPixbufAnimation *cats_pixbuf_load_file(const char *filename, gboolean animation, LoadScale *scale, GError **error)
 {
   g_autoptr(GdkPixbufLoader) loader = gdk_pixbuf_loader_new();
   Loader *l = loader->priv;
   l->filename = filename;
   l->still = !animation;
+  if (scale) g_signal_connect(loader, "size-prepared", G_CALLBACK(request_scale), scale);
   g_autofree gchar *data = NULL;
   gsize size;
   if (!g_file_get_contents(filename, &data, &size, error) ||
@@ -2467,7 +2820,11 @@ GdkPixbufAnimation *cats_pixbuf_load_file(const char *filename, gboolean animati
       !gdk_pixbuf_loader_close(loader, error)) {
     return NULL;
   }
-  return g_object_ref(l->animation);
+  if (l->invalid_size) {
+    g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION, "Scaled dimensions are too large");
+    return NULL;
+  }
+  return l->animation ? g_object_ref(l->animation) : NULL;
 }
 
 GdkPixbufAnimation *gdk_pixbuf_animation_new_from_stream(GInputStream *stream, GCancellable *cancel, GError **error)
@@ -2518,14 +2875,11 @@ GdkPixbufFormat *gdk_pixbuf_get_file_info(const gchar *filename, gint *width, gi
   return l->format;
 }
 
-typedef struct {
-  int width, height;
-  gboolean preserve;
-} LoadScale;
-
 static void request_scale(GdkPixbufLoader *loader, int width, int height, gpointer user)
 {
   LoadScale *scale = user;
+  Loader *l = loader->priv;
+  if (scale->scalable_only && (!l->format || !gdk_pixbuf_format_is_scalable(l->format))) return;
   int w = scale->width, h = scale->height;
   if (w == -1 && h == -1) {
     return;
@@ -2534,7 +2888,6 @@ static void request_scale(GdkPixbufLoader *loader, int width, int height, gpoint
     double ratio = MIN(w > 0 ? (double)w / width : G_MAXDOUBLE, h > 0 ? (double)h / height : G_MAXDOUBLE);
     double sw = round(width * ratio), sh = round(height * ratio);
     if (sw > G_MAXINT || sh > G_MAXINT) {
-      Loader *l = loader->priv;
       l->invalid_size = TRUE;
       gdk_pixbuf_loader_set_size(loader, 0, 0);
       return;
@@ -2543,6 +2896,7 @@ static void request_scale(GdkPixbufLoader *loader, int width, int height, gpoint
     h = MAX(1, (int)sh);
   }
   gdk_pixbuf_loader_set_size(loader, w, h);
+  scale->applied = TRUE;
 }
 
 GdkPixbuf *gdk_pixbuf_new_from_stream_at_scale(GInputStream *stream, gint width, gint height, gboolean preserve,
@@ -2555,7 +2909,7 @@ GdkPixbuf *gdk_pixbuf_new_from_stream_at_scale(GInputStream *stream, gint width,
   g_autoptr(GdkPixbufLoader) loader = gdk_pixbuf_loader_new();
   Loader *l = loader->priv;
   l->still = TRUE;
-  LoadScale scale = {width, height, preserve};
+  LoadScale scale = {.width = width, .height = height, .preserve = preserve};
   g_signal_connect(loader, "size-prepared", G_CALLBACK(request_scale), &scale);
   if (!feed_stream(loader, stream, cancel, error)) {
     return NULL;
@@ -2604,9 +2958,7 @@ void gdk_pixbuf_new_from_stream_at_scale_async(GInputStream *stream, gint width,
 {
   g_autoptr(GTask) task = g_task_new(stream, cancel, callback, user);
   LoadScale *scale = g_new(LoadScale, 1);
-  *scale = (LoadScale) {
-    width, height, preserve
-  };
+  *scale = (LoadScale){.width = width, .height = height, .preserve = preserve};
   g_task_set_task_data(task, scale, g_free);
   g_task_run_in_thread(task, load_worker);
 }
@@ -3229,37 +3581,56 @@ gpointer gdk_pixdata_from_pixbuf(GdkPixdata *p, const GdkPixbuf *pixbuf, gboolea
                              (channels == 4 ? GDK_PIXDATA_COLOR_TYPE_RGBA : GDK_PIXDATA_COLOR_TYPE_RGB),
                              stride, width, height, (guint8 *)src
   };
+  if (!rle && stride != width * channels) {
+    /* the stored image has no row padding */
+    gsize packed_size = (gsize)width * channels * height;
+    guint8 *copy = g_malloc(packed_size ? packed_size : 1);
+    for (guint y = 0; y < height; y++)
+      memcpy(copy + (gsize)y * width * channels, src + (gsize)y * stride, (gsize)width * channels);
+    p->length = packed_size + GDK_PIXDATA_HEADER_LENGTH;
+    p->rowstride = width * channels;
+    p->pixel_data = copy;
+    return copy;
+  }
   if (!rle || size > (G_MAXINT32 - GDK_PIXDATA_HEADER_LENGTH) / 2) {
     return NULL;
   }
+  /* Runs are counted over the whole image as one pixel sequence, as the GdkPixbuf encoder does. */
   GByteArray *encoded = g_byte_array_new();
-  for (guint y = 0; y < height; y++) {
-    const guint8 *row = src + (gsize)y * stride;
-    for (guint x = 0; x < width;) {
-      guint count = 1;
-      const guint8 *first = row + (gsize)x * channels;
-      while (count < 127 && x + count < width && !memcmp(first, first + count * channels, channels)) {
+  const gsize total = (gsize)width * height;
+  guint8 *packed = NULL;
+  const guint8 *flat = src;
+  if (stride != width * channels) {
+    packed = g_malloc(total * channels + 1);
+    for (guint y = 0; y < height; y++)
+      memcpy(packed + (gsize)y * width * channels, src + (gsize)y * stride, (gsize)width * channels);
+    flat = packed;
+  }
+  for (gsize x = 0; x < total;) {
+    guint count = 1;
+    const guint8 *first = flat + x * channels;
+    while (count < 127 && x + count < total && !memcmp(first, first + (gsize)count * channels, channels)) {
+      count++;
+    }
+    if (count > 1) {
+      guint8 control = count | 128;
+      g_byte_array_append(encoded, &control, 1);
+      g_byte_array_append(encoded, first, channels);
+    } else {
+      while (count < 127 && x + count < total) {
+        const guint8 *next = first + (gsize)count * channels;
+        if (x + count + 1 < total && !memcmp(next, next + channels, channels)) {
+          break;
+        }
         count++;
       }
-      if (count > 1) {
-        guint8 control = count | 128;
-        g_byte_array_append(encoded, &control, 1);
-        g_byte_array_append(encoded, first, channels);
-      } else {
-        while (count < 127 && x + count < width) {
-          const guint8 *next = first + count * channels;
-          if (x + count + 1 < width && !memcmp(next, next + channels, channels)) {
-            break;
-          }
-          count++;
-        }
-        guint8 control = count;
-        g_byte_array_append(encoded, &control, 1);
-        g_byte_array_append(encoded, first, count * channels);
-      }
-      x += count;
+      guint8 control = count;
+      g_byte_array_append(encoded, &control, 1);
+      g_byte_array_append(encoded, first, (gsize)count * channels);
     }
+    x += count;
   }
+  g_free(packed);
   p->length = encoded->len + GDK_PIXDATA_HEADER_LENGTH;
   p->pixdata_type = (p->pixdata_type & ~GDK_PIXDATA_ENCODING_MASK) | GDK_PIXDATA_ENCODING_RLE;
   p->rowstride = width * channels;

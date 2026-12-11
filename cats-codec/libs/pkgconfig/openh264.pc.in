@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: OpenH264
+Description: CATS H.264 codec with OpenH264 API
+Version: 2.6.0
+Libs: -L${libdir} -lopenh264
+Cflags: -I${includedir}

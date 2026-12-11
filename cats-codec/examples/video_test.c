@@ -112,7 +112,7 @@ static void test_errors(void)
   CHECK(cats_y4m_video_decode(junk, sizeof junk, &v) == CATS_ERR_FORMAT, "y4m rejects junk");
   CHECK(cats_huffyuv_video_decode(junk, sizeof junk, &v) == CATS_ERR_FORMAT, "huffyuv rejects junk");
   CHECK(cats_utvideo_video_decode(junk, sizeof junk, &v) == CATS_ERR_FORMAT, "utvideo rejects junk");
-  CHECK(cats_vpx_video_decode(junk, sizeof junk, &v) == CATS_ERR_UNSUPPORTED, "vpx decode is unsupported");
+  CHECK(cats_vpx_video_decode(junk, sizeof junk, &v) != CATS_OK, "vpx decode rejects junk");
   CHECK(cats_h264_video_decode(junk, sizeof junk, &v) == CATS_ERR_FORMAT, "h264 rejects junk");
   CHECK(cats_qtrle_video_decode(junk, sizeof junk, &v) == CATS_ERR_FORMAT, "qtrle rejects junk");
   CHECK(cats_y4m_video_encode(NULL, NULL, &out, &n) == CATS_ERR_ARG, "null input is ARG");
@@ -132,7 +132,14 @@ int main(void)
   test_video("utvideo", cats_utvideo_video_decode, cats_utvideo_video_encode, 1, 0);
   test_video("utvideo+a", cats_utvideo_video_decode, cats_utvideo_video_encode, 1, 1);
   if (cats_vpx_video_encode(&a, NULL, &buf, &n) == CATS_OK && n > 32 && !memcmp(buf, "DKIF", 4)) {
-    printf("video vpx      ok (%zu bytes, IVF)\n", n);
+    cats_video b = {0};
+    int rc = cats_vpx_video_decode(buf, n, &b);
+    if (rc == CATS_OK && b.width == a.width && b.height == a.height && b.frames == a.frames) printf("video vpx      ok (%zu bytes, IVF, decoded %zu frames)\n", n, b.frames);
+    else {
+      printf("FAIL: vpx decode rc=%d %ux%u x%zu\n", rc, b.width, b.height, b.frames);
+      failed++;
+    }
+    cats_video_free(&b);
   } else {
     printf("FAIL: vpx encode\n");
     failed++;

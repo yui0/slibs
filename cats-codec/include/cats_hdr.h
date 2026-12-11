@@ -14,8 +14,8 @@
  * No exposure/primaries adjustment. XYZE is not supported.
  *
  * Basic usage:
- *	// cats_hdr.h has no encoder/decoder behind the common API yet;
- *	// cats_hdr_image_decode/encode return CATS_ERR_UNSUPPORTED. Use the native API below.
+ *	// Native float API below; the common API tone-maps to 8-bit sRGB:
+ *	// cats_hdr_image_decode/encode handle Radiance RGBE; cats_exr_image_decode/encode handle OpenEXR (8-bit sRGB tone mapping).
  *
  * Same API in every cats_*.h image codec (CATS_OK = 0, errors are CATS_ERR_* < 0):
  *	int cats_hdr_image_decode(const uint8_t *src, size_t n, cats_image *out);
@@ -3861,23 +3861,174 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 #ifndef CATS_HDR_API_V1
 #define CATS_HDR_API_V1
 
+/* Float (HDR) pictures are mapped to 8-bit sRGB: clamp to [0,1], apply the sRGB transfer function. */
+static inline uint8_t cats_hdr__to8(float v)
+{
+  if (!(v > 0.0f)) {
+    return 0;
+  }
+  if (v >= 1.0f) {
+    return 255;
+  }
+  v = v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+  return (uint8_t)(v * 255.0f + 0.5f);
+}
+
+static inline float cats_hdr__from8(uint8_t b)
+{
+  float v = (float)b / 255.0f;
+  return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
+}
+
+static inline float cats_exr__sample(const uint8_t *p, unsigned type)
+{
+  if (type == 1) {
+    return (float)cats_exr__half_double1715((uint16_t)(p[0] | (p[1] << 8)));
+  }
+  uint32_t u = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+  if (type == 2) {
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+  }
+  return (float)u / 4294967295.0f;
+}
+
 static inline int cats_hdr_image_decode(const uint8_t *src, size_t n, cats_image *out)
 {
-  (void)src;
-  (void)n;
   if (out) {
     memset(out, 0, sizeof *out);
   }
-  return CATS_ERR_UNSUPPORTED;
+  if (!src || !out || n < 10 || memcmp(src, "#?", 2)) {
+    return CATS_ERR_FORMAT;
+  }
+  float *rgb = NULL;
+  unsigned w = 0, h = 0;
+  if (cats_hdr_decode(src, n, (size_t)1 << 28, &rgb, &w, &h) || !rgb) {
+    return CATS_ERR_DECODE;
+  }
+  uint8_t *px = (uint8_t *)malloc((size_t)w * h * 4);
+  if (!px) {
+    free(rgb);
+    return CATS_ERR_NOMEM;
+  }
+  for (size_t i = 0; i < (size_t)w * h; i++) {
+    for (int k = 0; k < 3; k++) {
+      px[i * 4 + k] = cats_hdr__to8(rgb[i * 3 + k]);
+    }
+    px[i * 4 + 3] = 255;
+  }
+  free(rgb);
+  out->width = w;
+  out->height = h;
+  out->rgba = px;
+  return CATS_OK;
 }
 
 static inline int cats_hdr_image_encode(const cats_image *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
-  (void)in;
   (void)opt;
-  (void)out;
-  (void)out_n;
-  return CATS_ERR_UNSUPPORTED;
+  if (!in || !in->rgba || !in->width || !in->height || !out || !out_n) {
+    return CATS_ERR_ARG;
+  }
+  size_t count = (size_t)in->width * in->height;
+  float *rgb = (float *)malloc(count * 3 * sizeof(float));
+  if (!rgb) {
+    return CATS_ERR_NOMEM;
+  }
+  for (size_t i = 0; i < count; i++) {
+    for (int k = 0; k < 3; k++) {
+      rgb[i * 3 + k] = cats_hdr__from8(in->rgba[i * 4 + k]);
+    }
+  }
+  int rc = cats_hdr_encode(rgb, count * 3, in->width, in->height, (size_t)in->width * 3, out, out_n);
+  free(rgb);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
+}
+
+/* OpenEXR: R, G, B (and A) or a single Y channel of any pixel type; scanline or tiled, one level. */
+static inline int cats_exr_image_decode(const uint8_t *src, size_t n, cats_image *out)
+{
+  if (out) {
+    memset(out, 0, sizeof *out);
+  }
+  if (!src || !out || n < 8 || src[0] != 0x76 || src[1] != 0x2f || src[2] != 0x31 || src[3] != 0x01) {
+    return CATS_ERR_FORMAT;
+  }
+  cats_exr_layout_v1714 lay;
+  uint8_t *raw = NULL;
+  size_t rn = 0;
+  if (cats_exr_decode_layout_v1714(src, n, (size_t)1 << 28, &lay, &raw, &rn) || !raw) {
+    return CATS_ERR_DECODE;
+  }
+  int off[5] = {-1, -1, -1, -1, -1}; /* R G B A Y */
+  unsigned ty[5] = {0};
+  size_t pos = 0;
+  for (unsigned i = 0; i < lay.channels; i++) {
+    const char *nm = lay.channel[i].name;
+    const char *base = strrchr(nm, '.');
+    base = base ? base + 1 : nm; /* layer.R */
+    int k = !strcmp(base, "R") ? 0 : !strcmp(base, "G") ? 1 : !strcmp(base, "B") ? 2 : !strcmp(base, "A") ? 3 : !strcmp(base, "Y") ? 4 : -1;
+    if (k >= 0 && off[k] < 0) {
+      off[k] = (int)pos;
+      ty[k] = lay.channel[i].type;
+    }
+    pos += lay.channel[i].type == 1 ? 2u : 4u;
+  }
+  size_t stride = pos;
+  if (!((off[0] >= 0 && off[1] >= 0 && off[2] >= 0) || off[4] >= 0)) {
+    free(raw);
+    return CATS_ERR_UNSUPPORTED;
+  }
+  uint8_t *px = (uint8_t *)malloc((size_t)lay.width * lay.height * 4);
+  if (!px) {
+    free(raw);
+    return CATS_ERR_NOMEM;
+  }
+  for (size_t i = 0; i < (size_t)lay.width * lay.height; i++) {
+    const uint8_t *p = raw + i * stride;
+    float c[3];
+    if (off[0] >= 0 && off[1] >= 0 && off[2] >= 0) {
+      for (int k = 0; k < 3; k++) {
+        c[k] = cats_exr__sample(p + off[k], ty[k]);
+      }
+    } else {
+      c[0] = c[1] = c[2] = cats_exr__sample(p + off[4], ty[4]);
+    }
+    for (int k = 0; k < 3; k++) {
+      px[i * 4 + k] = cats_hdr__to8(c[k]);
+    }
+    float a = off[3] >= 0 ? cats_exr__sample(p + off[3], ty[3]) : 1.0f;
+    px[i * 4 + 3] = a <= 0.0f ? 0 : a >= 1.0f ? 255 : (uint8_t)(a * 255.0f + 0.5f);
+  }
+  free(raw);
+  out->width = lay.width;
+  out->height = lay.height;
+  out->rgba = px;
+  return CATS_OK;
+}
+
+static inline int cats_exr_image_encode(const cats_image *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  (void)opt;
+  if (!in || !in->rgba || !in->width || !in->height || !out || !out_n) {
+    return CATS_ERR_ARG;
+  }
+  size_t count = (size_t)in->width * in->height;
+  float *f = (float *)malloc(count * 4 * sizeof(float));
+  if (!f) {
+    return CATS_ERR_NOMEM;
+  }
+  for (size_t i = 0; i < count; i++) {
+    for (int k = 0; k < 3; k++) {
+      f[i * 4 + k] = cats_hdr__from8(in->rgba[i * 4 + k]);
+    }
+    f[i * 4 + 3] = (float)in->rgba[i * 4 + 3] / 255.0f;
+  }
+  cats_exr_config_v1710 c = {in->width, in->height, 4, 2, 3};
+  int rc = cats_exr_encode_v1710((const uint8_t *)f, count * 16, &c, out, out_n);
+  free(f);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 #endif /* CATS_HDR_API_V1 */
 

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=LMPlayer
+GenericName=Media Player
+GenericName[ja]=メディアプレーヤー
+Comment=Lightweight media player (cats-codec decoders, luna-ui front end)
+Comment[ja]=cats-codec デコーダと luna-ui による軽量メディアプレーヤー
+Exec=lmplayer %F
+Icon=multimedia-player
+Terminal=false
+Categories=AudioVideo;Audio;Video;Player;
+MimeType=audio/flac;audio/x-flac;audio/mpeg;audio/x-wav;audio/wav;audio/ogg;audio/aac;audio/mp4;audio/x-m4a;audio/ac3;audio/x-wavpack;audio/x-tta;video/x-yuv4mpeg;image/png;image/jpeg;image/gif;image/bmp;image/webp;video/mp4;video/x-matroska;video/webm;video/avi;video/x-msvideo;video/quicktime;video/mpeg;video/x-flv;video/x-ms-wmv;video/ogg;video/3gpp;video/mp2t;video/mp4v-es;
+Keywords=player;audio;video;music;
