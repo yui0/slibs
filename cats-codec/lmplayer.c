@@ -17,7 +17,9 @@
  *
  * Usage: lmplayer [files...]     (files can also be dropped on the window)
  * Keys:  Space play/pause  Left/Right seek 5s  Up/Down volume  N/P next/prev
- *        L loop  F fullscreen  Q/Esc quit
+ *        L loop  F fullscreen (Esc leaves it)  M mute  Q/Esc quit
+ * Right click: context menu.
+ * Sound button: volume, mute and output device (LMPLAYER_ALSA_DEVICE sets the initial one).
  */
 
 #define _GNU_SOURCE
@@ -38,6 +40,16 @@
 #include "libcats/codec.h"
 #include "cats_aac.h"  /* cats_m4s_audio: streaming m4a/mp4 AAC */
 #include "cats_avc.h"  /* cats_m4s_video: streaming mp4 AVC */
+#include "cats_vorbis.h" /* cats_mkva: streaming Vorbis in webm/mkv */
+#include "cats_vpx.h"  /* cats_vpxs: streaming webm/ivf VP8/VP9 */
+#include "cats_av1s.h" /* cats_av1s: streaming mp4/webm/ivf AV1 */
+#include "cats_hevcs.h" /* cats_hevcs: streaming mp4/mkv/ts/annexb HEVC (I/P/B) */
+#include "cats_mkv.h"  /* Matroska + FLV demux (H.264 + AAC) */
+#include "cats_ts.h"   /* MPEG-2 transport stream demux (H.264 + ADTS AAC) */
+#include "cats_gif.h"  /* animated GIF -> video frames */
+#include "cats_avi.h"  /* cats_avis: AVI demux + MS-MPEG4 v3 (DivX 3) video, mp3 / ac3 / pcm audio */
+#define XA_WITH_OPUS   /* native CELT/SILK decoder: Ogg Opus streams packet by packet */
+#include "lmstream.h" /* xa_*: incremental wav / flac / mp3 / adts / ogg opus */
 #include "alsa.h"   /* slibs/alsa.h: AUDIO_init / AUDIO_play / AUDIO_close */
 
 #define LUNA_UI_IMPLEMENTATION
@@ -109,10 +121,69 @@ static int decode_any(MediaKind kind, const uint8_t *data, size_t size, const ch
   return -1;
 }
 
+/* ---- animated GIF as an in-memory video ----
+ * Frames are composed on a canvas by cats_gif; the per-frame delays (1/100 s) are put on a fixed frame rate by
+ * repeating frames to the greatest common delay (a 0/1 cs delay counts as 10 cs, as browsers do). */
+typedef struct { uint8_t *rgba; size_t n, cap, fb; uint16_t *delay; } GifAcc;
+
+static int gif_frame_cb(void *user, const cats_gif_info_v1751 *info, const cats_gif_frame_v1751 *f, const uint8_t *canvas, size_t bytes)
+{
+  GifAcc *a = user;
+  (void)info;
+  if (a->n == a->cap) {
+    size_t nc = a->cap ? a->cap * 2 : 64;
+    uint8_t *nr = realloc(a->rgba, nc * bytes);
+    uint16_t *nd = realloc(a->delay, nc * sizeof *nd);
+    if (nr) a->rgba = nr;
+    if (nd) a->delay = nd;
+    if (!nr || !nd) return -1;
+    a->cap = nc;
+  }
+  memcpy(a->rgba + a->n * bytes, canvas, bytes);
+  a->delay[a->n] = f->delay_centiseconds < 2 ? 10 : f->delay_centiseconds;
+  a->fb = bytes;
+  a->n++;
+  return 0;
+}
+
+static unsigned gcd_u(unsigned a, unsigned b) { while (b) { unsigned t = a % b; a = b; b = t; } return a; }
+
+static int gif_video(const uint8_t *data, size_t size, cats_video *out)
+{
+  GifAcc a = {0};
+  cats_gif_info_v1751 info;
+  if (size < 14 || memcmp(data, "GIF8", 4)) return -1;
+  memset(&info, 0, sizeof info);
+  int rc = cats_gif_decode_rgba_animation_v1751(data, size, 0, 0, gif_frame_cb, &a, &info);
+  if (rc < 0 || a.n < 2 || !a.fb) { free(a.rgba); free(a.delay); return -1; }
+  unsigned tick = 0;
+  for (size_t i = 0; i < a.n; ++i) tick = gcd_u(tick, a.delay[i]);
+  if (!tick) tick = 10;
+  size_t total = 0;
+  for (size_t i = 0; i < a.n; ++i) total += a.delay[i] / tick;
+  if (total != a.n) {                                    /* variable delays: repeat frames */
+    if (total > 200000 || total * a.fb > ((size_t)1 << 31)) { free(a.rgba); free(a.delay); return -1; }
+    uint8_t *e = malloc(total * a.fb);
+    if (!e) { free(a.rgba); free(a.delay); return -1; }
+    size_t k = 0;
+    for (size_t i = 0; i < a.n; ++i)
+      for (unsigned r = 0; r < a.delay[i] / tick; ++r) memcpy(e + k++ * a.fb, a.rgba + i * a.fb, a.fb);
+    free(a.rgba);
+    a.rgba = e;
+  }
+  free(a.delay);
+  out->width = info.width; out->height = info.height;
+  out->fps_num = 100; out->fps_den = tick;
+  out->frames = total;
+  out->rgba = a.rgba;
+  return 0;
+}
+
 /* ------------------------------------------------------------------ state */
 
 #define MAX_LIST 256
 #define PCM_CHUNK 1024
+#define VB_N 12   /* video decode-ahead frames (~400 ms at 30 fps): absorbs slow IDR / heavy frames */
 
 typedef struct {
   /* media (owned by main thread; audio fields read by the audio thread under lock) */
@@ -149,6 +220,13 @@ typedef struct {
   /* streaming (mp4/m4a): decoded incrementally by two worker threads */
   cats_m4s_audio *sa;
   cats_m4s_video *sv;
+  cats_mkva *wa;                   /* webm/mkv Vorbis audio, alternative to sa */
+  cats_vpxs *wv;                   /* webm/ivf video (VP8/VP9), alternative to sv */
+  cats_av1s *av;                   /* mp4/webm/ivf AV1, alternative to sv */
+  cats_hevcs *hv;                  /* HEVC (mp4/mkv/ts/annexb), alternative to sv */
+  cats_avis *iv;                   /* avi (MS-MPEG4 v3), alternative to sv */
+  XA *xa;                          /* wav/flac/mp3/adts audio, alternative to sa/wa */
+  uint8_t *abuf;                   /* avi: concatenated audio stream that xa reads from */
   const uint8_t *map;
   size_t map_n;
   int astream, vstream, srun;
@@ -159,11 +237,15 @@ typedef struct {
   uint64_t ring_w, sgen;
   pthread_mutex_t vlock;
   pthread_cond_t vcond;
-  uint8_t *vb[2];
-  int vri, vwi, v_have;
-  int64_t vreq, vdone, vready;
+  uint8_t *vb[VB_N];                /* decode-ahead ring: slot = frame % VB_N */
+  int64_t vidx[VB_N];               /* frame held by each slot, -1 empty */
+  int v_have;
+  int64_t vreq, vnext;
 
   /* ui */
+  int e_ctx, ctx_shown, ctx_act[24], ctx_n;
+  int fullscreen, snd_shown, e_snd, e_vpct, e_sndlist, e_controls, e_statusbar, e_side, e_sound;
+  char dev[128];                   /* ALSA output PCM name, or "off" */
   int muted, list_shown, e_mute, e_lst, e_stage, e_screen, e_seek, e_fill, e_vol, e_volfill, e_title, e_time, e_list, e_play, e_loop, e_status;
   int shown_frame;                 /* video frame index shown, -1 none */
   int tex_w, tex_h;
@@ -279,7 +361,7 @@ static void *adec_thread(void *arg)
     pthread_mutex_lock(&p->lock);
     if (dgen != p->sgen) {            /* seek / resync requested */
       dgen = p->sgen;
-      cats_m4s_audio_seek(p->sa, p->ring_w);
+      if (p->xa) xa_seek(p->xa, p->ring_w); else if (p->wa) cats_mkva_seek(p->wa, p->ring_w); else cats_m4s_audio_seek(p->sa, p->ring_w);
       eof = 0;
     }
     uint64_t rpos = p->wpos < 0 ? 0 : (uint64_t)p->wpos;
@@ -291,7 +373,7 @@ static void *adec_thread(void *arg)
       nanosleep(&ts, NULL);
       continue;
     }
-    size_t got = cats_m4s_audio_read(p->sa, tmp, 1024);
+    size_t got = p->xa ? xa_read(p->xa, tmp, 1024) : p->wa ? cats_mkva_read(p->wa, tmp, 1024) : cats_m4s_audio_read(p->sa, tmp, 1024);
     pthread_mutex_lock(&p->lock);
     if (dgen == p->sgen) {
       if (!got) eof = 1;
@@ -305,13 +387,16 @@ static void *adec_thread(void *arg)
   return NULL;
 }
 
-/* Video decoder: always works toward the frame the UI asked for; late frames are skipped. */
+/* Video decoder: runs up to VB_N-1 frames ahead of the frame the UI asked for, so that occasional slow
+ * frames (IDR, heavy B-frames) do not stall the picture. If it falls behind, it jumps to the requested frame. */
 static void *vdec_thread(void *arg)
 {
   Player *p = arg;
   pthread_mutex_lock(&p->vlock);
   while (p->srun) {
-    if (p->vreq < 0 || p->vreq == p->vdone) {
+    int64_t req = p->vreq;
+    if (req >= 0 && (p->vnext < req || p->vnext > req + VB_N)) p->vnext = req;   /* late, or seeked back */
+    if (req < 0 || p->vnext >= req + VB_N) {                      /* ring full: wait for the UI to advance */
       struct timespec ts;
       clock_gettime(CLOCK_REALTIME, &ts);
       ts.tv_nsec += 30 * 1000 * 1000;
@@ -319,13 +404,16 @@ static void *vdec_thread(void *arg)
       pthread_cond_timedwait(&p->vcond, &p->vlock, &ts);
       continue;
     }
-    int64_t t = p->vreq;
-    uint8_t *dst = p->vb[p->vwi];
+    int64_t t = p->vnext;
+    unsigned slot = (unsigned)(t % VB_N);
+    if (p->vidx[slot] == t) { p->vnext = t + 1; continue; }   /* already decoded */
+    uint8_t *dst = p->vb[slot];
+    p->vidx[slot] = -1;
     pthread_mutex_unlock(&p->vlock);
-    int rc = cats_m4s_video_get(p->sv, (uint64_t)t, dst);
+    int rc = p->iv ? cats_avis_get(p->iv, (uint64_t)t, dst) : p->hv ? cats_hevcs_get(p->hv, (uint64_t)t, dst) : p->av ? cats_av1s_get(p->av, (uint64_t)t, dst) : p->wv ? cats_vpxs_get(p->wv, (uint64_t)t, dst) : cats_m4s_video_get(p->sv, (uint64_t)t, dst);
     pthread_mutex_lock(&p->vlock);
-    p->vdone = t;
-    if (!rc) { p->vri = p->vwi; p->vwi ^= 1; p->vready = t; }
+    if (!rc) p->vidx[slot] = t;
+    p->vnext = t + 1;
   }
   pthread_mutex_unlock(&p->vlock);
   return NULL;
@@ -334,17 +422,24 @@ static void *vdec_thread(void *arg)
 static void stream_stop(void)
 {
   Player *p = &P;
-  if (!p->sa && !p->sv) return;
+  if (!p->sa && !p->wa && !p->sv && !p->wv && !p->av && !p->hv && !p->iv && !p->xa) return;
   p->srun = 0;
   pthread_cond_broadcast(&p->vcond);
   if (p->athr_on) pthread_join(p->athr, NULL);
   if (p->vthr_on) pthread_join(p->vthr, NULL);
   p->athr_on = p->vthr_on = 0;
   cats_m4s_audio_close(p->sa);
+  cats_mkva_close(p->wa);
   cats_m4s_video_close(p->sv);
-  p->sa = NULL; p->sv = NULL;
+  cats_vpxs_close(p->wv);
+  cats_av1s_close(p->av);
+  cats_hevcs_close(p->hv);
+  cats_avis_close(p->iv);
+  xa_close(p->xa);
+  free(p->abuf);
+  p->sa = NULL; p->wa = NULL; p->sv = NULL; p->wv = NULL; p->av = NULL; p->hv = NULL; p->iv = NULL; p->xa = NULL; p->abuf = NULL;
   free(p->ring); p->ring = NULL;
-  free(p->vb[0]); free(p->vb[1]); p->vb[0] = p->vb[1] = NULL;
+  for (int i = 0; i < VB_N; ++i) { free(p->vb[i]); p->vb[i] = NULL; }
   if (p->map) munmap((void *)p->map, p->map_n);
   p->map = NULL;
   p->astream = p->vstream = 0;
@@ -364,10 +459,10 @@ static int audio_open(void)
 {
   Player *p = &P;
   audio_close();
-  if (!p->has_audio || p->audio.channels == 0 || p->audio.channels > 8) return -1;
+  if (!p->has_audio || p->audio.channels == 0 || p->audio.channels > 8 || !strcmp(p->dev, "off")) return -1;
   AUDIO a;
   memset(&a, 0, sizeof a);
-  if (AUDIO_init(&a, "default", p->audio.sample_rate, (int)p->audio.channels, PCM_CHUNK, 1, 0)) return -1;
+  if (AUDIO_init(&a, p->dev, p->audio.sample_rate, (int)p->audio.channels, PCM_CHUNK, 1, 0)) return -1;
   pthread_mutex_lock(&p->lock);
   p->out = a;
   p->rate = a.freq;
@@ -477,18 +572,34 @@ typedef struct {
   char *path;
   Media a, v, i;
   int ha, hv, hi, readfail;
+  /* streaming sources opened on the worker (opening walks the whole container: slow on a cold disk cache) */
+  int stream;
+  cats_m4s_audio *sa;
+  cats_m4s_video *sv;
+  cats_mkva *wa;
+  cats_vpxs *wv;
+  cats_av1s *av;
+  cats_hevcs *hs;
+  cats_avis *iv;
+  uint8_t *abuf;
+  XA *xa;
+  const uint8_t *map;
+  size_t map_n;
 } Loader;
 static Loader L = {.pending = -1};
+
+static int stream_probe(Loader *l);
 
 static void *load_thread(void *arg)
 {
   Loader *l = arg;
   size_t size;
+  if (stream_probe(l)) { atomic_store(&l->done, 1); return NULL; }
   uint8_t *data = lm_read_file(l->path, &size);
   if (!data) l->readfail = 1;
   else {
     l->ha = !decode_any(MEDIA_audio, data, size, l->path, &l->a);
-    l->hv = !decode_any(MEDIA_video, data, size, l->path, &l->v);
+    l->hv = !gif_video(data, size, &l->v.video) || !decode_any(MEDIA_video, data, size, l->path, &l->v);
     if (!l->hv) l->hi = !decode_any(MEDIA_image, data, size, l->path, &l->i);
     free(data);
   }
@@ -497,6 +608,8 @@ static void *load_thread(void *arg)
 }
 
 static void begin_playback(int idx);
+static void stream_discard(Loader *l);
+static void stream_install(Loader *l);
 
 static void load_finish(void)
 {
@@ -511,11 +624,13 @@ static void load_finish(void)
     if (l->ha) cats_audio_free(&l->a.audio);
     if (l->hv) cats_video_free(&l->v.video);
     if (l->hi) cats_image_free(&l->i.image);
+    stream_discard(l);
     int n = l->pending;
     l->pending = -1;
     load_index(n);
     return;
   }
+  if (l->stream) { stream_install(l); begin_playback(idx); return; }
   if (l->readfail) { set_status("Cannot read file"); refresh_list(); return; }
   if (l->ha) { p->audio = l->a.audio; p->has_audio = 1; }
   if (l->hv) { p->video = l->v.video; p->has_video = 1; }
@@ -536,7 +651,7 @@ static void begin_playback(int idx)
   double dv = p->has_video ? p->video.frames / video_fps() : 0;
   p->duration = da > dv ? da : dv;
   p->noaudio = 0;
-  if (p->has_audio && audio_open() < 0) { p->noaudio = 1; set_status("Audio device unavailable"); }
+  if (p->has_audio && audio_open() < 0) { p->noaudio = 1; set_status(strcmp(p->dev, "off") ? "Audio device unavailable" : "Sound output off"); }
   else {
     char s[256];
     if (p->has_video) snprintf(s, sizeof s, "%ux%u  %.2f fps%s", p->video.width, p->video.height, video_fps(),
@@ -554,23 +669,127 @@ static void begin_playback(int idx)
   refresh_list();
 }
 
-/* mp4/m4a: map the file and decode incrementally. Returns 1 when streaming was set up. */
-static int stream_open(int idx)
+/* mp4/m4a/webm/mkv: map the file and open the incremental decoders (worker thread; touches no Player state).
+ * Returns 1 when streaming was set up. */
+static int stream_probe(Loader *l)
 {
-  Player *p = &P;
-  int fd = open(p->list[idx], O_RDONLY);
+  int fd = open(l->path, O_RDONLY);
   if (fd < 0) return 0;
   struct stat st;
   if (fstat(fd, &st) || st.st_size < 16) { close(fd); return 0; }
   void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
   close(fd);
   if (m == MAP_FAILED) return 0;
-  cats_m4s_audio *sa = cats_m4s_audio_open(m, (size_t)st.st_size);
-  cats_m4s_video *sv = cats_m4s_video_open(m, (size_t)st.st_size);
-  if (!sa && !sv) { munmap(m, (size_t)st.st_size); return 0; }
-  p->map = m;
-  p->map_n = (size_t)st.st_size;
+  madvise(m, (size_t)st.st_size, MADV_WILLNEED);     /* the container walk reads the whole file: start readahead */
+  if (st.st_size > 12 && !memcmp(m, "RIFF", 4) && !memcmp((const char *)m + 8, "AVI ", 4)) {
+    l->iv = cats_avis_open(m, (size_t)st.st_size);
+    if (l->iv) {                                 /* audio: the whole mp3 / ac3 / pcm elementary stream, indexed by xa */
+      size_t an = 0;
+      int af = 0;
+      l->abuf = cats_avis_audio(l->iv, &an, &af);   /* (af: 'm' mp3, 'a' ac3, 'w' pcm) */
+      if (l->abuf) { l->xa = xa_open(l->abuf, an); if (!l->xa) { free(l->abuf); l->abuf = NULL; } }
+      madvise(m, (size_t)st.st_size, MADV_NORMAL);
+      l->map = m;
+      l->map_n = (size_t)st.st_size;
+      l->stream = 1;
+      return 1;
+    }
+  }
+  if (cats_ts_probe(m, (size_t)st.st_size)) {
+    cats_ts *t = cats_ts_open(m, (size_t)st.st_size);
+    l->sa = cats_m4s_audio_open_ts(t);
+    l->sv = cats_m4s_video_open_ts(t);
+    cats_ts_free(t);
+  } else if (cats_flv_probe(m, (size_t)st.st_size)) {
+    cats_mkv *fl = cats_flv_open(m, (size_t)st.st_size);
+    if (fl) {
+      l->sa = cats_m4s_audio_open_mkv(fl);
+      l->sv = cats_m4s_video_open_mkv(fl);
+      cats_mkv_free(fl);
+    }
+  } else {
+    cats_mkv *mk = cats_mkv_open(m, (size_t)st.st_size);
+    if (mk) {                                   /* mkv: AVC video / AAC audio here; VP8/9 and Vorbis below */
+      l->sa = cats_m4s_audio_open_mkv(mk);
+      l->sv = cats_m4s_video_open_mkv(mk);
+      cats_mkv_free(mk);
+    } else {
+      l->sa = cats_m4s_audio_open(m, (size_t)st.st_size);
+      l->sv = cats_m4s_video_open(m, (size_t)st.st_size);
+    }
+  }
+  l->wv = l->sv ? NULL : cats_vpxs_open(m, (size_t)st.st_size);
+  l->av = l->sv || l->wv ? NULL : cats_av1s_open(m, (size_t)st.st_size);
+  l->hs = l->sv || l->wv || l->av ? NULL : cats_hevcs_open(m, (size_t)st.st_size);
+  l->wa = l->sa ? NULL : cats_mkva_open(m, (size_t)st.st_size);
+  if (!l->sa && !l->sv && !l->wv && !l->av && !l->hs && !l->wa) l->wa = cats_mkva_open_ogg(m, (size_t)st.st_size);   /* .ogg Vorbis */
+  l->xa = l->sa || l->sv || l->wv || l->av || l->hs || l->wa ? NULL : xa_open(m, (size_t)st.st_size);
+  if (!l->sa && !l->sv && !l->wv && !l->av && !l->hs && !l->wa && !l->xa) { munmap(m, (size_t)st.st_size); return 0; }
+  madvise(m, (size_t)st.st_size, MADV_NORMAL);
+  l->map = m;
+  l->map_n = (size_t)st.st_size;
+  l->stream = 1;
+  return 1;
+}
+
+static void stream_discard(Loader *l)
+{
+  if (!l->stream) return;
+  cats_m4s_audio_close(l->sa);
+  cats_m4s_video_close(l->sv);
+  cats_mkva_close(l->wa);
+  cats_vpxs_close(l->wv);
+  cats_av1s_close(l->av);
+  cats_hevcs_close(l->hs);
+  cats_avis_close(l->iv);
+  xa_close(l->xa);
+  free(l->abuf);
+  munmap((void *)l->map, l->map_n);
+  l->sa = NULL; l->sv = NULL; l->wa = NULL; l->wv = NULL; l->av = NULL; l->hs = NULL; l->iv = NULL; l->xa = NULL; l->abuf = NULL; l->map = NULL;
+  l->stream = 0;
+}
+
+/* Hand the opened sources to the player and start the decoder threads (main thread). */
+static void stream_install(Loader *l)
+{
+  Player *p = &P;
+  cats_m4s_audio *sa = l->sa;
+  cats_m4s_video *sv = l->sv;
+  cats_mkva *wa = l->wa;
+  cats_vpxs *wv = l->wv;
+  cats_av1s *av = l->av;
+  cats_hevcs *hv = l->hs;
+  cats_avis *iv = l->iv;
+  uint8_t *abuf = l->abuf;
+  XA *xa = l->xa;
+  p->map = l->map;
+  p->map_n = l->map_n;
+  l->sa = NULL; l->sv = NULL; l->wa = NULL; l->wv = NULL; l->av = NULL; l->hs = NULL; l->iv = NULL; l->xa = NULL; l->abuf = NULL; l->map = NULL;
+  l->stream = 0;
+  p->abuf = abuf;
   p->srun = 1;
+  if (xa) {
+    p->xa = xa;
+    p->audio.sample_rate = xa->rate;
+    p->audio.channels = xa->ch;
+    p->audio.bits = 16;
+    p->audio.frames = (size_t)xa->frames;
+    p->ring_R = (size_t)xa->rate * 3;
+    p->ring = malloc(p->ring_R * xa->ch * sizeof(float));
+    p->ring_w = 0; p->sgen = 0; p->wpos = 0;
+    if (p->ring) { p->has_audio = p->astream = 1; pthread_create(&p->athr, NULL, adec_thread, p); p->athr_on = 1; }
+  }
+  if (wa) {
+    p->wa = wa;
+    p->audio.sample_rate = wa->rate;
+    p->audio.channels = wa->ch;
+    p->audio.bits = 16;
+    p->audio.frames = (size_t)cats_mkva_frames(wa);
+    p->ring_R = (size_t)wa->rate * 3;
+    p->ring = malloc(p->ring_R * wa->ch * sizeof(float));
+    p->ring_w = 0; p->sgen = 0; p->wpos = 0;
+    if (p->ring) { p->has_audio = p->astream = 1; pthread_create(&p->athr, NULL, adec_thread, p); p->athr_on = 1; }
+  }
   if (sa) {
     p->sa = sa;
     p->audio.sample_rate = sa->rate;
@@ -582,20 +801,25 @@ static int stream_open(int idx)
     p->ring_w = 0; p->sgen = 0; p->wpos = 0;
     if (p->ring) { p->has_audio = p->astream = 1; pthread_create(&p->athr, NULL, adec_thread, p); p->athr_on = 1; }
   }
-  if (sv) {
+  if (sv || wv || av || hv || iv) {
+    unsigned vw = sv ? sv->width : wv ? wv->width : av ? av->width : hv ? hv->width : iv->width, vh = sv ? sv->height : wv ? wv->height : av ? av->height : hv ? hv->height : iv->height;
     p->sv = sv;
-    p->video.width = sv->width;
-    p->video.height = sv->height;
-    p->video.fps_num = sv->fps_num;
-    p->video.fps_den = sv->fps_den;
-    p->video.frames = (size_t)cats_m4s_video_frames(sv);
-    size_t fb = (size_t)sv->width * sv->height * 4;
-    p->vb[0] = malloc(fb); p->vb[1] = malloc(fb);
-    p->vri = 0; p->vwi = 1; p->v_have = 0;
-    p->vreq = p->vdone = p->vready = -1;
-    if (p->vb[0] && p->vb[1]) { p->has_video = p->vstream = 1; pthread_create(&p->vthr, NULL, vdec_thread, p); p->vthr_on = 1; }
+    p->wv = wv;
+    p->av = av;
+    p->hv = hv;
+    p->iv = iv;
+    p->video.width = vw;
+    p->video.height = vh;
+    p->video.fps_num = sv ? sv->fps_num : wv ? wv->fps_num : av ? av->fps_num : hv ? hv->fps_num : iv->fps_num;
+    p->video.fps_den = sv ? sv->fps_den : wv ? wv->fps_den : av ? av->fps_den : hv ? hv->fps_den : iv->fps_den;
+    p->video.frames = (size_t)(sv ? cats_m4s_video_frames(sv) : wv ? cats_vpxs_frames(wv) : av ? cats_av1s_frames(av) : hv ? cats_hevcs_frames(hv) : cats_avis_frames(iv));
+    size_t fb = (size_t)vw * vh * 4;
+    int vok = 1;
+    for (int i = 0; i < VB_N; ++i) { p->vb[i] = malloc(fb); p->vidx[i] = -1; if (!p->vb[i]) vok = 0; }
+    p->v_have = 0;
+    p->vreq = p->vnext = -1;
+    if (vok) { p->has_video = p->vstream = 1; pthread_create(&p->vthr, NULL, vdec_thread, p); p->vthr_on = 1; }
   }
-  return 1;
 }
 
 static int load_index(int idx)
@@ -610,9 +834,9 @@ static int load_index(int idx)
   set_status("Loading…");
   if (p->e_title >= 0) luna_set_text(p->e_title, lm_base(p->list[idx]));
   refresh_list();
-  if (stream_open(idx)) { begin_playback(idx); return 0; }
   memset(&l->a, 0, sizeof l->a); memset(&l->v, 0, sizeof l->v); memset(&l->i, 0, sizeof l->i);
   l->ha = l->hv = l->hi = l->readfail = 0;
+  l->stream = 0;
   l->idx = idx;
   l->pending = -1;
   l->path = strdup(p->list[idx]);
@@ -642,37 +866,41 @@ static void next_track(int dir)
 
 static const char *html =
   "<body>"
-    "  <div id=\"left\">"
-  "    <div id=\"stage\"><div id=\"screen\"></div><div id=\"hint\">Drop files here</div></div>"
-  "    <div id=\"controls\">"
-  "      <div id=\"seek\"><div id=\"fill\"></div><div id=\"knob\"></div></div>"
-  "      <div id=\"row\">"
-  "        <button id=\"play\" class=\"main\" onclick=\"lm_play\">▶</button>"
-  "        <button id=\"stop\" onclick=\"lm_stop\">■</button>"
-  "        <button id=\"prev\" onclick=\"lm_prev\">⏮</button>"
-  "        <button id=\"rew\" onclick=\"lm_rew\">⏪</button>"
-  "        <button id=\"fwd\" onclick=\"lm_fwd\">⏩</button>"
-  "        <button id=\"next\" onclick=\"lm_next\">⏭</button>"
-  "        <span id=\"time\">0:00 / 0:00</span>"
-  "        <span class=\"sp\"></span>"
-  "        <button id=\"loop\" onclick=\"lm_loop\">Loop</button>"
-  "        <button id=\"lst\" class=\"on\" onclick=\"lm_list\">List</button>"
-  "        <button id=\"full\" onclick=\"lm_full\">Full</button>"
-  "        <button id=\"mute\" onclick=\"lm_mute\">Vol</button>"
-  "        <div id=\"vol\"><div id=\"volfill\"></div><div id=\"vknob\"></div></div>"
-  "      </div>"
+  "  <div id=\"stage\"><div id=\"screen\"></div>"
+  "    <div id=\"sound\" class=\"hidden\">"
+  "      <div class=\"sh\">Sound</div>"
+  "      <div id=\"sndvol\"><button onclick=\"lm_voldn\">-</button><span id=\"vpct\">100%</span>"
+  "        <button onclick=\"lm_volup\">+</button><button id=\"sndmute\" onclick=\"lm_mute\">Mute</button></div>"
+  "      <div class=\"sh\">Output</div><div id=\"sndlist\"></div>"
+  "    </div></div>"
+  "  <div id=\"controls\">"
+  "    <div id=\"seek\"><div id=\"fill\"></div><div id=\"knob\"></div></div>"
+  "    <div id=\"row\">"
+  "      <button id=\"play\" class=\"main\" onclick=\"lm_play\">▶</button>"
+  "      <button id=\"stop\" onclick=\"lm_stop\">■</button>"
+  "      <button id=\"prev\" onclick=\"lm_prev\">⏮</button>"
+  "      <button id=\"rew\" onclick=\"lm_rew\">⏪</button>"
+  "      <button id=\"fwd\" onclick=\"lm_fwd\">⏩</button>"
+  "      <button id=\"next\" onclick=\"lm_next\">⏭</button>"
+  "      <span id=\"time\">0:00 / 0:00</span>"
+  "      <span class=\"sp\"></span>"
+  "      <button id=\"loop\" onclick=\"lm_loop\">Loop</button>"
+  "      <button id=\"lst\" class=\"on\" onclick=\"lm_list\">List</button>"
+  "      <button id=\"full\" onclick=\"lm_full\">Full</button>"
+  "      <button id=\"snd\" onclick=\"lm_sound\">Sound</button>"
+  "      <button id=\"mute\" onclick=\"lm_mute\">Vol</button>"
+  "      <div id=\"vol\"><div id=\"volfill\"></div><div id=\"vknob\"></div></div>"
   "    </div>"
-  "    <div id=\"statusbar\"><span id=\"title\">LMPlayer</span><span id=\"status\"></span></div>"
   "  </div>"
+  "  <div id=\"statusbar\"><span id=\"title\">LMPlayer</span><span id=\"status\"></span></div>"
   "  <div id=\"side\"><div id=\"sidehead\">Playlist</div><div id=\"list\"></div></div>"
+  "  <div id=\"ctx\" class=\"hidden\"></div>"
   "</body>";
 
 static const char *css =
-  "body{display:flex;flex-direction:row;width:100%;height:100%;background:#000;color:#d8dde8;margin:0;}"
-  "#left{flex:1;height:100%;display:flex;flex-direction:column;min-width:0;}"
-  "#stage{position:relative;flex:1;background:#000;overflow:hidden;}"
+  "body{display:flex;flex-direction:column;width:100%;height:100%;background:#000;color:#d8dde8;margin:0;}"
+  "#stage{position:relative;flex:1;min-height:0;background:#000;overflow:hidden;}"
   "#screen{position:absolute;left:0;top:0;width:0;height:0;background-size:100% 100%;}"
-  "#hint{position:absolute;left:0;top:45%;width:100%;text-align:center;color:#3b4b66;font-size:22px;}"
   "#controls{background:linear-gradient(180deg,#2b3a4f,#18222f);border-top:1px solid #3d4f69;padding:7px 10px 6px 10px;}"
   "#seek{display:flex;align-items:center;height:14px;margin-bottom:6px;cursor:pointer;"
   "background:#0c121a;border:1px solid #3a4a60;border-radius:7px;}"
@@ -692,13 +920,126 @@ static const char *css =
   "#vknob{width:10px;height:10px;border-radius:5px;background:#eef5ff;margin-left:-4px;}"
   "#statusbar{display:flex;background:#10171f;border-top:1px solid #2a384a;padding:3px 10px;font-size:12px;color:#8fa2bd;}"
   "#statusbar #title{flex:1;}"
-  "#side{width:260px;height:100%;display:flex;flex-direction:column;background:#141c27;border-left:1px solid #2f4058;}"
-  "#side.hidden{display:none;}"
+  "#side{height:140px;display:flex;flex-direction:column;background:#141c27;border-top:1px solid #2f4058;}"
+  "#sound{position:absolute;right:10px;bottom:10px;width:300px;display:flex;flex-direction:column;"
+  "background:#141c27;border:1px solid #3d4f69;border-radius:6px;padding:6px;}"
+  ".sh{padding:4px 6px;font-size:12px;font-weight:bold;color:#cfe3ff;}"
+  "#sndvol{display:flex;align-items:center;padding:2px 4px 6px 4px;}"
+  "#vpct{min-width:48px;text-align:center;font-size:13px;color:#cfe3ff;margin-right:5px;}"
+  "#sndlist{height:180px;overflow:auto;}"
+  "#ctx{position:absolute;left:0;top:0;width:210px;background:#1b2636;border:1px solid #4a5f80;border-radius:6px;padding:4px;}"
+  ".cx{padding:5px 10px;font-size:13px;color:#d8dde8;cursor:pointer;border-radius:4px;}"
+  ".cx:hover{background:#2b5a8f;color:#fff;}"
+  ".cxs{height:1px;background:#3a4a60;margin:3px 2px;}"
+  "#controls.hidden,#statusbar.hidden,#side.hidden,#sound.hidden,#ctx.hidden{display:none;}"
   "#sidehead{padding:7px 10px;font-size:13px;font-weight:bold;background:#222f42;color:#cfe3ff;}"
   "#list{flex:1;overflow:auto;padding:4px;}"
   ".item{padding:5px 8px;font-size:12px;color:#9fb0cb;cursor:pointer;border-radius:4px;}"
   ".item:hover{background:#22314a;}"
   ".cur{color:#fff;background:#2b5a8f;}";
+
+static void set_volume(int v)
+{
+  char st[32];
+  P.volume = v < 0 ? 0 : v > 100 ? 100 : v;
+  snprintf(st, sizeof st, "width:%d%%;", P.volume);
+  luna_dom_set_attr(P.e_volfill, "style", st);
+  snprintf(st, sizeof st, "%d%%", P.volume);
+  if (P.e_vpct >= 0) luna_set_text(P.e_vpct, st);
+}
+
+static void lm_mute(LunaElement *e);
+#define MAX_DEV 32
+static char dev_name[MAX_DEV][128], dev_desc[MAX_DEV][128];
+static int dev_n;
+
+/* ALSA playback PCMs (same selection as lunaria's sound menu). */
+static int enum_devices(void)
+{
+  void **hints = NULL;
+  int n = 0;
+  if (snd_device_name_hint(-1, "pcm", &hints) < 0 || !hints) return 0;
+  for (void **h = hints; *h && n < MAX_DEV; ++h) {
+    char *name = snd_device_name_get_hint(*h, "NAME");
+    char *desc = snd_device_name_get_hint(*h, "DESC");
+    char *io = snd_device_name_get_hint(*h, "IOID");
+    int playback = !io || !strcmp(io, "Output");
+    int wanted = name && playback &&
+                 (!strcmp(name, "default") || !strcmp(name, "pipewire") || !strcmp(name, "pulse") ||
+                  !strcmp(name, "jack") || !strncmp(name, "sysdefault:", 11) || !strncmp(name, "hdmi:", 5) ||
+                  !strncmp(name, "hw:", 3) || !strncmp(name, "plughw:", 7));
+    if (wanted) {
+      char d[256];
+      snprintf(dev_name[n], 128, "%s", name);
+      snprintf(d, sizeof d, "%s", desc ? desc : name);
+      for (char *c = d; *c; ++c) if (*c == '\n') *c = ' ';
+      snprintf(dev_desc[n], 128, "%.127s", d);
+      ++n;
+    }
+    free(name); free(desc); free(io);
+  }
+  snd_device_name_free_hint(hints);
+  return n;
+}
+
+static void sound_refresh(void)
+{
+  Player *p = &P;
+  if (p->e_sndlist < 0) return;
+  size_t cap = 1024 + (size_t)dev_n * 600;
+  char *h = malloc(cap), *w = h;
+  if (!h) return;
+  w += snprintf(w, cap, "<div id=\"dev_off\" class=\"item%s\" onclick=\"lm_dev\">None (release device)</div>",
+                !strcmp(p->dev, "off") ? " cur" : "");
+  for (int i = 0; i < dev_n; ++i) {
+    char name[160];
+    size_t k = 0;
+    for (const char *b = dev_desc[i]; *b && k < 150; ++b) name[k++] = (*b == '<' || *b == '>' || *b == '&' || *b == '"') ? '_' : *b;
+    name[k] = 0;
+    w += snprintf(w, cap - (size_t)(w - h), "<div id=\"dev%d\" class=\"item%s\" onclick=\"lm_dev\">%s</div>", i,
+                  !strcmp(p->dev, dev_name[i]) ? " cur" : "", name);
+  }
+  luna_dom_set_inner_html(p->e_sndlist, h);
+  free(h);
+}
+
+/* Switch the output device, keeping the playback position. */
+static void sound_select(const char *name)
+{
+  Player *p = &P;
+  if (!strcmp(p->dev, name)) return;
+  snprintf(p->dev, sizeof p->dev, "%s", name);
+  if (p->has_audio) {
+    double pos = current_pos();
+    int was = p->playing;
+    set_playing(0);
+    p->noaudio = audio_open() < 0;
+    set_status(p->noaudio ? (strcmp(p->dev, "off") ? "Audio device unavailable" : "Sound output off") : "Sound output changed");
+    seek_to(pos);
+    set_playing(was);
+  }
+  sound_refresh();
+}
+
+static void lm_dev(LunaElement *e)
+{
+  if (luna_element_at(luna_get_element_by_id("dev_off")) == e) { sound_select("off"); return; }
+  for (int i = 0; i < dev_n; ++i) {
+    char id[32];
+    snprintf(id, sizeof id, "dev%d", i);
+    int idx = luna_get_element_by_id(id);
+    if (idx >= 0 && luna_element_at(idx) == e) { sound_select(dev_name[i]); return; }
+  }
+}
+static void lm_volup(LunaElement *e) { (void)e; set_volume(P.volume + 5); if (P.muted) lm_mute(NULL); }
+static void lm_voldn(LunaElement *e) { (void)e; set_volume(P.volume - 5); }
+static void lm_sound(LunaElement *e)
+{
+  (void)e;
+  P.snd_shown = !P.snd_shown;
+  if (P.snd_shown) { dev_n = enum_devices(); sound_refresh(); luna_remove_class(P.e_sound, "hidden"); luna_add_class(P.e_snd, "on"); }
+  else { luna_add_class(P.e_sound, "hidden"); luna_remove_class(P.e_snd, "on"); }
+}
 
 static void lm_play(LunaElement *e)
 {
@@ -733,12 +1074,14 @@ static void lm_mute(LunaElement *e)
   P.muted = !P.muted;
   if (P.muted) luna_add_class(P.e_mute, "on"); else luna_remove_class(P.e_mute, "on");
   luna_set_text(P.e_mute, P.muted ? "Mute" : "Vol");
+  luna_set_text(luna_get_element_by_id("sndmute"), P.muted ? "Unmute" : "Mute");
 }
 static void lm_list(LunaElement *e)
 {
   (void)e;
-  int side = luna_get_element_by_id("side");
+  int side = P.e_side;
   P.list_shown = !P.list_shown;
+  if (P.fullscreen) return;
   if (P.list_shown) { luna_remove_class(side, "hidden"); luna_add_class(P.e_lst, "on"); }
   else { luna_add_class(side, "hidden"); luna_remove_class(P.e_lst, "on"); }
   P.layout_dirty = 1;
@@ -746,9 +1089,21 @@ static void lm_list(LunaElement *e)
 static void lm_full(LunaElement *e)
 {
   (void)e;
-  static int fs;
-  fs = !fs;
-  luna_platform_set_fullscreen(fs);
+  P.fullscreen = !P.fullscreen;
+  luna_platform_set_fullscreen(P.fullscreen);
+  /* Fullscreen: the picture takes the whole window, every other panel is hidden. */
+  if (P.fullscreen) {
+    luna_add_class(P.e_controls, "hidden");
+    luna_add_class(P.e_statusbar, "hidden");
+    luna_add_class(P.e_side, "hidden");
+    luna_add_class(P.e_sound, "hidden");
+    P.snd_shown = 0;
+    luna_remove_class(P.e_snd, "on");
+  } else {
+    luna_remove_class(P.e_controls, "hidden");
+    luna_remove_class(P.e_statusbar, "hidden");
+    if (P.list_shown) luna_remove_class(P.e_side, "hidden");
+  }
   P.layout_dirty = 1;
 }
 
@@ -791,6 +1146,97 @@ static void refresh_list(void)
   free(h);
 }
 
+/* ---- right-click context menu ---- */
+enum { CX_PLAY, CX_STOP, CX_PREV, CX_NEXT, CX_BACK, CX_FWD, CX_VOLUP, CX_VOLDN, CX_LOOP, CX_MUTE, CX_FULL, CX_LIST,
+       CX_SOUND, CX_QUIT, CX_SEP };
+
+static void ctx_hide(void)
+{
+  if (!P.ctx_shown) return;
+  P.ctx_shown = 0;
+  luna_add_class(P.e_ctx, "hidden");
+}
+
+static void ctx_open(double x, double y)
+{
+  Player *p = &P;
+  char vol[40];
+  snprintf(vol, sizeof vol, "Volume +5%%  (%d%%)", p->volume);
+  struct { int act; const char *label; int on; } it[] = {
+    { CX_PLAY, p->playing ? "Pause" : "Play", 0 },
+    { CX_STOP, "Stop", 0 },
+    { CX_PREV, "Previous", 0 },
+    { CX_NEXT, "Next", 0 },
+    { CX_SEP, NULL, 0 },
+    { CX_BACK, "Back 10 s", 0 },
+    { CX_FWD, "Forward 10 s", 0 },
+    { CX_SEP, NULL, 0 },
+    { CX_VOLUP, vol, 0 },
+    { CX_VOLDN, "Volume -5%", 0 },
+    { CX_MUTE, "Mute", p->muted },
+    { CX_SOUND, "Sound output...", 0 },
+    { CX_SEP, NULL, 0 },
+    { CX_LOOP, "Loop", p->loop },
+    { CX_LIST, "Playlist", p->list_shown },
+    { CX_FULL, p->fullscreen ? "Exit fullscreen" : "Fullscreen", 0 },
+    { CX_SEP, NULL, 0 },
+    { CX_QUIT, "Quit", 0 },
+  };
+  char h[3072], *w = h;
+  int n = 0, rows = 0, seps = 0;
+  *w = 0;
+  for (size_t i = 0; i < sizeof it / sizeof *it; ++i) {
+    if (p->fullscreen && (it[i].act == CX_LIST || it[i].act == CX_SOUND)) continue;
+    if (it[i].act == CX_SEP) { w += snprintf(w, sizeof h - (size_t)(w - h), "<div class=\"cxs\"></div>"); ++seps; continue; }
+    w += snprintf(w, sizeof h - (size_t)(w - h), "<div id=\"cx%d\" class=\"cx\" onclick=\"lm_ctx\">%s%s</div>", n,
+                  it[i].on ? "✓ " : "", it[i].label);
+    p->ctx_act[n++] = it[i].act;
+    ++rows;
+  }
+  p->ctx_n = n;
+  luna_dom_set_inner_html(p->e_ctx, h);
+  float ww = 960, wh = 640, bx, by, bw, bh;
+  if (luna_element_bounds(0, &bx, &by, &bw, &bh) && bw > 0 && bh > 0) { ww = bw; wh = bh; }
+  double mw = 214, mh = rows * 28 + seps * 8 + 12;
+  if (x + mw > ww) x = ww - mw;
+  if (y + mh > wh) y = wh - mh;
+  if (x < 0) x = 0;
+  if (y < 0) y = 0;
+  char st[64];
+  snprintf(st, sizeof st, "left:%dpx;top:%dpx;", (int)x, (int)y);
+  luna_dom_set_attr(p->e_ctx, "style", st);
+  luna_remove_class(p->e_ctx, "hidden");
+  p->ctx_shown = 1;
+}
+
+static void lm_ctx(LunaElement *e)
+{
+  int act = -1;
+  for (int i = 0; i < P.ctx_n; ++i) {
+    char id[16];
+    snprintf(id, sizeof id, "cx%d", i);
+    int idx = luna_get_element_by_id(id);
+    if (idx >= 0 && luna_element_at(idx) == e) { act = P.ctx_act[i]; break; }
+  }
+  ctx_hide();
+  switch (act) {
+  case CX_PLAY: lm_play(NULL); break;
+  case CX_STOP: lm_stop(NULL); break;
+  case CX_PREV: next_track(-1); break;
+  case CX_NEXT: next_track(+1); break;
+  case CX_BACK: seek_to(current_pos() - 10); break;
+  case CX_FWD: seek_to(current_pos() + 10); break;
+  case CX_VOLUP: set_volume(P.volume + 5); break;
+  case CX_VOLDN: set_volume(P.volume - 5); break;
+  case CX_MUTE: lm_mute(NULL); break;
+  case CX_LOOP: lm_loop(NULL); break;
+  case CX_LIST: lm_list(NULL); break;
+  case CX_FULL: lm_full(NULL); break;
+  case CX_SOUND: lm_sound(NULL); break;
+  case CX_QUIT: P.quit = 1; break;
+  }
+}
+
 static void on_drop(int count, const char **paths, void *ud)
 {
   (void)ud;
@@ -812,6 +1258,9 @@ static void upload(const unsigned char *rgba, int w, int h)
   }
   for (int y = 0; y < h; ++y) memcpy(p->flip + (size_t)y * w * 4, rgba + (size_t)(h - 1 - y) * w * 4, (size_t)w * 4);
   luna_update_texture_rgba("lm://frame", w, h, p->flip);
+  /* A texture update alone does not mark the page dirty: without this the picture only repainted when
+   * something else (the 10 Hz progress label) forced a redraw. */
+  luna_app_request_redraw();
 }
 
 static void fit_screen(int w, int h)
@@ -841,10 +1290,17 @@ static void ui_frame(double pos)
     pthread_mutex_lock(&p->vlock);
     p->vreq = (int64_t)fi;
     pthread_cond_signal(&p->vcond);
-    if (p->vready >= 0 && p->vready != p->shown_frame) {
-      upload(p->vb[p->vri], w, h);
-      p->shown_frame = (int)p->vready;
+    /* newest decoded frame that is due (<= fi) */
+    for (int d = 0; d < VB_N; ++d) {
+      int64_t k = (int64_t)fi - d;
+      if (k < 0) break;
+      if (p->vidx[k % VB_N] != k) continue;
+      if ((int)k != p->shown_frame) {
+        upload(p->vb[k % VB_N], w, h);
+        p->shown_frame = (int)k;
+      }
       p->v_have = 1;
+      break;
     }
     pthread_mutex_unlock(&p->vlock);
     if (!p->v_have) w = h = 0;       /* nothing decoded yet */
@@ -883,16 +1339,24 @@ static void ui_labels(double pos)
   double t = lm_now();
   if (t - p->last_ui < 0.1) return;
   p->last_ui = t;
+  static char last_s[80], last_st[64];
   char a[32], b[32], s[80], st[64];
   lm_fmt_time(a, sizeof a, pos);
   lm_fmt_time(b, sizeof b, p->duration);
   snprintf(s, sizeof s, "%s / %s", a, b);
-  luna_set_text_paint_only(p->e_time, s);
+  /* Only touch the DOM when the text / bar actually changed: a style change re-lays-out the whole page. */
+  if (strcmp(s, last_s)) {
+    luna_set_text_paint_only(p->e_time, s);
+    strcpy(last_s, s);
+  }
   double f = p->duration > 0 ? pos / p->duration : 0;
   if (f < 0) f = 0;
   if (f > 1) f = 1;
   snprintf(st, sizeof st, "width:%.1f%%;", f * 100);
-  luna_dom_set_attr(p->e_fill, "style", st);
+  if (strcmp(st, last_st)) {
+    luna_dom_set_attr(p->e_fill, "style", st);
+    strcpy(last_st, st);
+  }
 }
 
 static void on_frame(double dt, void *ud)
@@ -925,19 +1389,26 @@ static void apply_drag(double x)
     seek_to(f * p->duration);
     p->last_ui = 0;
   } else {
-    p->volume = (int)(f * 100 + 0.5);
-    char st[32];
-    snprintf(st, sizeof st, "width:%d%%;", p->volume);
-    luna_dom_set_attr(p->e_volfill, "style", st);
+    set_volume((int)(f * 100 + 0.5));
   }
 }
 
 static int on_mouse_button(int button, int action, int mods, double x, double y, void *ud)
 {
   (void)mods; (void)ud;
+  if (button == LUNA_MOUSE_BUTTON_RIGHT) {
+    if (action == LUNA_PRESS) { P.dragging = 0; ctx_open(x, y); return 1; }
+    return 1;
+  }
   if (button != LUNA_MOUSE_BUTTON_LEFT) return 0;
   if (action == LUNA_RELEASE) { P.dragging = 0; return 0; }
   int hit = luna_element_at_point(x, y);
+  if (P.ctx_shown) {                /* a click outside the menu closes it */
+    int h = hit;
+    while (h >= 0 && h != P.e_ctx) h = luna_element_parent(h);
+    if (h != P.e_ctx) { ctx_hide(); return 1; }
+    return 0;
+  }
   while (hit >= 0 && hit != P.e_seek && hit != P.e_vol) hit = luna_element_parent(hit);
   if (hit == P.e_seek || hit == P.e_vol) {
     P.dragging = hit == P.e_seek ? 1 : 2;
@@ -962,24 +1433,21 @@ static int on_key(int key, int scancode, int action, int mods, void *ud)
   case LUNA_KEY_SPACE: lm_play(NULL); return 1;
   case 263: seek_to(current_pos() - 5); return 1;               /* left */
   case 262: seek_to(current_pos() + 5); return 1;               /* right */
-  case 265: P.volume = P.volume > 95 ? 100 : P.volume + 5; goto vol;
-  case 264: P.volume = P.volume < 5 ? 0 : P.volume - 5; goto vol;
+  case 265: set_volume(P.volume + 5); return 1;
+  case 264: set_volume(P.volume - 5); return 1;
   case 'N': if (action == LUNA_PRESS) next_track(+1); return 1;
   case 'P': if (action == LUNA_PRESS) next_track(-1); return 1;
   case 'L': if (action == LUNA_PRESS) lm_loop(NULL); return 1;
   case 'F': if (action == LUNA_PRESS) lm_full(NULL); return 1;
   case 'M': if (action == LUNA_PRESS) lm_mute(NULL); return 1;
   case 'S': if (action == LUNA_PRESS) lm_stop(NULL); return 1;
-  case 'Q':
-  case LUNA_KEY_ESCAPE: P.quit = 1; return 1;
+  case LUNA_KEY_ESCAPE:
+    if (P.ctx_shown) { ctx_hide(); return 1; }
+    if (P.fullscreen) { lm_full(NULL); return 1; }
+    P.quit = 1; return 1;
+  case 'Q': P.quit = 1; return 1;
   }
   return 0;
-vol: {
-    char st[32];
-    snprintf(st, sizeof st, "width:%d%%;", P.volume);
-    luna_dom_set_attr(P.e_volfill, "style", st);
-    return 1;
-  }
 }
 
 static void on_init(void *ud)
@@ -997,6 +1465,11 @@ static void on_init(void *ud)
   luna_register_js_handler("lm_mute", lm_mute);
   luna_register_js_handler("lm_list", lm_list);
   luna_register_js_handler("lm_full", lm_full);
+  luna_register_js_handler("lm_sound", lm_sound);
+  luna_register_js_handler("lm_ctx", lm_ctx);
+  luna_register_js_handler("lm_dev", lm_dev);
+  luna_register_js_handler("lm_volup", lm_volup);
+  luna_register_js_handler("lm_voldn", lm_voldn);
   p->list_shown = 1;
   p->e_mute = luna_get_element_by_id("mute");
   p->e_lst = luna_get_element_by_id("lst");
@@ -1012,6 +1485,20 @@ static void on_init(void *ud)
   p->e_play = luna_get_element_by_id("play");
   p->e_loop = luna_get_element_by_id("loop");
   p->e_status = luna_get_element_by_id("status");
+  p->e_snd = luna_get_element_by_id("snd");
+  p->e_vpct = luna_get_element_by_id("vpct");
+  p->e_sndlist = luna_get_element_by_id("sndlist");
+  p->e_controls = luna_get_element_by_id("controls");
+  p->e_statusbar = luna_get_element_by_id("statusbar");
+  p->e_side = luna_get_element_by_id("side");
+  p->e_sound = luna_get_element_by_id("sound");
+  p->e_ctx = luna_get_element_by_id("ctx");
+  /* innerHTML replacement renumbers the DOM: keep every stored element index valid. */
+  int *track[] = { &p->e_mute, &p->e_lst, &p->e_stage, &p->e_screen, &p->e_seek, &p->e_fill, &p->e_vol,
+                   &p->e_volfill, &p->e_title, &p->e_time, &p->e_list, &p->e_play, &p->e_loop, &p->e_status,
+                   &p->e_snd, &p->e_vpct, &p->e_sndlist, &p->e_controls, &p->e_statusbar, &p->e_side,
+                   &p->e_sound, &p->e_ctx };
+  for (size_t i = 0; i < sizeof track / sizeof *track; ++i) luna_dom_track(track[i]);
   luna_platform_set_drop_handler(on_drop, NULL);
   refresh_list();
   if (p->list_n) load_index(0);
@@ -1023,7 +1510,7 @@ static void on_shutdown(void *ud)
   Player *p = &P;
   p->audio_run = 0;
   pthread_join(p->thread, NULL);
-  if (L.busy) { pthread_join(L.th, NULL); L.busy = 0; free(L.path); }
+  if (L.busy) { pthread_join(L.th, NULL); L.busy = 0; free(L.path); stream_discard(&L); }
   set_playing(0);
   unload();
   free(p->flip);
@@ -1038,6 +1525,7 @@ int main(int argc, char **argv)
   pthread_mutex_init(&p->vlock, NULL);
   pthread_cond_init(&p->vcond, NULL);
   p->volume = 100;
+  snprintf(p->dev, sizeof p->dev, "%s", getenv("LMPLAYER_ALSA_DEVICE") ? getenv("LMPLAYER_ALSA_DEVICE") : "default");
   p->shown_frame = -1;
   for (int i = 1; i < argc; ++i) add_path(argv[i]);
 
@@ -1050,6 +1538,7 @@ int main(int argc, char **argv)
   cfg.height = 640;
   cfg.resizable = 1;
   cfg.vsync = 1;
+  cfg.frame_interval = 1.0 / 120;   /* sleep between ticks instead of spinning on glfwPollEvents */
   cfg.html = html;
   cfg.css = css;
   cfg.on_init = on_init;

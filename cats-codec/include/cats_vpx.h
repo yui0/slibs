@@ -15373,6 +15373,286 @@ static inline int cats_vpx_video_decode(const uint8_t *src, size_t n, cats_video
   free(k.v);
   return CATS_OK;
 }
+
+/* ---- Streaming VP8/VP9 decode (WebM/Matroska or IVF, local files) ----
+ * Incremental counterpart of cats_vpx_video_decode: only the packet table is built at open and frames are
+ * decoded on demand (O(1) memory), restarting at the previous keyframe for backward/far seeks.
+ *   cats_vpxs *v = cats_vpxs_open(file, n);          // NULL if there is no VP8/VP9 track
+ *   cats_vpxs_get(v, display_frame, rgba);           // RGBA, width*height*4
+ * Only the video track is read (audio blocks of the container are ignored). */
+typedef struct {
+  const uint8_t *p;
+  size_t n;
+  uint8_t key, shown;
+} cats_vpxs__pkt;
+
+typedef struct {
+  cats_vpxs__pkt *pk;
+  uint32_t *base;               /* base[k]: display index of the first frame shown at or after packet k */
+  size_t count, cap;
+  size_t frames;                /* shown frames */
+  int codec;                    /* 8 = VP8, 9 = VP9 */
+  int64_t vtrack, cur_track;    /* Matroska video track number (-1 unknown) */
+  int64_t pts0, pts1;
+  unsigned width, height;
+  uint32_t fps_num, fps_den;
+  cats_vp8d *d8;
+  cats_vp9d *d9;
+  size_t next;                  /* next packet to decode */
+  int64_t have;                 /* display index of the frame held by the decoder, -1 none */
+  uint8_t *yuv, *tmp;
+} cats_vpxs;
+
+static inline void cats_vpxs_close(cats_vpxs *v)
+{
+  if (!v) return;
+  cats_vp8d_free(v->d8);
+  cats_vp9d_free(v->d9);
+  free(v->pk); free(v->base); free(v->yuv); free(v->tmp);
+  free(v);
+}
+
+static inline uint64_t cats_vpxs_frames(const cats_vpxs *v) { return v->frames; }
+
+static inline int cats_vpxs__add(cats_vpxs *v, const uint8_t *p, size_t n, int64_t pts)
+{
+  if (!n) return 0;
+  if (v->count == v->cap) {
+    size_t nc = v->cap ? v->cap * 2 : 256;
+    cats_vpxs__pkt *np = (cats_vpxs__pkt *)realloc(v->pk, nc * sizeof *np);
+    if (!np) return -1;
+    v->pk = np;
+    v->cap = nc;
+  }
+  cats_vpxs__pkt *k = &v->pk[v->count++];
+  k->p = p; k->n = n;
+  if (v->codec == 8) {          /* frame tag: bit0 = !key, bit4 = show_frame */
+    k->key = !(p[0] & 1);
+    k->shown = (p[0] >> 4) & 1;
+  } else {                      /* VP9 uncompressed header (first frame of the packet) */
+    unsigned b = p[0];
+    unsigned prof = ((b >> 5) & 1) | (((b >> 4) & 1) << 1);
+    unsigned q = prof == 3 ? 5 : 4;               /* bit index (from the MSB) of show_existing_frame */
+    k->shown = 1;
+    k->key = !((b >> (7 - q)) & 1) && !((b >> (6 - q)) & 1);   /* show_existing_frame == 0 && frame_type == KEY */
+  }
+  if (v->pts0 < 0 || pts < v->pts0) v->pts0 = pts;
+  if (pts > v->pts1) v->pts1 = pts;
+  return 0;
+}
+
+static inline int cats_vpxs__walk(cats_vpxs *v, const uint8_t *p, size_t n, int64_t cluster_tc, int depth)
+{
+  size_t pos = 0;
+  while (pos < n) {
+    size_t il, sl;
+    uint64_t id, size;
+    size_t body, end;
+    if (cats_vpx__ebml_vint(p + pos, n - pos, &il, &id, 1)) return -1;
+    if (cats_vpx__ebml_vint(p + pos + il, n - pos - il, &sl, &size, 0)) return -1;
+    body = pos + il + sl;
+    if (size == ((1ull << (7 * sl)) - 1) || size > n - body) end = n;
+    else end = body + (size_t)size;
+    if (id == 0x18538067u || id == 0x1F43B675u || id == 0xA0u || id == 0x1654AE6Bu || id == 0xAEu) {
+      if (depth > 6) return -1;
+      if (id == 0x1F43B675u) cluster_tc = 0;
+      if (id == 0xAEu) v->cur_track = -1;
+      if (cats_vpxs__walk(v, p + body, end - body, cluster_tc, depth + 1)) return -1;
+    } else if (id == 0xE7u) {
+      uint64_t t = 0;
+      for (size_t i = body; i < end; i++) t = (t << 8) | p[i];
+      cluster_tc = (int64_t)t;
+    } else if (id == 0xD7u) {
+      uint64_t t = 0;
+      for (size_t i = body; i < end; i++) t = (t << 8) | p[i];
+      v->cur_track = (int64_t)t;
+    } else if (id == 0x86u) {
+      int c = 0;
+      if (end - body >= 5 && !memcmp(p + body, "V_VP8", 5)) c = 8;
+      else if (end - body >= 5 && !memcmp(p + body, "V_VP9", 5)) c = 9;
+      if (c && !v->codec) { v->codec = c; v->vtrack = v->cur_track; }
+    } else if (id == 0xA3u || id == 0xA1u) {
+      size_t tl;
+      uint64_t tr;
+      if (cats_vpx__ebml_vint(p + body, end - body, &tl, &tr, 0) == 0 && end - body >= tl + 3) {
+        int16_t rel = (int16_t)(((unsigned)p[body + tl] << 8) | p[body + tl + 1]);
+        uint8_t flags = p[body + tl + 2];
+        if (v->codec && !(flags & 0x06) && (v->vtrack < 0 || (int64_t)tr == v->vtrack) &&
+            cats_vpxs__add(v, p + body + tl + 3, end - body - tl - 3, cluster_tc + rel))
+          return -1;
+      }
+    }
+    pos = end;
+  }
+  return 0;
+}
+
+/* RGBA of the frame currently held by the decoder, resampled to width x height. 0 on success. */
+static inline int cats_vpxs__rgba(cats_vpxs *v, uint8_t *rgba)
+{
+  unsigned w, h, cw, ch;
+  const cats_vp9d_frame *f9 = v->d9 ? v->d9->out : NULL;
+  if (v->d8) { w = v->d8->width; h = v->d8->height; }
+  else if (f9) { w = (unsigned)f9->w; h = (unsigned)f9->h; }
+  else return -1;
+  if (!w || !h) return -1;
+  cw = (w + 1) / 2;
+  ch = (h + 1) / 2;
+  uint8_t *yuv = (uint8_t *)realloc(v->yuv, (size_t)w * h + 2 * (size_t)cw * ch + 16);
+  if (!yuv) return -1;
+  v->yuv = yuv;
+  for (int pl = 0; pl < 3; pl++) {
+    unsigned pw = pl ? cw : w, ph = pl ? ch : h;
+    uint8_t *dst = yuv + (pl == 0 ? 0 : pl == 1 ? (size_t)w * h : (size_t)w * h + (size_t)cw * ch);
+    for (unsigned y = 0; y < ph; y++) {
+      if (v->d8) memcpy(dst + (size_t)y * pw, v->d8->fr[0]->plane[pl] + (size_t)y * v->d8->fr[0]->stride[pl], pw);
+      else {
+        int sh = f9->bd - 8;
+        for (unsigned x = 0; x < pw; x++) dst[(size_t)y * pw + x] = (uint8_t)(f9->p[pl][(size_t)y * f9->stride[pl] + x] >> sh);
+      }
+    }
+  }
+  if (f9 && (f9->ssx != 1 || f9->ssy != 1)) {   /* average chroma down to 4:2:0 */
+    int sh = f9->bd - 8;
+    for (int pl = 1; pl < 3; pl++) {
+      uint8_t *dst = yuv + (pl == 1 ? (size_t)w * h : (size_t)w * h + (size_t)cw * ch);
+      for (unsigned y = 0; y < ch; y++)
+        for (unsigned x = 0; x < cw; x++) {
+          unsigned sxs = f9->ssx ? 1 : 2, sys = f9->ssy ? 1 : 2, acc = 0, cnt = 0;
+          for (unsigned dy = 0; dy < sys; dy++)
+            for (unsigned dx = 0; dx < sxs; dx++) {
+              unsigned xx = f9->ssx ? x : x * 2 + dx, yy = f9->ssy ? y : y * 2 + dy;
+              unsigned pw = f9->ssx ? cw : w, ph = f9->ssy ? ch : h;
+              if (xx >= pw) xx = pw - 1;
+              if (yy >= ph) yy = ph - 1;
+              acc += f9->p[pl][(size_t)yy * f9->stride[pl] + xx] >> sh;
+              cnt++;
+            }
+          dst[(size_t)y * cw + x] = (uint8_t)((acc + cnt / 2) / cnt);
+        }
+    }
+  }
+  if (w == v->width && h == v->height) cats__planar_to_rgba(yuv, w, h, 2, 2, rgba);
+  else {
+    uint8_t *tmp = (uint8_t *)realloc(v->tmp, (size_t)w * h * 4);
+    if (!tmp) return -1;
+    v->tmp = tmp;
+    cats__planar_to_rgba(yuv, w, h, 2, 2, tmp);
+    cats_vpx__resample_nn(tmp, w, h, rgba, v->width, v->height);
+  }
+  return 0;
+}
+
+static inline int cats_vpxs__reset(cats_vpxs *v, size_t k)
+{
+  cats_vp8d_free(v->d8); v->d8 = NULL;
+  cats_vp9d_free(v->d9); v->d9 = NULL;
+  if (v->codec == 8) v->d8 = cats_vp8d_create();
+  else v->d9 = cats_vp9d_create();
+  if (!v->d8 && !v->d9) return -1;
+  v->next = k;
+  v->have = (int64_t)v->base[k] - 1;
+  return 0;
+}
+
+/* Decode the next packet; returns 1 if it produced a shown frame, 0 if not, -1 at the end. */
+static inline int cats_vpxs__step(cats_vpxs *v)
+{
+  if (v->next >= v->count) return -1;
+  const cats_vpxs__pkt *k = &v->pk[v->next++];
+  int shown;
+  if (v->d8) {
+    if (cats_vp8d_decode(v->d8, k->p, k->n)) return 0;
+    shown = v->d8->show_frame;
+  } else {
+    if (cats_vp9d_decode(v->d9, k->p, k->n)) return 0;
+    shown = v->d9->out != NULL;
+  }
+  if (shown) v->have++;
+  return shown;
+}
+
+static inline int cats_vpxs_get(cats_vpxs *v, uint64_t frame, uint8_t *rgba)
+{
+  if (frame >= v->frames) return -1;
+  int64_t want = (int64_t)frame;
+  if (!v->d8 && !v->d9 && cats_vpxs__reset(v, 0)) return -1;
+  if (want != v->have) {
+    /* nearest keyframe at or before the wanted display frame */
+    size_t lo = 0, hi = v->count;
+    while (lo + 1 < hi) {                       /* last packet with base <= want */
+      size_t mid = (lo + hi) / 2;
+      if ((int64_t)v->base[mid] <= want) lo = mid; else hi = mid;
+    }
+    size_t k = lo;
+    while (k > 0 && !v->pk[k].key) k--;
+    if (want < v->have || (int64_t)v->next < (int64_t)k) {
+      if (cats_vpxs__reset(v, k)) return -1;
+    }
+    while (v->have < want) {
+      int rc = cats_vpxs__step(v);
+      if (rc < 0) return -1;
+    }
+  }
+  return cats_vpxs__rgba(v, rgba);
+}
+
+static inline cats_vpxs *cats_vpxs_open(const uint8_t *src, size_t n)
+{
+  if (!src || n < 32) return NULL;
+  cats_vpxs *v = (cats_vpxs *)calloc(1, sizeof *v);
+  if (!v) return NULL;
+  v->vtrack = -1; v->cur_track = -1; v->pts0 = -1; v->pts1 = 0;
+  if (src[0] == 0x1A && src[1] == 0x45 && src[2] == 0xDF && src[3] == 0xA3) {
+    if (cats_vpxs__walk(v, src, n, 0, 0) || !v->count) goto fail;
+  } else if (!memcmp(src, "DKIF", 4)) {
+    size_t hl = (size_t)src[6] | ((size_t)src[7] << 8), pos = hl < 32 ? 32 : hl;
+    uint32_t den = (uint32_t)src[16] | ((uint32_t)src[17] << 8) | ((uint32_t)src[18] << 16) | ((uint32_t)src[19] << 24);
+    uint32_t num = (uint32_t)src[20] | ((uint32_t)src[21] << 8) | ((uint32_t)src[22] << 16) | ((uint32_t)src[23] << 24);
+    if (!memcmp(src + 8, "VP80", 4)) v->codec = 8;
+    else if (!memcmp(src + 8, "VP90", 4)) v->codec = 9;
+    else goto fail;
+    while (pos + 12 <= n) {
+      size_t fs = (size_t)src[pos] | ((size_t)src[pos + 1] << 8) | ((size_t)src[pos + 2] << 16) | ((size_t)src[pos + 3] << 24);
+      if (fs > n - pos - 12) break;
+      if (cats_vpxs__add(v, src + pos + 12, fs, 0)) goto fail;
+      pos += 12 + fs;
+    }
+    v->fps_num = den && num ? den : 30;
+    v->fps_den = den && num ? num : 1;
+  } else goto fail;
+  if (!v->codec || !v->count) goto fail;
+  v->base = (uint32_t *)malloc(v->count * sizeof *v->base);
+  if (!v->base) goto fail;
+  if (v->codec == 8) {                           /* exact: the frame tag carries show_frame */
+    uint32_t s = 0;
+    for (size_t i = 0; i < v->count; i++) { v->base[i] = s; s += v->pk[i].shown; }
+    v->frames = s;
+  } else {                                       /* VP9: one output frame per packet */
+    for (size_t i = 0; i < v->count; i++) v->base[i] = (uint32_t)i;
+    v->frames = v->count;
+  }
+  if (!v->frames) goto fail;
+  if (v->fps_num == 0) {                         /* Matroska: millisecond timecodes */
+    int64_t span = v->pts1 - v->pts0;
+    if (span > 0 && v->frames > 1) { v->fps_num = (uint32_t)((v->frames - 1) * 1000); v->fps_den = (uint32_t)span; }
+    else { v->fps_num = 30; v->fps_den = 1; }
+  }
+  /* The first decoded frame fixes the output size. */
+  if (cats_vpxs__reset(v, 0)) goto fail;
+  while (v->have < 0) {
+    int rc = cats_vpxs__step(v);
+    if (rc < 0) goto fail;
+  }
+  if (v->d8) { v->width = v->d8->width; v->height = v->d8->height; }
+  else { v->width = (unsigned)v->d9->out->w; v->height = (unsigned)v->d9->out->h; }
+  if (!v->width || !v->height) goto fail;
+  return v;
+fail:
+  cats_vpxs_close(v);
+  return NULL;
+}
+
 #endif /* CATS_VPX_API_V1 */
 
 /* ==== cats common API (end) ==== */

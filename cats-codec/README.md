@@ -180,7 +180,7 @@ The runtime RPM installs `libfdk-aac.so.2` under `/usr/lib64/cats-fdk-aac`. Sele
 
 ## PNG 1.2 screenshot and libsndfile WAV compatibility on Berry Linux
 
-The runtime RPM installs `libpng12.so.0` under `/usr/lib64/cats-png12`. DOSBox can select it using `LD_LIBRARY_PATH=/usr/lib64/cats-png12 dosbox`. It buffers 8-bit indexed, RGB and RGBA screenshots until the final row and writes them with the CATS PNG compressor. The compression setters accept DOSBox's settings, while CATS chooses the compression parameters. PNG reading and the remaining libpng 1.2 API require the distribution library.
+The runtime RPM installs `libpng12.so.0` under `/usr/lib64/cats-png12`. DOSBox can select it using `LD_LIBRARY_PATH=/usr/lib64/cats-png12 dosbox`. It buffers 8-bit indexed, RGB and RGBA screenshots until the final row and writes them with the CATS PNG compressor. The compatibility library also exports the `PNG12_0` symbols used by WPS Office's Qt4. PNG reading and writes using custom I/O, metadata, or additional image formats use libpng 1.6. Building the adapter requires the `libpng16` pkg-config module and its development headers.
 
 The runtime RPM installs `libsndfile.so.1` under `/usr/lib64/cats-sndfile`. The PipeWire filter-chain plugin can use it to open, seek and read floating-point samples from local WAV and RF64 impulse responses. It uses the CATS WAV scanner and supports integer PCM, IEEE floating point, A-law and mu-law from 8 to 192 kHz, up to eight channels and 1 GiB per file. Nonfinite samples are replaced with zero. Writing, virtual I/O, other containers and the remaining libsndfile API require the distribution library.
 

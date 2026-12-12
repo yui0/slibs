@@ -150,8 +150,10 @@ PNG12_INSTALL_LIBDIR ?= $(LIBDIR)/cats-png12
 WITH_PNG12 ?= 1
 ifeq ($(WITH_PNG12),1)
 PNG12_SHARED := $(B)/libpng12.so.0
+PNG16_LIBS := $(shell $(PKG_CONFIG) --libs libpng16)
+$(B)/png12.o: CPPFLAGS += $(shell $(PKG_CONFIG) --cflags libpng16)
 $(PNG12_SHARED): $(B)/png12.o png12.map Makefile
-	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,png12.map $< -o $@
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,png12.map $< -Wl,--push-state,--no-as-needed $(PNG16_LIBS) -Wl,--pop-state -ldl -pthread -o $@
 endif
 
 SNDFILE_INSTALL_LIBDIR ?= $(LIBDIR)/cats-sndfile
@@ -171,6 +173,22 @@ $(GIFLIB_ABI): $(B)/giflib.o giflib.map Makefile
 endif
 
 VPX_INSTALL_LIBDIR ?= $(LIBDIR)/cats-libvpx
+DAV1D_INSTALL_LIBDIR ?= $(LIBDIR)/cats-libdav1d
+WITH_DAV1D ?= 1
+ifeq ($(WITH_DAV1D),1)
+DAV1D_ABI := $(B)/libdav1d.so.7
+$(B)/dav1d.o: CPPFLAGS += -I../include
+$(DAV1D_ABI): $(B)/dav1d.o dav1d.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,dav1d.map $< -lm -o $@
+endif
+AOM_INSTALL_LIBDIR ?= $(LIBDIR)/cats-libaom
+WITH_AOM ?= 1
+ifeq ($(WITH_AOM),1)
+AOM_ABI := $(B)/libaom.so.3
+$(B)/aom.o: CPPFLAGS += -I../include
+$(AOM_ABI): $(B)/aom.o aom.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,aom.map $< -lm -o $@
+endif
 WITH_VPX ?= 1
 ifeq ($(WITH_VPX),1)
 VPX_ABI := $(B)/libvpx.so.9
@@ -274,7 +292,7 @@ test-openjph-abi: $(B)/test_openjph_abi
 test: test-openjph-abi
 endif
 
-shared: $(OPENH264_ABI) $(OPENJPH_ABI) $(LAME_ABI) $(OPUS_ABI) $(GIFLIB_ABI) $(VPX_ABI) $(WEBP_ABI) $(WEBPDECODER_ABI) $(WEBPDEMUX_ABI) $(WEBPMUX_ABI) $(SHARPYUV_ABI) $(JXL_ABI) $(JXL_THREADS_ABI) $(JXL_CMS_ABI) $(MPG123_ABI) $(PNG12_SHARED) $(SNDFILE_SHARED) $(SHARED_LINKS) $(FDK_AAC_SHARED) $(AVDEVICE_ABI) $(POSTPROC_SHARED) $(AVRESAMPLE_SHARED) $(GDK_LINK) $(GDK_QUERY) $(GDK_TOOLS) $(GST_LINK) $(FLAC_LINKS) $(OGG_SHARED)
+shared: $(OPENH264_ABI) $(OPENJPH_ABI) $(LAME_ABI) $(OPUS_ABI) $(GIFLIB_ABI) $(VPX_ABI) $(DAV1D_ABI) $(AOM_ABI) $(WEBP_ABI) $(WEBPDECODER_ABI) $(WEBPDEMUX_ABI) $(WEBPMUX_ABI) $(SHARPYUV_ABI) $(JXL_ABI) $(JXL_THREADS_ABI) $(JXL_CMS_ABI) $(MPG123_ABI) $(PNG12_SHARED) $(SNDFILE_SHARED) $(SHARED_LINKS) $(FDK_AAC_SHARED) $(AVDEVICE_ABI) $(POSTPROC_SHARED) $(AVRESAMPLE_SHARED) $(GDK_LINK) $(GDK_QUERY) $(GDK_TOOLS) $(GST_LINK) $(FLAC_LINKS) $(OGG_SHARED)
 
 $(B)/%.o: %.c Makefile | $(B)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
@@ -345,7 +363,7 @@ $(GST_TEST): tests/test_gstreamer.c $(GST_LINK)
 endif
 
 ifeq ($(WITH_LMPLAYER),1)
-$(LMPLAYER): ../lmplayer.c $(SHARED) Makefile
+$(LMPLAYER): ../lmplayer.c ../lmstream.h $(wildcard ../include/cats_opus.h ../include/cats_av1s.h ../include/cats_hevcs.h ../include/cats_ts.h ../include/cats_avi.h ../include/cats_msmpeg4.h ../include/cats_msmpeg4_tables.h ../include/cats_mkv.h ../include/cats_avc.h ../include/cats_aac.h ../include/cats_vorbis.h) $(SHARED) Makefile
 	$(CC) -std=gnu11 -O2 -fPIE -I../include -Iinclude $(CPPFLAGS) $(LMPLAYER_CFLAGS) $(LDFLAGS) $< $(SHARED) $(LMPLAYER_LIBS) \
 	  -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../$(notdir $(LIBDIR))/cats-libav' -o $@
 endif
@@ -513,6 +531,14 @@ endif
 ifeq ($(WITH_GIFLIB),1)
 	install -Dpm0755 $(GIFLIB_ABI) $(DESTDIR)$(GIFLIB_INSTALL_LIBDIR)/$(notdir $(GIFLIB_ABI))
 	ln -sfn $(notdir $(GIFLIB_ABI)) $(DESTDIR)$(GIFLIB_INSTALL_LIBDIR)/libgif.so
+endif
+ifeq ($(WITH_DAV1D),1)
+	install -Dpm0755 $(DAV1D_ABI) $(DESTDIR)$(DAV1D_INSTALL_LIBDIR)/$(notdir $(DAV1D_ABI))
+	ln -sfn $(notdir $(DAV1D_ABI)) $(DESTDIR)$(DAV1D_INSTALL_LIBDIR)/libdav1d.so
+endif
+ifeq ($(WITH_AOM),1)
+	install -Dpm0755 $(AOM_ABI) $(DESTDIR)$(AOM_INSTALL_LIBDIR)/$(notdir $(AOM_ABI))
+	ln -sfn $(notdir $(AOM_ABI)) $(DESTDIR)$(AOM_INSTALL_LIBDIR)/libaom.so
 endif
 ifeq ($(WITH_VPX),1)
 	install -Dpm0755 $(VPX_ABI) $(DESTDIR)$(VPX_INSTALL_LIBDIR)/$(notdir $(VPX_ABI))

@@ -16478,6 +16478,7 @@ typedef struct {
   uint32_t count, fixed, chunk_count, runs, rate, delta, width, height;
   int64_t origin;
   unsigned offset_bytes, nal_bytes;
+  int lenient;                  /* streaming player: accept VFR timing / non-CFR composition (delta = mean) */
 } cats_h264__mp4_track;
 
 static inline uint32_t cats_h264__mp4_word(const uint8_t *p)
@@ -16497,21 +16498,30 @@ static inline int cats_h264__mp4_timing(cats_h264__mp4_span1474 table, cats_h264
     return -1;
   }
   uint32_t count = 0;
+  uint64_t total = 0;
   for (uint32_t i = 0; i < entries; ++i) {
     const uint8_t *entry = stts.p + 8 + (size_t)i * 8;
     uint32_t n = cats_h264__mp4_word(entry), delta = cats_h264__mp4_word(entry + 4);
-    if (!n || n > video->count - count || delta != video->delta) {
+    if (!n || n > video->count - count || (!video->lenient && delta != video->delta)) {
       return -1;
     }
+    total += (uint64_t)n * delta;
     count += n;
   }
-  return count == video->count ? 0 : -1;
+  if (count != video->count) {
+    return -1;
+  }
+  if (video->lenient) {
+    uint64_t mean = (total + count / 2) / count;
+    if (mean) video->delta = (uint32_t)mean;
+  }
+  return 0;
 }
 
 static inline int cats_h264__mp4_composition(cats_h264__mp4_span1474 table, cats_h264__mp4_track *video)
 {
   cats_h264__mp4_span1474 ctts = {0};
-  if (cats_h264__mp4_child1474(table, "ctts", &ctts)) {
+  if (video->lenient || cats_h264__mp4_child1474(table, "ctts", &ctts)) {
     video->origin = 0;
     return 0;
   }
@@ -16650,24 +16660,32 @@ static inline int cats_h264__mp4_sample_tables(cats_h264__mp4_span1474 table, ca
 
 static inline int cats_h264__mp4_parse_avcc(cats_h264__mp4_span1474 config, cats_h264__mp4_track *video)
 {
-  if (config.n < 12 || config.p[0] != 1 || (config.p[5] & 31) != 1) {
+  if (config.n < 12 || config.p[0] != 1 || !(config.p[5] & 31)) {
     return -1;
   }
   video->nal_bytes = (config.p[4] & 3) + 1;
-  size_t sps = (size_t)cats_h264__mp4_read1474(config.p + 6, 2);
-  if (video->nal_bytes == 3 || !sps || sps > config.n - 11 || config.p[8] != 0x67 || config.p[8 + sps] != 1) {
-    return -1;
+  if (video->nal_bytes == 3) return -1;
+  /* several parameter sets may be listed (often duplicates): the first SPS and the first PPS are used */
+  cats_h264__mp4_span1474 sps = {0}, pps = {0};
+  size_t at = 6;
+  for (unsigned k = 0, ns = config.p[5] & 31u; k < ns; ++k) {
+    if (at + 2 > config.n) return -1;
+    size_t l = (size_t)cats_h264__mp4_read1474(config.p + at, 2);
+    if (!l || l > config.n - at - 2) return -1;
+    if (!k) sps = (cats_h264__mp4_span1474) {config.p + at + 2, l};
+    at += 2 + l;
   }
-  size_t pps = (size_t)cats_h264__mp4_read1474(config.p + 9 + sps, 2);
-  if (!pps || pps > config.n - 11 - sps || config.p[11 + sps] != 0x68) {
-    return -1;
+  if (at + 1 > config.n || !config.p[at]) return -1;
+  for (unsigned k = 0, np = config.p[at++]; k < np; ++k) {
+    if (at + 2 > config.n) return -1;
+    size_t l = (size_t)cats_h264__mp4_read1474(config.p + at, 2);
+    if (!l || l > config.n - at - 2) return -1;
+    if (!k) pps = (cats_h264__mp4_span1474) {config.p + at + 2, l};
+    at += 2 + l;
   }
-  video->sps = (cats_h264__mp4_span1474) {
-    config.p + 8, sps
-  };
-  video->pps = (cats_h264__mp4_span1474) {
-    config.p + 11 + sps, pps
-  };
+  if ((sps.p[0] & 31) != 7 || (pps.p[0] & 31) != 8) return -1;
+  video->sps = sps;
+  video->pps = pps;
   return 0;
 }
 

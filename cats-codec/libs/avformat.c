@@ -2556,6 +2556,7 @@ int cats_shared_hevc_mov_decode(const uint8_t *src, size_t n, cats_video *out)
     previous_duration = pkt->duration;
     av_packet_unref(pkt);
   }
+  if (!r) r = chd_video_flush(&decoder, out, &capacity);
   chd_dec_free(&decoder);
   if (!r && !out->frames) r = CATS_ERR_DECODE;
 done:

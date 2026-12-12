@@ -6,11 +6,12 @@
 #
 # SPDX-License-Identifier: MPL-2.0
 
-%bcond_without legacy_avdevice
+# --with legacy_avdevice: also build the libavdevice 55 compat layer (needs the ffmpeg 2.2 devel .pc files).
+%bcond_with legacy_avdevice
 # --with ffmpeg_replace: also replace the ffmpeg 2.2.3 package (see below).
 %bcond_with ffmpeg_replace
-# --without ffplay: skip cats-ffplay (needs SDL2 development files).
-%bcond_without ffplay
+# --with ffplay: also build cats-ffplay (needs SDL2 development files).
+%bcond_with ffplay
 # --without lmplayer: build lmplayer (luna-ui GUI player, GLFW/OpenGL, slibs/alsa.h audio).
 # luna-ui and slibs/alsa.h are vendored under third_party/.
 %bcond_without lmplayer
@@ -22,10 +23,12 @@
 %bcond_without giflib
 %bcond_without webp
 %bcond_without vpx
+%bcond_without dav1d
+%bcond_without aom
 %bcond_without openh264
 %bcond_without openjph
 
-%global libs_flags WITH_ALSA=1 WITH_FDK_AAC=%{with fdk_aac} WITH_PNG12=%{with png12} WITH_SNDFILE=%{with sndfile} WITH_GIFLIB=%{with giflib} WITH_WEBP=%{with webp} WITH_VPX=%{with vpx} WITH_OPENH264=%{with openh264} WITH_OPENJPH=%{with openjph} WITH_LEGACY_AVDEVICE=%{use_avdev} WITH_GDK_PIXBUF=1 WITH_GSTREAMER=1 WITH_OGG=1 WITH_FFPLAY=%{with ffplay} WITH_LMPLAYER=%{with lmplayer} LUNA_UI_DIR="$PWD/%{luna_ui_dir}" SLIBS_DIR="$PWD/%{slibs_dir}" PREFIX="%{_prefix}" LIBDIR="%{_libdir}" INCLUDEDIR="%{_includedir}" OPENJPH_INSTALL_LIBDIR="%{_libdir}" OPENJPH_INSTALL_INCLUDEDIR="%{_includedir}"
+%global libs_flags WITH_ALSA=1 WITH_FDK_AAC=%{with fdk_aac} WITH_PNG12=%{with png12} WITH_SNDFILE=%{with sndfile} WITH_GIFLIB=%{with giflib} WITH_WEBP=%{with webp} WITH_VPX=%{with vpx} WITH_DAV1D=%{with dav1d} WITH_AOM=%{with aom} WITH_OPENH264=%{with openh264} WITH_OPENJPH=%{with openjph} WITH_LEGACY_AVDEVICE=%{use_avdev} WITH_GDK_PIXBUF=1 WITH_GSTREAMER=1 WITH_OGG=1 WITH_FFPLAY=%{with ffplay} WITH_LMPLAYER=%{with lmplayer} LUNA_UI_DIR="$PWD/%{luna_ui_dir}" SLIBS_DIR="$PWD/%{slibs_dir}" PREFIX="%{_prefix}" LIBDIR="%{_libdir}" INCLUDEDIR="%{_includedir}" OPENJPH_INSTALL_LIBDIR="%{_libdir}" OPENJPH_INSTALL_INCLUDEDIR="%{_includedir}"
 # The libav 55 avdevice shim needs the system FFmpeg libraries, so it is not
 # built when that package is replaced.
 %global use_avdev 0
@@ -42,7 +45,7 @@
 
 Name:           cats-codec
 Version:        %{build_date}
-Release:        b3
+Release:        b1
 Summary:        C codecs, FFmpeg-style converter and multimedia compatibility libraries
 
 # Project code is MPL-2.0; a few bundled sections keep their BSD/MIT notices
@@ -61,6 +64,9 @@ BuildRequires:  pkgconfig(cairo)
 BuildRequires:  pkgconfig(libxml-2.0)
 BuildRequires:  gobject-introspection
 BuildRequires:  pkgconfig(alsa)
+%if %{with png12}
+BuildRequires:  pkgconfig(libpng16)
+%endif
 %if %{use_avdev}
 BuildRequires:  pkgconfig(libavformat) = 55.33.100
 BuildRequires:  pkgconfig(libavcodec) = 55.52.102
@@ -96,6 +102,12 @@ Obsoletes:      libwebp < 1.6.0-100
 Provides:       libvpx = 1.15.0-100
 Provides:       libvpx%{?_isa} = 1.15.0-100
 Obsoletes:      libvpx < 1.15.0-100
+Provides:       libdav1d = 1.5.3-100
+Provides:       libdav1d%{?_isa} = 1.5.3-100
+Obsoletes:      libdav1d < 1.5.3-100
+Provides:       libaom = 3.13.3-100
+Provides:       libaom%{?_isa} = 3.13.3-100
+Obsoletes:      libaom < 3.13.3-100
 Provides:       lame-libs = 3.100-100
 Provides:       lame-libs%{?_isa} = 3.100-100
 Obsoletes:      lame-libs < 3.100-100
@@ -146,7 +158,7 @@ cats_<codec>_{image,audio}_{decode,encode}.
 
 This package provides FFmpeg-style conversion, probing and playback commands
 and shared CATS codecs. It replaces the distribution packages flac-libs,
-libogg, giflib, libwebp, libvpx, libjxl, lame-libs, mpg123-libs, libpng12, libsndfile, opus,
+libogg, giflib, libwebp, libvpx, libdav1d, libaom, libjxl, lame-libs, mpg123-libs, libpng12, libsndfile, opus,
 fdk-aac-free and gdk-pixbuf2 (libraries, plus gdk-pixbuf-query-loaders-64, gdk-pixbuf-csource and gdk-pixbuf-pixdata)
 with the same sonames in %{_libdir}. Built with `--with ffmpeg_replace` it also
 replaces ffmpeg and provides ffmpeg, ffprobe and ffplay (command line and
@@ -173,6 +185,10 @@ Provides:       libwebp-devel = 1.6.0-100
 Obsoletes:      libwebp-devel < 1.6.0-100
 Provides:       libvpx-devel = 1.15.0-100
 Obsoletes:      libvpx-devel < 1.15.0-100
+Provides:       libdav1d-devel = 1.5.3-100
+Obsoletes:      libdav1d-devel < 1.5.3-100
+Provides:       libaom-devel = 3.13.3-100
+Obsoletes:      libaom-devel < 3.13.3-100
 Provides:       lame-devel = 3.100-100
 Obsoletes:      lame-devel < 3.100-100
 Provides:       mpg123-devel = 1.32.10-100
@@ -256,7 +272,7 @@ install -pm0644 include/*.h %{buildroot}%{_includedir}/%{name}/
 %{__make} -C libs install %{libs_flags} BINDIR="%{_bindir}" DESTDIR="%{buildroot}" \
   FLAC_INSTALL_LIBDIR="%{_libdir}" OGG_INSTALL_LIBDIR="%{_libdir}" LAME_INSTALL_LIBDIR="%{_libdir}" \
   OPENH264_INSTALL_LIBDIR="%{_libdir}" \
-  OPUS_INSTALL_LIBDIR="%{_libdir}" MPG123_INSTALL_LIBDIR="%{_libdir}" GIFLIB_INSTALL_LIBDIR="%{_libdir}" WEBP_INSTALL_LIBDIR="%{_libdir}" VPX_INSTALL_LIBDIR="%{_libdir}" JXL_INSTALL_LIBDIR="%{_libdir}" \
+  OPUS_INSTALL_LIBDIR="%{_libdir}" MPG123_INSTALL_LIBDIR="%{_libdir}" GIFLIB_INSTALL_LIBDIR="%{_libdir}" WEBP_INSTALL_LIBDIR="%{_libdir}" VPX_INSTALL_LIBDIR="%{_libdir}" DAV1D_INSTALL_LIBDIR="%{_libdir}" AOM_INSTALL_LIBDIR="%{_libdir}" JXL_INSTALL_LIBDIR="%{_libdir}" \
   PNG12_INSTALL_LIBDIR="%{_libdir}" SNDFILE_INSTALL_LIBDIR="%{_libdir}" FDK_INSTALL_LIBDIR="%{_libdir}"
 
 cd %{buildroot}%{_libdir}
@@ -349,6 +365,12 @@ install -pm0644 libs/openjph-config-version.cmake %{buildroot}%{_libdir}/cmake/o
 %{_libdir}/libwebpmux.so.3
 %{_libdir}/libsharpyuv.so.0
 %{_libdir}/libvpx.so.9
+%if %{with dav1d}
+%{_libdir}/libdav1d.so.7
+%endif
+%if %{with aom}
+%{_libdir}/libaom.so.3
+%endif
 %if %{with openh264}
 %{_libdir}/libopenh264.so.8
 %endif
@@ -422,6 +444,12 @@ install -pm0644 libs/openjph-config-version.cmake %{buildroot}%{_libdir}/cmake/o
 %{_libdir}/libwebpmux.so
 %{_libdir}/libsharpyuv.so
 %{_libdir}/libvpx.so
+%if %{with dav1d}
+%{_libdir}/libdav1d.so
+%endif
+%if %{with aom}
+%{_libdir}/libaom.so
+%endif
 %{_libdir}/libjxl.so
 %{_libdir}/libjxl_threads.so
 %{_libdir}/libmp3lame.so
@@ -442,6 +470,10 @@ install -pm0644 libs/openjph-config-version.cmake %{buildroot}%{_libdir}/cmake/o
 %{_libdir}/cats-gstreamer/libgstreamer-1.0.so
 
 %changelog
+* Sat Dec 12 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261212-b1
+- Add HEVC P/B picture decoding and streaming (cats_hevcs.h: mp4, Matroska, MPEG-TS, Annex B) and use it in lmplayer.
+- Add libdav1d.so.7 (dav1d 1.5.3 API, output identical to dav1d) and libaom.so.3 (libaom 3.13 decoder API; encoder entry points report unsupported) replacements, built by default (`--without dav1d`, `--without aom` to skip).
+
 * Fri Dec 11 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261211-b1
 - Add lmplayer (built by default, `--without lmplayer` to skip; luna-ui and alsa.h vendored in third_party/): luna-ui GUI player using the CATS decoders and slibs/alsa.h (linear resampler, no SDL2), with lmplayer.desktop.
 

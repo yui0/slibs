@@ -397,8 +397,9 @@ static int cats_avif__find_box(cats_heif__span s, uint32_t type, cats_heif__box 
   return -1;
 }
 
-/* Parse one 'trak'. Returns 0 with the sample tables filled, 1 if it is not an AV1 track, -1 on error. */
-static int cats_avif__parse_trak(cats_heif__span trak, cats_avif__trak *t)
+/* Parse one 'trak' whose first sample entry is fcc_a or fcc_b (config box cfg_fcc). Returns 0 with the sample tables filled,
+ * 1 if it is a track of another kind, -1 on error. */
+static int cats_avif__parse_trak_ex(cats_heif__span trak, cats_avif__trak *t, uint32_t fcc_a, uint32_t fcc_b, uint32_t cfg_fcc)
 {
   cats_heif__box b, mdia, minf, stbl, x;
   uint64_t v, full, cnt;
@@ -426,13 +427,13 @@ static int cats_avif__parse_trak(cats_heif__span trak, cats_avif__trak *t)
     cats_heif__span s = b.data; cats_heif__box e;
     if (cats_heif__get(&s, 4, &full) || cats_heif__get(&s, 4, &cnt) || cnt < 1) return -1;
     if (cats_heif__next(&s, &e)) return -1;
-    if (e.type != CATS_HEIF__TAG('a','v','0','1')) return 1;
+    if (e.type != fcc_a && e.type != fcc_b) return 1;
     if (e.data.n < 78) return -1;
     {
       cats_heif__span cs = {e.data.p + 78, e.data.n - 78}; cats_heif__box cb;
       while (cs.n) {
         if (cats_heif__next(&cs, &cb)) break;
-        if (cb.type == CATS_HEIF__TAG('a','v','1','C')) { t->config = cb.data.p; t->config_size = cb.data.n; }
+        if (cb.type == cfg_fcc) { t->config = cb.data.p; t->config_size = cb.data.n; }
         else if (cb.type == CATS_HEIF__TAG('c','o','l','r') && cb.data.n >= 11 && cats_heif__big32(cb.data.p) == CATS_HEIF__TAG('n','c','l','x')) {
           t->matrix = ((unsigned)cb.data.p[8] << 8) | cb.data.p[9]; t->full_range = cb.data.p[10] >> 7; t->has_nclx = 1;
         }
@@ -498,6 +499,11 @@ out:
   free(chunk); free(s2c_first); free(s2c_n);
   if (rc) cats_avif__trak_free(t);
   return rc;
+}
+
+static int cats_avif__parse_trak(cats_heif__span trak, cats_avif__trak *t)
+{
+  return cats_avif__parse_trak_ex(trak, t, CATS_HEIF__TAG('a','v','0','1'), CATS_HEIF__TAG('a','v','0','1'), CATS_HEIF__TAG('a','v','1','C'));
 }
 
 /* Decode every sample of a track. mode 0 = RGBA frames, 1 = 8-bit luma (alpha) frames. */

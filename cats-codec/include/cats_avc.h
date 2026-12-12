@@ -28,6 +28,8 @@
 #define CATS_AVC_H
 
 #include "cats_h264.h"
+#include "cats_ts.h"
+#include "cats_mkv.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3037,7 +3039,9 @@ static inline int cats_avc_video_decode(const uint8_t *src, size_t n, cats_video
       const uint8_t *tag;
       if (cats_h264__mp4_box_next(file, &position, &box, &tag)) return CATS_ERR_FORMAT;
       if (!memcmp(tag, "moov", 4)) { if (movie.p) return CATS_ERR_FORMAT; movie = box; }
-      else if (!memcmp(tag, "mdat", 4)) { if (dc == 64) return CATS_ERR_FORMAT; data[dc++] = box; }
+      else if (!memcmp(tag, "mdat", 4)) { /* back-to-back mdat boxes are merged (interleaved files have hundreds) */
+        if (dc && data[dc-1].p + data[dc-1].n < box.p && box.p - (data[dc-1].p + data[dc-1].n) <= 16) data[dc-1].n = (size_t)(box.p - data[dc-1].p) + box.n;
+        else { if (dc >= 64) return CATS_ERR_FORMAT; data[dc++] = box; } }
       else if (!memcmp(tag, "moof", 4)) return CATS_ERR_UNSUPPORTED;
     }
     cats_h264__mp4_track video = {0};
@@ -3090,6 +3094,7 @@ static inline int cats_h264_file_decode(const uint8_t *data, size_t n, cats_vide
  *   cats_m4s_video_get(v, display_frame, rgba);              // RGBA, width*height*4; restarts at the
  *                                                            // previous IDR for backward/far seeks
  * Sequential forward access is incremental; skipped frames are decoded but not converted. */
+#define CATS_M4S_VIDEO_RING 24      /* > the 16-frame reorder window: a flush at an IDR emits a burst */
 typedef struct {
   const uint8_t *file;
   cats_h264__mp4_track tr;
@@ -3107,6 +3112,15 @@ typedef struct {
   uint64_t want;
   uint8_t *dst;
   int got;
+  /* Frames emitted ahead of `want` by one decode call (reorder delay) are kept so that sequential access never
+   * has to restart at the previous keyframe. */
+  uint8_t *ring[CATS_M4S_VIDEO_RING];
+  uint64_t ridx[CATS_M4S_VIDEO_RING];
+  uint8_t rok[CATS_M4S_VIDEO_RING];
+  /* transport stream input: access units are runs of file segments (sp/sn unused) */
+  cats_ts *ts;
+  uint8_t *gbuf;
+  size_t gcap;
 } cats_m4s_video;
 
 static inline void cats_m4s_video_close(cats_m4s_video *v)
@@ -3114,6 +3128,8 @@ static inline void cats_m4s_video_close(cats_m4s_video *v)
   if (!v) return;
   if (v->d) cats_avc_free(v->d);
   free(v->sp); free(v->sn); free(v->key);
+  cats_ts_free(v->ts); free(v->gbuf);
+  for (int i = 0; i < CATS_M4S_VIDEO_RING; i++) free(v->ring[i]);
   free(v);
 }
 
@@ -3123,14 +3139,43 @@ static inline void cats_m4s_video__cb(void *user, const cats_avc_frame *f)
 {
   cats_m4s_video *v = (cats_m4s_video *)user;
   uint64_t idx = v->out_idx++;
-  if (idx == v->want && v->dst && f->width == v->width && f->height == v->height) {
-    cats_avc_frame_to_rgba(f, v->dst);
-    v->got = 1;
+  if (!v->dst || idx < v->want || idx >= v->want + CATS_M4S_VIDEO_RING || f->width != v->width || f->height != v->height) return;
+  unsigned s = (unsigned)(idx % CATS_M4S_VIDEO_RING);
+  if (!v->ring[s]) {
+    v->ring[s] = (uint8_t *)malloc((size_t)v->width * v->height + 2 * (size_t)((v->width + 1) / 2) * ((v->height + 1) / 2));
+    if (!v->ring[s]) return;
   }
+  {
+    unsigned cw = (v->width + 1) / 2, ch = (v->height + 1) / 2;
+    uint8_t *d0 = v->ring[s], *d1 = d0 + (size_t)v->width * v->height, *d2 = d1 + (size_t)cw * ch;
+    for (unsigned y = 0; y < v->height; y++) memcpy(d0 + (size_t)y * v->width, f->plane[0] + y * f->stride[0], v->width);
+    for (unsigned y = 0; y < ch; y++) {
+      memcpy(d1 + (size_t)y * cw, f->plane[1] + y * f->stride[1], cw);
+      memcpy(d2 + (size_t)y * cw, f->plane[2] + y * f->stride[2], cw);
+    }
+  }
+  v->ridx[s] = idx;
+  v->rok[s] = 1;
+  if (idx == v->want) v->got = 1;
+}
+
+static inline int cats_m4s_video__ring_rgba(cats_m4s_video *v, unsigned s, uint8_t *rgba)
+{
+  unsigned cw = (v->width + 1) / 2, ch = (v->height + 1) / 2;
+  cats_avc_frame f;
+  f.width = v->width; f.height = v->height;
+  f.plane[0] = v->ring[s];
+  f.plane[1] = f.plane[0] + (size_t)v->width * v->height;
+  f.plane[2] = f.plane[1] + (size_t)cw * ch;
+  f.stride[0] = v->width; f.stride[1] = f.stride[2] = cw;
+  f.poc = 0; f.timestamp = 0;
+  cats_avc_frame_to_rgba(&f, rgba);
+  return 0;
 }
 
 static inline int cats_m4s_video__feed_ps(cats_m4s_video *v)
 {
+  if (v->ts) return 0;                   /* parameter sets travel in-band in a transport stream */
   size_t n = v->tr.sps.n + v->tr.pps.n + 8;
   uint8_t *b = (uint8_t *)malloc(n);
   if (!b) return -1;
@@ -3152,10 +3197,34 @@ static inline int cats_m4s_video__reset(cats_m4s_video *v, uint32_t k)
   v->d = cats_avc_new();
   if (!v->d) return -1;
   v->next = k;
+  memset(v->rok, 0, sizeof v->rok);
   v->out_idx = k;            /* display index of an IDR == its decode index */
   if (cats_m4s_video__feed_ps(v)) return -1;
   v->out_idx = k;
   return 0;
+}
+
+/* Concatenates the segments of transport-stream access unit k into v->gbuf (at most `limit` bytes if non-zero). */
+static inline const uint8_t *cats_m4s_video__gather(cats_m4s_video *v, uint32_t k, size_t *n, size_t limit)
+{
+  const cats_ts *t = v->ts;
+  size_t total = 0;
+  for (uint32_t s = t->au[k]; s < t->au[k + 1]; s++) total += t->seg[s].len;
+  if (limit && total > limit) total = limit;
+  if (total > v->gcap) {
+    uint8_t *b = (uint8_t *)realloc(v->gbuf, total + total / 2);
+    if (!b) return NULL;
+    v->gbuf = b; v->gcap = total + total / 2;
+  }
+  size_t o = 0;
+  for (uint32_t s = t->au[k]; s < t->au[k + 1] && o < total; s++) {
+    size_t l = t->seg[s].len;
+    if (l > total - o) l = total - o;
+    memcpy(v->gbuf + o, t->file + t->seg[s].off, l);
+    o += l;
+  }
+  *n = total;
+  return v->gbuf;
 }
 
 /* Decode display frame `frame` (0-based, after the edit window) into rgba (width*height*4).
@@ -3167,6 +3236,8 @@ static inline int cats_m4s_video_get(cats_m4s_video *v, uint64_t frame, uint8_t 
   uint64_t want = frame + v->first;
   uint32_t kf = (uint32_t)(want < v->count ? want : v->count - 1);
   while (kf > 0 && !v->key[kf]) kf--;
+  unsigned s = (unsigned)(want % CATS_M4S_VIDEO_RING);
+  if (v->rok[s] && v->ridx[s] == want) return cats_m4s_video__ring_rgba(v, s, rgba);
   if (!v->d || want < v->out_idx || kf > v->out_idx) {
     if (cats_m4s_video__reset(v, kf)) return -1;
   }
@@ -3175,11 +3246,17 @@ static inline int cats_m4s_video_get(cats_m4s_video *v, uint64_t frame, uint8_t 
   v->got = 0;
   while (!v->got && v->next < v->count) {
     uint32_t k = v->next++;
-    cats_avc_decode(v->d, v->sp[k], v->sn[k], v->tr.nal_bytes, cats_m4s_video__cb, v);
+    if (v->ts) {
+      size_t n = 0;
+      const uint8_t *p = cats_m4s_video__gather(v, k, &n, 0);
+      if (p) cats_avc_decode(v->d, p, n, 0, cats_m4s_video__cb, v);
+    } else
+      cats_avc_decode(v->d, v->sp[k], v->sn[k], v->tr.nal_bytes, cats_m4s_video__cb, v);
   }
   if (!v->got) cats_avc_flush(v->d, cats_m4s_video__cb, v);
   v->dst = NULL;
-  return v->got ? 0 : -1;
+  if (!v->got) return -1;
+  return cats_m4s_video__ring_rgba(v, s, rgba);
 }
 
 static inline cats_m4s_video *cats_m4s_video_open(const uint8_t *src, size_t n)
@@ -3192,13 +3269,16 @@ static inline cats_m4s_video *cats_m4s_video_open(const uint8_t *src, size_t n)
     const uint8_t *tag;
     if (cats_h264__mp4_box_next(file, &position, &box, &tag)) return NULL;
     if (!memcmp(tag, "moov", 4)) { if (movie.p) return NULL; movie = box; }
-    else if (!memcmp(tag, "mdat", 4)) { if (dc == 64) return NULL; data[dc++] = box; }
+    else if (!memcmp(tag, "mdat", 4)) { /* back-to-back mdat boxes are merged */
+      if (dc && data[dc-1].p + data[dc-1].n < box.p && box.p - (data[dc-1].p + data[dc-1].n) <= 16) data[dc-1].n = (size_t)(box.p - data[dc-1].p) + box.n;
+        else { if (dc >= 64) return NULL; data[dc++] = box; } }
     else if (!memcmp(tag, "moof", 4)) return NULL;
   }
   if (!movie.p || !dc) return NULL;
   cats_m4s_video *v = (cats_m4s_video *)calloc(1, sizeof *v);
   if (!v) return NULL;
   v->file = src;
+  v->tr.lenient = 1;
   if (cats_h264__mp4_video_track(movie, SIZE_MAX / 8, &v->tr, &track)) goto fail;
   cats_h264__mp4_track *t = &v->tr;
   v->count = t->count;
@@ -3251,6 +3331,167 @@ static inline cats_m4s_video *cats_m4s_video_open(const uint8_t *src, size_t n)
     v->first = first;
     v->shown = shown;
   }
+  return v;
+fail:
+  cats_m4s_video_close(v);
+  return NULL;
+}
+
+/* Streaming H.264 from an MPEG-2 transport stream (see cats_ts.h): takes the video access units out of `t`
+ * (t->seg/au/pts are cleared on success; t->file must stay mapped). NULL if there is no decodable H.264. */
+typedef struct { unsigned w, h; int got; } cats_m4s_video__probe;
+static inline void cats_m4s_video__probe_cb(void *user, const cats_avc_frame *f)
+{
+  cats_m4s_video__probe *p = (cats_m4s_video__probe *)user;
+  if (!p->got) { p->w = f->width; p->h = f->height; p->got = 1; }
+}
+static inline int cats_m4s_video__cmp64(const void *a, const void *b)
+{
+  int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+  return x < y ? -1 : x > y;
+}
+
+static inline cats_m4s_video *cats_m4s_video_open_ts(cats_ts *t)
+{
+  if (!t || t->count < 2 || !t->seg) return NULL;
+  cats_m4s_video *v = (cats_m4s_video *)calloc(1, sizeof *v);
+  if (!v) return NULL;
+  v->file = t->file;
+  v->count = (uint32_t)t->count;
+  v->key = (uint8_t *)calloc(v->count, 1);
+  if (!v->key) goto fail;
+  /* the view of t that the gather helper uses (borrowed until the move below) */
+  cats_ts view = *t;
+  v->ts = &view;
+  for (uint32_t k = 0; k < v->count; k++) {
+    size_t n = 0;
+    const uint8_t *p = cats_m4s_video__gather(v, k, &n, 4096);
+    int sps = 0, idr = 0;
+    for (size_t i = 0; p && i + 4 < n; i++)
+      if (!p[i] && !p[i + 1] && p[i + 2] == 1) {
+        unsigned ty = p[i + 3] & 31;
+        if (ty == 7) sps = 1;
+        else if (ty == 5) idr = 1;
+        i += 2;
+      }
+    v->key[k] = sps && idr;
+  }
+  uint32_t first = 0;
+  while (first < v->count && !v->key[first]) first++;
+  if (first >= v->count) goto fail;
+  /* frame size: decode the first keyframe */
+  {
+    cats_m4s_video__probe pr = {0, 0, 0};
+    cats_avc *d = cats_avc_new();
+    size_t n = 0;
+    const uint8_t *p = d ? cats_m4s_video__gather(v, first, &n, 0) : NULL;
+    if (p) {
+      cats_avc_decode(d, p, n, 0, cats_m4s_video__probe_cb, &pr);
+      if (!pr.got) cats_avc_flush(d, cats_m4s_video__probe_cb, &pr);
+    }
+    if (d) cats_avc_free(d);
+    if (!pr.got || !pr.w || !pr.h) goto fail;
+    v->width = pr.w;
+    v->height = pr.h;
+  }
+  /* frame rate: smallest positive presentation-time step among the first AUs */
+  {
+    size_t m = v->count < 256 ? v->count : 256, c = 0;
+    int64_t tmp[256], best = 0;
+    for (size_t i = 0; i < m; i++) if (t->pts[i] >= 0) tmp[c++] = t->pts[i];
+    qsort(tmp, c, sizeof *tmp, cats_m4s_video__cmp64);
+    for (size_t i = 1; i < c; i++) {
+      int64_t d = tmp[i] - tmp[i - 1];
+      if (d > 0 && (!best || d < best)) best = d;
+    }
+    if (best < 900 || best > 9000) best = 3003;   /* 29.97 fps */
+    v->fps_num = 90000;
+    v->fps_den = (uint32_t)best;
+  }
+  v->ts = NULL;
+  free(v->gbuf);
+  v->gbuf = NULL; v->gcap = 0;
+  v->ts = (cats_ts *)calloc(1, sizeof *v->ts);
+  if (!v->ts) goto fail;
+  *v->ts = *t;
+  t->seg = NULL; t->au = NULL; t->pts = NULL; t->nseg = t->cseg = t->count = t->cau = 0;
+  v->first = first;
+  v->shown = v->count - first;
+  return v;
+fail:
+  if (v->ts == &view) v->ts = NULL;
+  cats_m4s_video_close(v);
+  return NULL;
+}
+
+/* Streaming H.264 from a Matroska file (V_MPEG4/ISO/AVC track, see cats_mkv.h). NULL if there is none. */
+static inline cats_m4s_video *cats_m4s_video_open_mkv(const cats_mkv *m)
+{
+  if (!m || m->vnum < 0 || m->vn < 2 || !m->vpriv || m->vpriv_n < 9 || m->vpriv[0] != 1) return NULL;
+  cats_m4s_video *v = (cats_m4s_video *)calloc(1, sizeof *v);
+  if (!v) return NULL;
+  const uint8_t *c = m->vpriv, *e = c + m->vpriv_n;
+  v->file = m->file;
+  v->tr.nal_bytes = (c[4] & 3) + 1u;
+  if ((c[5] & 31) < 1) goto fail;
+  size_t sl = (size_t)c[6] << 8 | c[7];
+  if (8 + sl + 3 > m->vpriv_n) goto fail;
+  v->tr.sps.p = c + 8; v->tr.sps.n = sl;
+  const uint8_t *q = c + 8 + sl;
+  if (q[0] < 1 || q + 3 > e) goto fail;
+  size_t pl = (size_t)q[1] << 8 | q[2];
+  if (q + 3 + pl > e) goto fail;
+  v->tr.pps.p = q + 3; v->tr.pps.n = pl;
+  v->count = (uint32_t)m->vn;
+  v->sp = (const uint8_t **)malloc((size_t)v->count * sizeof *v->sp);
+  v->sn = (uint32_t *)malloc((size_t)v->count * sizeof *v->sn);
+  v->key = (uint8_t *)calloc(v->count, 1);
+  if (!v->sp || !v->sn || !v->key) goto fail;
+  for (uint32_t k = 0; k < v->count; k++) {
+    v->sp[k] = m->vp[k].p;
+    v->sn[k] = m->vp[k].n;
+    size_t o = 0, size = v->sn[k];
+    while (o + v->tr.nal_bytes <= size) {
+      size_t l = 0;
+      for (unsigned b = 0; b < v->tr.nal_bytes; b++) l = (l << 8) | v->sp[k][o + b];
+      o += v->tr.nal_bytes;
+      if (l == 0 || l > size - o) break;
+      if ((v->sp[k][o] & 31) == 5) { v->key[k] = 1; break; }
+      o += l;
+    }
+  }
+  uint32_t first = 0;
+  while (first < v->count && !v->key[first]) first++;
+  if (first >= v->count) goto fail;
+  {
+    cats_m4s_video__probe pr = {0, 0, 0};
+    cats_avc *d = cats_avc_new();
+    if (!d) goto fail;
+    v->d = d;
+    v->dst = NULL;
+    if (!cats_m4s_video__feed_ps(v)) {
+      cats_avc_decode(d, v->sp[first], v->sn[first], v->tr.nal_bytes, cats_m4s_video__probe_cb, &pr);
+      if (!pr.got) cats_avc_flush(d, cats_m4s_video__probe_cb, &pr);
+    }
+    cats_avc_free(d);
+    v->d = NULL;
+    if (!pr.got || !pr.w || !pr.h) goto fail;
+    v->width = pr.w; v->height = pr.h;
+  }
+  if (m->vdur) {
+    v->fps_num = 1000000000u; v->fps_den = (uint32_t)m->vdur;
+  } else {
+    size_t cnt = v->count < 256 ? v->count : 256, nt = 0;
+    int64_t tmp[256], best = 0;
+    for (size_t i = 0; i < cnt; i++) tmp[nt++] = m->vp[i].ts;
+    qsort(tmp, nt, sizeof *tmp, cats_m4s_video__cmp64);
+    for (size_t i = 1; i < nt; i++) { int64_t d = tmp[i] - tmp[i - 1]; if (d > 0 && (!best || d < best)) best = d; }
+    uint64_t ns = best ? (uint64_t)best * m->tscale : 33366667u;
+    if (ns < 8000000u || ns > 200000000u) ns = 33366667u;
+    v->fps_num = 1000000000u; v->fps_den = (uint32_t)ns;
+  }
+  v->first = first;
+  v->shown = v->count - first;
   return v;
 fail:
   cats_m4s_video_close(v);

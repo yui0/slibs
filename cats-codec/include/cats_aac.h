@@ -39,6 +39,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "cats_ts.h"
+#include "cats_mkv.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -3247,8 +3249,8 @@ static inline int cats_aac_decode_m4a(const uint8_t *file, size_t bytes, size_t 
       if (moov.p)return -1;
       moov = b;
     } else if (!memcmp(tag, "mdat", 4)) {
-      if (nd >= 64)return -1;
-      mdat[nd++] = b;
+      if (nd && mdat[nd-1].p + mdat[nd-1].n < b.p && b.p - (mdat[nd-1].p + mdat[nd-1].n) <= 16) mdat[nd-1].n = (size_t)(b.p - mdat[nd-1].p) + b.n;
+        else { if (nd >= 64) return -1; mdat[nd++] = b; }
     } else if (!memcmp(tag, "moof", 4))return -1;
   }
   if (!moov.p || !nd || !cats_aac__mp4_find(moov, "mvex", &track) || cats_aac__mp4_find(moov, "mvhd", &mvhd) || cats_aac__mp4_timescale(mvhd, &movie_rate) || cats_aac__mp4_track(moov, &track, &tab, &asc, &media_rate) || cats_aac__mp4_find(tab, "stsz", &sz) || cats_aac__mp4_find(tab, "stsc", &sc) || cats_aac__mp4_find(tab, "stts", &ts))return -1;
@@ -3355,12 +3357,13 @@ typedef struct {
   uint64_t want;                /* drop frames below this (seek target) */
   float *buf;
   size_t buf_i, buf_n;          /* in frames */
+  uint8_t *own;                 /* demuxed elementary stream (transport stream input), file points into it */
 } cats_m4s_audio;
 
 static inline void cats_m4s_audio_close(cats_m4s_audio *a)
 {
   if (!a) return;
-  free(a->off); free(a->sz); free(a->buf); free(a->d);
+  free(a->off); free(a->sz); free(a->buf); free(a->d); free(a->own);
   free(a);
 }
 
@@ -3416,7 +3419,9 @@ static inline cats_m4s_audio *cats_m4s_audio_open(const uint8_t *file, size_t by
     const uint8_t *tag;
     if (cats_aac__mp4_next(f, &at, &b, &tag)) return NULL;
     if (!memcmp(tag, "moov", 4)) { if (moov.p) return NULL; moov = b; }
-    else if (!memcmp(tag, "mdat", 4)) { if (nd >= 64) return NULL; mdat[nd++] = b; }
+    else if (!memcmp(tag, "mdat", 4)) { /* back-to-back mdat boxes are merged */
+      if (nd && mdat[nd-1].p + mdat[nd-1].n < b.p && b.p - (mdat[nd-1].p + mdat[nd-1].n) <= 16) mdat[nd-1].n = (size_t)(b.p - mdat[nd-1].p) + b.n;
+        else { if (nd >= 64) return NULL; mdat[nd++] = b; } }
     else if (!memcmp(tag, "moof", 4)) return NULL;
   }
   if (!moov.p || !nd || !cats_aac__mp4_find(moov, "mvex", &track) || cats_aac__mp4_find(moov, "mvhd", &mvhd) ||
@@ -3494,6 +3499,97 @@ static inline cats_m4s_audio *cats_m4s_audio_open(const uint8_t *file, size_t by
     }
   }
   if (k != count || !a->length) goto fail;
+  cats_m4s_audio_seek(a, 0);
+  return a;
+fail:
+  cats_m4s_audio_close(a);
+  return NULL;
+}
+/* Streaming AAC from an MPEG-2 transport stream (see cats_ts.h): takes ownership of the demuxed ADTS stream
+ * (t->aes is cleared on success). Returns NULL if the TS has no usable ADTS audio. */
+static inline cats_m4s_audio *cats_m4s_audio_open_ts(cats_ts *t)
+{
+  static const unsigned rates[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+  const uint8_t *e = t ? t->aes : NULL;
+  size_t n = t ? t->an : 0, at = 0;
+  if (!e || n < 16) return NULL;
+  while (at + 7 < n && !(e[at] == 0xff && (e[at + 1] & 0xf6) == 0xf0)) at++;
+  if (at + 7 >= n) return NULL;
+  unsigned prof = e[at + 2] >> 6, fi = e[at + 2] >> 2 & 15, chc = (e[at + 2] & 1) << 2 | e[at + 3] >> 6;
+  if (fi > 12 || !chc || chc > 7) return NULL;
+  size_t cap = n / 100 + 16, cnt = 0;
+  cats_m4s_audio *a = (cats_m4s_audio *)calloc(1, sizeof *a);
+  if (!a) return NULL;
+  a->d = (cats_aac__decoder *)malloc(sizeof *a->d);
+  a->off = (uint64_t *)malloc(cap * sizeof *a->off);
+  a->sz = (uint32_t *)malloc(cap * sizeof *a->sz);
+  if (!a->d || !a->off || !a->sz) goto fail;
+  while (at + 7 <= n) {
+    const uint8_t *h = e + at;
+    if (!(h[0] == 0xff && (h[1] & 0xf6) == 0xf0) || h[2] >> 6 != prof || (h[2] >> 2 & 15) != fi) { at++; continue; }
+    size_t len = (size_t)(h[3] & 3) << 11 | (size_t)h[4] << 3 | h[5] >> 5, hdr = (h[1] & 1) ? 7 : 9;
+    if (len <= hdr || at + len > n) { at++; continue; }
+    if (cnt == cap) {
+      cap *= 2;
+      uint64_t *o = (uint64_t *)realloc(a->off, cap * sizeof *o);
+      if (!o) goto fail;
+      a->off = o;
+      uint32_t *z = (uint32_t *)realloc(a->sz, cap * sizeof *z);
+      if (!z) goto fail;
+      a->sz = z;
+    }
+    a->off[cnt] = at + hdr;
+    a->sz[cnt] = (uint32_t)(len - hdr);
+    cnt++;
+    at += len;
+  }
+  if (!cnt) goto fail;
+  {
+    uint8_t asc[2] = {(uint8_t)(((prof + 1) << 3) | fi >> 1), (uint8_t)((fi << 7) | (chc << 3))};
+    if (cats_aac__asc_init(a->d, asc, 2)) goto fail;
+  }
+  a->ch = a->d->layout.ch;
+  a->rate = a->d->stats.sample_rate ? a->d->stats.sample_rate : rates[fi];
+  if (!a->ch || a->ch > 8) goto fail;
+  a->buf = (float *)malloc((size_t)1024 * a->ch * sizeof(float));
+  if (!a->buf) goto fail;
+  a->file = a->own = t->aes;
+  t->aes = NULL; t->an = t->acap = 0;
+  a->count = (uint32_t)cnt;
+  a->start = 0;
+  a->length = (uint64_t)cnt * 1024u;
+  cats_m4s_audio_seek(a, 0);
+  return a;
+fail:
+  cats_m4s_audio_close(a);
+  return NULL;
+}
+/* Streaming AAC from a Matroska file (A_AAC track, see cats_mkv.h). NULL if there is none. */
+static inline cats_m4s_audio *cats_m4s_audio_open_mkv(const cats_mkv *m)
+{
+  if (!m || m->anum < 0 || m->an < 4 || !m->apriv || m->apriv_n < 2) return NULL;
+  cats_m4s_audio *a = (cats_m4s_audio *)calloc(1, sizeof *a);
+  if (!a) return NULL;
+  size_t cnt = m->an;
+  a->file = m->file;
+  a->d = (cats_aac__decoder *)malloc(sizeof *a->d);
+  a->off = (uint64_t *)malloc(cnt * sizeof *a->off);
+  a->sz = (uint32_t *)malloc(cnt * sizeof *a->sz);
+  if (!a->d || !a->off || !a->sz) goto fail;
+  if (cats_aac__asc_init(a->d, m->apriv, m->apriv_n)) goto fail;
+  a->ch = a->d->layout.ch;
+  a->rate = a->d->stats.sample_rate;
+  if (!a->ch || a->ch > 8 || !a->rate) goto fail;
+  a->buf = (float *)malloc((size_t)1024 * a->ch * sizeof(float));
+  if (!a->buf) goto fail;
+  for (size_t i = 0; i < cnt; i++) {
+    if (!m->ap[i].n || m->ap[i].n > 8191) goto fail;
+    a->off[i] = (uint64_t)(m->ap[i].p - m->file);
+    a->sz[i] = m->ap[i].n;
+  }
+  a->count = (uint32_t)cnt;
+  a->start = 0;
+  a->length = (uint64_t)cnt * 1024u;
   cats_m4s_audio_seek(a, 0);
   return a;
 fail:

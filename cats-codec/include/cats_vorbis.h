@@ -2920,6 +2920,297 @@ static inline int cats_vorbis_audio_encode(const cats_audio *in, const cats_opti
   free(s16);
   return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
+
+/* ---- Streaming Vorbis in Matroska/WebM (local files) ----
+ * Incremental decode of the first A_VORBIS track; only the block table is built at open.
+ *   cats_mkva *a = cats_mkva_open(file, n);        // NULL if there is no decodable Vorbis track
+ *   cats_mkva_seek(a, frame);                      // exact PCM frame index
+ *   size_t got = cats_mkva_read(a, floats, frames);// interleaved float32 (WAVE order), 0 at end */
+typedef struct {
+  const uint8_t *p;
+  size_t n;
+  uint64_t start;               /* PCM frames produced by the packets before this one */
+} cats_mkva__pkt;
+
+typedef struct {
+  unsigned rate, ch;
+  uint64_t length;              /* total PCM frames */
+  cats_vorbis_decoder *d;
+  cats_mkva__pkt *pk;
+  size_t count, cap, next;
+  float *buf;                   /* decoded output of the current packet */
+  size_t bn, bo, skip;
+  /* open-time state */
+  int64_t track, cur_num;
+  int cur_vorbis;
+  const uint8_t *cur_priv; size_t cur_priv_n;
+  const uint8_t *priv; size_t priv_n;
+  uint8_t **own; size_t nown;   /* packets that span Ogg pages are copied; freed on close */
+} cats_mkva;
+
+static inline void cats_mkva_close(cats_mkva *a)
+{
+  if (!a) return;
+  cats_vorbis_decoder_free(a->d);
+  for (size_t i = 0; i < a->nown; i++) free(a->own[i]);
+  free(a->own);
+  free(a->pk); free(a->buf); free(a);
+}
+
+static inline uint64_t cats_mkva_frames(const cats_mkva *a) { return a->length; }
+
+static inline int cats_mkva__vint(const uint8_t *p, size_t n, size_t *len, uint64_t *val, int keep)
+{
+  int l = 1;
+  uint8_t m = 0x80;
+  if (!n) return -1;
+  while (l <= 8 && !(p[0] & m)) { l++; m >>= 1; }
+  if (l > 8 || (size_t)l > n) return -1;
+  uint64_t v = keep ? p[0] : (uint64_t)(p[0] & (m - 1));
+  for (int i = 1; i < l; i++) v = (v << 8) | p[i];
+  *len = (size_t)l;
+  *val = v;
+  return 0;
+}
+
+static inline int cats_mkva__walk(cats_mkva *a, const uint8_t *p, size_t n, int64_t cluster_tc, int depth)
+{
+  size_t pos = 0;
+  while (pos < n) {
+    size_t il, sl;
+    uint64_t id, size;
+    size_t body, end;
+    if (cats_mkva__vint(p + pos, n - pos, &il, &id, 1)) return -1;
+    if (cats_mkva__vint(p + pos + il, n - pos - il, &sl, &size, 0)) return -1;
+    body = pos + il + sl;
+    if (size == ((1ull << (7 * sl)) - 1) || size > n - body) end = n;
+    else end = body + (size_t)size;
+    if (id == 0x18538067u || id == 0x1F43B675u || id == 0xA0u || id == 0x1654AE6Bu || id == 0xAEu) {
+      if (depth > 6) return -1;
+      if (id == 0x1F43B675u) cluster_tc = 0;
+      if (id == 0xAEu) { a->cur_num = -1; a->cur_vorbis = 0; a->cur_priv = NULL; a->cur_priv_n = 0; }
+      if (cats_mkva__walk(a, p + body, end - body, cluster_tc, depth + 1)) return -1;
+      if (id == 0xAEu && a->cur_vorbis && !a->priv && a->cur_priv) {
+        a->track = a->cur_num; a->priv = a->cur_priv; a->priv_n = a->cur_priv_n;
+      }
+    } else if (id == 0xE7u) {
+      uint64_t t = 0;
+      for (size_t i = body; i < end; i++) t = (t << 8) | p[i];
+      cluster_tc = (int64_t)t;
+    } else if (id == 0xD7u) {
+      uint64_t t = 0;
+      for (size_t i = body; i < end; i++) t = (t << 8) | p[i];
+      a->cur_num = (int64_t)t;
+    } else if (id == 0x86u) {
+      if (end - body >= 8 && !memcmp(p + body, "A_VORBIS", 8)) a->cur_vorbis = 1;
+    } else if (id == 0x63A2u) {
+      a->cur_priv = p + body; a->cur_priv_n = end - body;
+    } else if (id == 0xA3u || id == 0xA1u) {
+      size_t tl;
+      uint64_t tr;
+      if (a->priv && cats_mkva__vint(p + body, end - body, &tl, &tr, 0) == 0 && end - body > tl + 3 &&
+          (int64_t)tr == a->track && !(p[body + tl + 2] & 0x06)) {
+        if (a->count == a->cap) {
+          size_t nc = a->cap ? a->cap * 2 : 1024;
+          cats_mkva__pkt *np = (cats_mkva__pkt *)realloc(a->pk, nc * sizeof *np);
+          if (!np) return -1;
+          a->pk = np; a->cap = nc;
+        }
+        a->pk[a->count].p = p + body + tl + 3;
+        a->pk[a->count].n = end - body - tl - 3;
+        a->pk[a->count].start = 0;
+        a->count++;
+      }
+    }
+    pos = end;
+  }
+  return 0;
+}
+
+static inline int cats_mkva__finish(cats_mkva *a, const uint8_t *id, size_t nid, const uint8_t *setup, size_t nsetup)
+{
+  if (cats_vorbis_decoder_init(id, nid, setup, nsetup, &a->d)) return -1;
+  a->rate = a->d->info.sample_rate;
+  a->ch = a->d->info.channels;
+  if (!a->rate || !a->ch || a->ch > 8) return -1;
+  /* exact length: every packet yields (previous window + current window) / 4 frames */
+  {
+    unsigned prev = 0;
+    uint64_t total = 0;
+    for (size_t i = 0; i < a->count; i++) {
+      cats_vorbis__reader r = {a->pk[i].p, a->pk[i].n, 0, 0, 0};
+      a->pk[i].start = total;
+      if (cats_vorbis__read(&r, 1)) continue;                /* not an audio packet */
+      unsigned mode = (unsigned)cats_vorbis__read(&r, cats_vorbis__ilog(a->d->nd - 1));
+      if (r.bad || mode >= a->d->nd) continue;
+      unsigned nb = a->d->mode[mode].longblock ? a->d->info.long_block : a->d->info.short_block;
+      if (prev) total += (prev + nb) / 4;
+      prev = nb;
+    }
+    a->length = total;
+  }
+  a->buf = (float *)malloc((size_t)a->d->info.long_block / 2 * a->ch * sizeof(float));
+  return !a->buf || !a->length ? -1 : 0;
+}
+
+static inline cats_mkva *cats_mkva_open(const uint8_t *src, size_t n)
+{
+  if (!src || n < 32 || src[0] != 0x1A || src[1] != 0x45 || src[2] != 0xDF || src[3] != 0xA3) return NULL;
+  cats_mkva *a = (cats_mkva *)calloc(1, sizeof *a);
+  if (!a) return NULL;
+  a->track = -1;
+  if (cats_mkva__walk(a, src, n, 0, 0) || !a->priv || !a->count) goto fail;
+  /* CodecPrivate: Xiph-laced identification / comment / setup headers */
+  {
+    const uint8_t *q = a->priv, *e = a->priv + a->priv_n;
+    if (a->priv_n < 3 || q[0] != 2) goto fail;
+    q++;
+    size_t sz[2];
+    for (int i = 0; i < 2; i++) {
+      size_t s = 0;
+      while (q < e && *q == 255) { s += 255; q++; }
+      if (q >= e) goto fail;
+      s += *q++;
+      sz[i] = s;
+    }
+    if (sz[0] + sz[1] >= (size_t)(e - q)) goto fail;
+    if (cats_mkva__finish(a, q, sz[0], q + sz[0] + sz[1], (size_t)(e - (q + sz[0] + sz[1])))) goto fail;
+  }
+  return a;
+fail:
+  cats_mkva_close(a);
+  return NULL;
+}
+
+/* Ogg Vorbis: same incremental reader over the packets of the first logical stream. */
+static inline int cats_mkva__ogg_add(cats_mkva *a, const uint8_t *p, size_t n, int copy_from_parts, uint8_t *owned)
+{
+  (void)copy_from_parts;
+  if (a->count == a->cap) {
+    size_t nc = a->cap ? a->cap * 2 : 1024;
+    cats_mkva__pkt *np = (cats_mkva__pkt *)realloc(a->pk, nc * sizeof *np);
+    if (!np) return -1;
+    a->pk = np; a->cap = nc;
+  }
+  a->pk[a->count].p = owned ? owned : p;
+  a->pk[a->count].n = n;
+  a->pk[a->count].start = 0;
+  a->count++;
+  return 0;
+}
+
+static inline cats_mkva *cats_mkva_open_ogg(const uint8_t *src, size_t n)
+{
+  if (!src || n < 64 || memcmp(src, "OggS", 4) || src[26] < 1 || 27 + (size_t)src[26] + 7 > n) return NULL;
+  const uint8_t *first = src + 27 + src[26];
+  if (first[0] != 1 || memcmp(first + 1, "vorbis", 6)) return NULL;
+  uint32_t serial = (uint32_t)src[14] | (uint32_t)src[15] << 8 | (uint32_t)src[16] << 16 | (uint32_t)src[17] << 24;
+  cats_mkva *a = (cats_mkva *)calloc(1, sizeof *a);
+  if (!a) return NULL;
+  size_t at = 0;
+  uint8_t *acc = NULL;                          /* copy of a packet that spans pages */
+  size_t acc_n = 0, acc_cap = 0;
+  int inprog = 0, span = 0;
+  size_t pstart = 0, plen = 0, npk = 0;
+  uint8_t *hdr[3] = {0, 0, 0};
+  size_t hn[3] = {0, 0, 0};
+  while (at + 27 <= n && !memcmp(src + at, "OggS", 4)) {
+    unsigned ns = src[at + 26];
+    if (at + 27 + ns > n) break;
+    size_t body = at + 27 + ns, len = 0;
+    for (unsigned i = 0; i < ns; i++) len += src[at + 27 + i];
+    if (body + len > n) break;
+    uint32_t sn = (uint32_t)src[at + 14] | (uint32_t)src[at + 15] << 8 | (uint32_t)src[at + 16] << 16 | (uint32_t)src[at + 17] << 24;
+    if (sn == serial) {
+      size_t o = body;
+      for (unsigned i = 0; i < ns; i++) {
+        unsigned sl = src[at + 27 + i];
+        if (!inprog) { inprog = 1; span = 0; pstart = o; plen = 0; acc_n = 0; }
+        if (span) {
+          if (acc_n + sl > acc_cap) { acc_cap = (acc_n + sl) * 2 + 4096; uint8_t *t = (uint8_t *)realloc(acc, acc_cap); if (!t) goto fail; acc = t; }
+          memcpy(acc + acc_n, src + o, sl); acc_n += sl;
+        }
+        plen += sl;
+        o += sl;
+        if (sl < 255) {                         /* packet complete */
+          const uint8_t *pp = span ? acc : src + pstart;
+          if (npk < 3) {
+            hdr[npk] = (uint8_t *)malloc(plen ? plen : 1);
+            if (!hdr[npk]) goto fail;
+            memcpy(hdr[npk], pp, plen); hn[npk] = plen;
+          } else if (!span) {
+            if (cats_mkva__ogg_add(a, pp, plen, 0, NULL)) goto fail;
+          } else {
+            uint8_t *cp = (uint8_t *)malloc(plen ? plen : 1);
+            if (!cp) goto fail;
+            uint8_t **no = (uint8_t **)realloc(a->own, (a->nown + 1) * sizeof *no);
+            if (!no) { free(cp); goto fail; }
+            a->own = no;
+            memcpy(cp, pp, plen);
+            a->own[a->nown++] = cp;
+            if (cats_mkva__ogg_add(a, cp, plen, 0, cp)) goto fail;
+          }
+          npk++;
+          inprog = 0;
+        }
+      }
+      if (inprog && !span) {                    /* continues on the next page: keep a private copy */
+        if (plen > acc_cap) { acc_cap = plen * 2 + 4096; uint8_t *t = (uint8_t *)realloc(acc, acc_cap); if (!t) goto fail; acc = t; }
+        memcpy(acc, src + pstart, plen); acc_n = plen; span = 1;
+      }
+    }
+    at = body + len;
+  }
+  free(acc); acc = NULL;
+  if (npk < 4 || !a->count || hn[0] < 30 || hn[2] < 8) goto fail;
+  if (cats_mkva__finish(a, hdr[0], hn[0], hdr[2], hn[2])) goto fail;
+  free(hdr[0]); free(hdr[1]); free(hdr[2]);
+  return a;
+fail:
+  free(acc);
+  free(hdr[0]); free(hdr[1]); free(hdr[2]);
+  cats_mkva_close(a);
+  return NULL;
+}
+
+static inline void cats_mkva_seek(cats_mkva *a, uint64_t frame)
+{
+  size_t lo = 0, hi = a->count;
+  a->bn = a->bo = a->skip = 0;
+  cats_vorbis_decoder_reset(a->d);
+  if (frame >= a->length) { a->next = a->count; return; }
+  while (lo + 1 < hi) {                         /* last packet with start <= frame */
+    size_t mid = (lo + hi) / 2;
+    if (a->pk[mid].start <= frame) lo = mid; else hi = mid;
+  }
+  size_t cap = (size_t)a->d->info.long_block / 2 * a->ch, got = 0;
+  if (lo > 0) cats_vorbis_decode_packet(a->d, a->pk[lo - 1].p, a->pk[lo - 1].n, a->buf, cap, &got);   /* prime the overlap */
+  a->next = lo;
+  a->skip = (size_t)(frame - a->pk[lo].start);
+}
+
+static inline size_t cats_mkva_read(cats_mkva *a, float *out, size_t frames)
+{
+  size_t done = 0, cap = (size_t)a->d->info.long_block / 2 * a->ch;
+  while (done < frames) {
+    if (a->bo >= a->bn) {
+      if (a->next >= a->count) break;
+      size_t got = 0;
+      const cats_mkva__pkt *k = &a->pk[a->next++];
+      a->bo = a->bn = 0;
+      if (cats_vorbis_decode_packet(a->d, k->p, k->n, a->buf, cap, &got)) got = 0;
+      a->bn = got;
+      if (a->skip) { size_t s = a->skip < got ? a->skip : got; a->bo = s; a->skip -= s; }
+      continue;
+    }
+    size_t c = a->bn - a->bo < frames - done ? a->bn - a->bo : frames - done;
+    memcpy(out + done * a->ch, a->buf + a->bo * a->ch, c * a->ch * sizeof(float));
+    a->bo += c;
+    done += c;
+  }
+  return done;
+}
+
 #endif /* CATS_VORBIS_API_V1 */
 
 /* ==== cats common API (end) ==== */
