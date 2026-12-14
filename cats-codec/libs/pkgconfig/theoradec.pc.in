@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: theoradec
+Description: theoradec compatibility library (CATS)
+Version: 1.1.1
+Requires.private: ogg
+Libs: -L${libdir} -ltheoradec
+Cflags: -I${includedir}

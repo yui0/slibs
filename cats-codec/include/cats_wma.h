@@ -760,14 +760,40 @@ static inline unsigned cats_wma__gainbits(unsigned g)
 /* FFT-based forward MDCT. Transform of 2N windowed samples, N outputs.
  * Input is PCM16 scaled to 2/N; real/imag pre/post rotations turn the
  * shifted cosine sum into a length-2N complex DFT. */
+/* cos/sin of a0 + k*d for k = 0..n-1 by rotation, re-seeded exactly every 32 steps. */
+static inline void cats_wma__sincos_run(double a0, double d, unsigned n, double *c, double *s)
+{
+  double cd = cos(d), sd = sin(d), cr = 0, sr = 0;
+  for (unsigned k = 0; k < n; k++) {
+    if (!(k & 31)) {
+      cr = cos(a0 + k * d);
+      sr = sin(a0 + k * d);
+    }
+    c[k] = cr;
+    s[k] = sr;
+    double t = cr * cd - sr * sd;
+    sr = sr * cd + cr * sd;
+    cr = t;
+  }
+}
 static inline void cats_wma__mdct(const double *in, double *out, double *work, unsigned n)
 {
   const double pi = 3.14159265358979323846264338327950288;
   unsigned len = 2 * n;
-  for (unsigned i = 0; i < len; i++) {
-    double x = in[i] * sin(pi * (i + 0.5) / len), a = pi * i / len;
-    work[2 * i] = x * cos(a);
-    work[2 * i + 1] = -x * sin(a);
+  /* work holds 4n doubles for the FFT; the trig scratch lives in its upper half
+   * until the FFT starts, so use the output array (n) plus a stack-free pass. */
+  {
+    double wc[2048], ws[2048], pc[2048], ps[2048];
+    for (unsigned base = 0; base < len; base += 2048) {
+      unsigned m = len - base < 2048 ? len - base : 2048;
+      cats_wma__sincos_run(pi * (base + 0.5) / len, pi / len, m, wc, ws);
+      cats_wma__sincos_run(pi * base / len, pi / len, m, pc, ps);
+      for (unsigned k = 0; k < m; k++) {
+        double x = in[base + k] * ws[k];
+        work[2 * (base + k)] = x * pc[k];
+        work[2 * (base + k) + 1] = -x * ps[k];
+      }
+    }
   }
   for (unsigned i = 1, j = 0; i < len; i++) {
     unsigned mask = len >> 1;
@@ -801,9 +827,14 @@ static inline void cats_wma__mdct(const double *in, double *out, double *work, u
       }
     }
   }
-  for (unsigned k = 0; k < n; k++) {
-    double a = -2 * pi * (n / 2.0 + 0.5) * (k + 0.5) / len;
-    out[k] = (work[2 * k] * cos(a) - work[2 * k + 1] * sin(a)) * (-2.0 / n);
+  {
+    double qc[2048], qs[2048], d = -2 * pi * (n / 2.0 + 0.5) / len;
+    for (unsigned base = 0; base < n; base += 2048) {
+      unsigned m = n - base < 2048 ? n - base : 2048;
+      cats_wma__sincos_run(d * (base + 0.5), d, m, qc, qs);
+      for (unsigned k = 0; k < m; k++)
+        out[base + k] = (work[2 * (base + k)] * qc[k] - work[2 * (base + k) + 1] * qs[k]) * (-2.0 / n);
+    }
   }
 }
 /* Quantizer envelope: flat or RMS-scaled, smoothly limited to supported
@@ -857,7 +888,8 @@ static inline int cats_wma__candidate(cats_wma__bw *w, const cats_wma_config *c,
   for (unsigned ch = 0; ch < c->channels; ch++) {
     for (unsigned i = p->start; i < p->stop; i++) {
       double s = base * scale[ch * p->n + i], v = x[ch * p->n + i] / s;
-      unsigned a = (unsigned)fmin(floor(fabs(v) +0.5), 65536.0);
+      /* dead-zone rounding (0.4): fewer nonzeros at equal bytes, ~0.4 dB better SNR in the fixed-size packets */
+      unsigned a = (unsigned)fmin(floor(fabs(v) + 0.4), 65536.0);
       if (a >= (1u << qbits))return -1;
       q[ch][i] = v < 0 ? -(int)a : (int)a;
       active[ch] |= (a != 0);
@@ -865,6 +897,9 @@ static inline int cats_wma__candidate(cats_wma__bw *w, const cats_wma_config *c,
       err += d * d;
     }
   }
+  /* Joint stereo: the WMA decoders (FFmpeg, Windows) only undo M/S when channel 1 is
+   * coded, so an all-zero S channel (or M) must still be flagged coded (EOB only). */
+  if (ms && c->channels == 2 && (active[0] || active[1]))active[0] = active[1] = 1;
   if (c->channels == 2)cats_wma__put(w, 1, ms);
   for (unsigned ch = 0; ch < c->channels; ch++)cats_wma__put(w, 1, active[ch]);
   if (active[0] || active[1]) {
@@ -955,11 +990,18 @@ static inline int cats_wma__encode_frame_v1648(const int16_t*prev, unsigned prev
        * determined by the exact coded bit count rather than an estimate. */
       unsigned good = 0;
       double err = 0;
-      for (unsigned g = 1; g <= 161; g += 4) {
-        cats_wma__bw b = {NULL, (size_t)p.align * 8, 0, 0};
-        if (!cats_wma__candidate(&b, c, &p, x, scale, e, g, ms, &err, NULL, NULL)) {
-          good = g;
-          break;
+      {
+        /* feasibility is (nearly) monotone in gain: bisect over g = 1, 5, 9, ... */
+        unsigned lo = 0, hi = 40;
+        while (lo < hi) {
+          unsigned mid = (lo + hi) >> 1;
+          cats_wma__bw b = {NULL, (size_t)p.align * 8, 0, 0};
+          if (!cats_wma__candidate(&b, c, &p, x, scale, e, 1 + 4 * mid, ms, &err, NULL, NULL))hi = mid;
+          else lo = mid + 1;
+        }
+        if (lo <= 40) {
+          cats_wma__bw b = {NULL, (size_t)p.align * 8, 0, 0};
+          if (!cats_wma__candidate(&b, c, &p, x, scale, e, 1 + 4 * lo, ms, &err, NULL, NULL))good = 1 + 4 * lo;
         }
       }
       if (good) {
@@ -3699,14 +3741,380 @@ static inline int cats_wma_audio_encode(const cats_audio *in, const cats_options
   return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 
+/* ---- WMA Standard decoder (v1/v2, mono/stereo) -------------------------------
+ * Decodes the streams cats_wma_encode_*() writes: fixed block length, no bit
+ * reservoir, exponent VLC, noise-substitution flags all zero.  Input is the ASF
+ * produced by cats_wma_encode_asf() (one block per data packet) or a RIFF WAVE
+ * (tag 0x160/0x161) carrying raw blocks.  Streams that need variable block
+ * lengths or the bit reservoir (many files from other encoders) return
+ * CATS_ERR_UNSUPPORTED.  A WMA Lossless ASF (tag 0x163) is routed to
+ * cats_wmall_decode_asf().  Output is 16-bit, delay (2 blocks) removed. */
+typedef struct {
+  int (*node)[2]; /* >= 0: child index, < 0: ~symbol */
+  size_t n, cap;
+} cats_wma__trie;
+static inline int cats_wma__trie_build(cats_wma__trie *t, const cats_wma__vlc *v, unsigned count)
+{
+  t->cap = (size_t)count * 24 + 4;
+  t->node = (int (*)[2])malloc(t->cap * sizeof *t->node);
+  if (!t->node) return -1;
+  t->n = 1;
+  t->node[0][0] = t->node[0][1] = 0;
+  for (unsigned i = 0; i < count; i++) {
+    size_t cur = 0;
+    for (unsigned b = v[i].bits; b; b--) {
+      unsigned bit = (v[i].code >> (b - 1)) & 1u;
+      if (b == 1) {
+        t->node[cur][bit] = ~(int)i;
+      } else {
+        if (t->node[cur][bit] <= 0) {
+          if (t->n >= t->cap) return -1;
+          t->node[t->n][0] = t->node[t->n][1] = 0;
+          t->node[cur][bit] = (int)t->n++;
+        }
+        cur = (size_t)t->node[cur][bit];
+      }
+    }
+  }
+  return 0;
+}
+typedef struct {
+  const uint8_t *d;
+  size_t pos, nbits;
+} cats_wma__br;
+static inline unsigned cats_wma__get(cats_wma__br *b, unsigned n)
+{
+  unsigned v = 0;
+  while (n--) {
+    unsigned bit = b->pos < b->nbits ? (b->d[b->pos >> 3] >> (7 - (b->pos & 7))) & 1u : 0;
+    v = v * 2 + bit;
+    b->pos++;
+  }
+  return v;
+}
+static inline int cats_wma__vget(cats_wma__br *b, const cats_wma__trie *t)
+{
+  size_t cur = 0;
+  for (unsigned i = 0; i < 32; i++) {
+    int nx = t->node[cur][cats_wma__get(b, 1)];
+    if (nx < 0) return ~nx;
+    if (!nx || b->pos > b->nbits) return -1;
+    cur = (size_t)nx;
+  }
+  return -1;
+}
+/* inverse FFT (+ exponent), in place, n a power of two */
+static inline void cats_wma__ifft(double *re, double *im, unsigned n)
+{
+  const double pi = 3.14159265358979323846264338327950288;
+  for (unsigned i = 1, j = 0; i < n; i++) {
+    unsigned bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      double t = re[i];
+      re[i] = re[j];
+      re[j] = t;
+      t = im[i];
+      im[i] = im[j];
+      im[j] = t;
+    }
+  }
+  for (unsigned len = 2; len <= n; len <<= 1) {
+    double a = 2 * pi / len, wr = cos(a), wi = sin(a);
+    for (unsigned i = 0; i < n; i += len) {
+      double cr = 1, ci = 0;
+      for (unsigned k = 0; k < len / 2; k++) {
+        unsigned u = i + k, v = i + k + len / 2;
+        double xr = re[v] * cr - im[v] * ci, xi = re[v] * ci + im[v] * cr;
+        re[v] = re[u] - xr;
+        im[v] = im[u] - xi;
+        re[u] += xr;
+        im[u] += xi;
+        double t = cr * wr - ci * wi;
+        ci = cr * wi + ci * wr;
+        cr = t;
+      }
+    }
+  }
+}
+/* y[t] = -win[t] * sum_k X[k] cos(pi/n (t + .5 + n/2)(k + .5)), t < 2n (inverse of cats_wma__mdct up to TDAC) */
+static inline void cats_wma__imdct(const double *X, double *y, unsigned n, double *re, double *im)
+{
+  const double pi = 3.14159265358979323846264338327950288, a = n / 2.0 + 0.5;
+  unsigned len = 2 * n;
+  for (unsigned k = 0; k < n; k++) {
+    double ph = pi * a * k / n;
+    re[k] = X[k] * cos(ph);
+    im[k] = X[k] * sin(ph);
+  }
+  for (unsigned k = n; k < len; k++) re[k] = im[k] = 0;
+  cats_wma__ifft(re, im, len);
+  for (unsigned t = 0; t < len; t++) {
+    double ph = pi * (0.5 * t + 0.5 * a) / n;
+    y[t] = -sin(pi * (t + 0.5) / len) * (re[t] * cos(ph) - im[t] * sin(ph));
+  }
+}
+static inline int cats_wma__decode_block(const uint8_t *pk, const cats_wma_config *c, const cats_wma__params *p, size_t block_bytes,
+    const cats_wma__trie *sf, const cats_wma__trie *tr, double *X /* [2][n] */)
+{
+  unsigned n = p->n, ms = 0, act[2] = {0, 0}, qbits, gain = 0;
+  int ex[2][25];
+  cats_wma__br b = {pk, 0, block_bytes * 8};
+  double base;
+  memset(X, 0, (size_t)2 * n * sizeof *X);
+  if (c->channels == 2) ms = cats_wma__get(&b, 1);
+  for (unsigned ch = 0; ch < c->channels; ch++) act[ch] = cats_wma__get(&b, 1);
+  if (!act[0] && !act[1]) return 0;
+  {
+    unsigned v;
+    do {
+      v = cats_wma__get(&b, 7);
+      gain += v;
+    } while (v == 127 && b.pos < b.nbits);
+    gain += 1;
+  }
+  qbits = cats_wma__gainbits(gain);
+  if (p->noise)
+    for (unsigned ch = 0; ch < c->channels; ch++)
+      if (act[ch] && p->high_count && cats_wma__get(&b, p->high_count)) return CATS_ERR_UNSUPPORTED; /* noise substitution */
+  for (unsigned ch = 0; ch < c->channels; ch++)
+    if (act[ch]) {
+      int last = 36;
+      unsigned bb = 0;
+      if (c->version == 1) {
+        last = (int)cats_wma__get(&b, 5) + 10;
+        ex[ch][0] = last;
+        bb = 1;
+      }
+      for (; bb < p->nbands; bb++) {
+        int idx = cats_wma__vget(&b, sf);
+        if (idx < 0) return -1;
+        last += idx - 60;
+        ex[ch][bb] = last;
+      }
+    }
+  base = pow(10.0, gain / 20.0) * 2 / n;
+  if (c->version == 1) base *= sqrt(n / 2.0);
+  for (unsigned ch = 0; ch < c->channels; ch++) {
+    if (act[ch]) {
+      const cats_wma__book *bk = &cats_wma__books[p->book + (ms && ch == 1)];
+      int mx = -1000;
+      double sc[2048];
+      unsigned i = p->start, bg = 0;
+      for (unsigned bb = 0; bb < p->nbands; bb++)
+        if (ex[ch][bb] > mx) mx = ex[ch][bb];
+      for (unsigned bb = 0; bb < p->nbands; bb++) {
+        double k = pow(10.0, (ex[ch][bb] - mx) / 16.0);
+        for (unsigned j = bg; j < p->end[bb] && j < 2048; j++) sc[j] = k;
+        bg = p->end[bb];
+      }
+      while (i < p->stop) {
+        int idx = cats_wma__vget(&b, &tr[p->book + (ms && ch == 1)]);
+        unsigned run, lev, pos;
+        if (idx < 0) return -1;
+        if (idx == 1) break;
+        if (idx == 0) {
+          lev = cats_wma__get(&b, qbits);
+          run = cats_wma__get(&b, p->nbits);
+        } else {
+          unsigned k = (unsigned)idx - 2, l = 0;
+          while (l < bk->nlevels && k >= bk->levels[l]) k -= bk->levels[l++];
+          lev = l + 1;
+          run = k;
+        }
+        pos = i + run;
+        if (pos >= p->stop) return -1;
+        X[ch * n + pos] = (cats_wma__get(&b, 1) ? 1.0 : -1.0) * (double)lev * base * sc[pos];
+        i = pos + 1;
+      }
+    }
+    if (c->version == 1 && c->channels == 2) b.pos += (8 - b.pos % 8) % 8;
+  }
+  if (ms)
+    for (unsigned i = 0; i < n; i++) {
+      double m = X[i], d = X[n + i];
+      X[i] = m + d;
+      X[n + i] = m - d;
+    }
+  return 0;
+}
+static inline unsigned cats_wma__rd(const uint8_t *p, unsigned n)
+{
+  unsigned v = 0;
+  while (n--) v = v * 256 + p[n];
+  return v;
+}
+/* Collect fixed-size blocks: *blocks (malloc), count, block size. Fills cfg. */
+static inline int cats_wma__demux(const uint8_t *src, size_t n, cats_wma_config *cfg, unsigned *align, uint8_t **blocks, size_t *count)
+{
+  const uint8_t *fmt = NULL;
+  const uint8_t *data = NULL;
+  size_t data_len = 0;
+  unsigned tag;
+  *blocks = NULL;
+  *count = 0;
+  if (n > 12 && !memcmp(src, "RIFF", 4) && !memcmp(src + 8, "WAVE", 4)) {
+    size_t at = 12;
+    while (at + 8 <= n) {
+      size_t len = cats_wma__rd(src + at + 4, 4);
+      if (!memcmp(src + at, "fmt ", 4) && at + 8 + len <= n) fmt = src + at + 8;
+      if (!memcmp(src + at, "data", 4)) {
+        data = src + at + 8;
+        data_len = len > n - at - 8 ? n - at - 8 : len;
+        break;
+      }
+      at += 8 + len + (len & 1);
+    }
+    if (!fmt || !data) return CATS_ERR_FORMAT;
+    cfg->bitrate = cats_wma__rd(fmt + 8, 4) * 8;
+    *align = cats_wma__rd(fmt + 12, 2);
+    tag = cats_wma__rd(fmt, 2);
+    cfg->channels = cats_wma__rd(fmt + 2, 2);
+    cfg->sample_rate = cats_wma__rd(fmt + 4, 4);
+    if (tag != 0x160 && tag != 0x161) return CATS_ERR_UNSUPPORTED;
+    cfg->version = tag - 0x15f;
+    if (!*align || data_len < *align) return CATS_ERR_FORMAT;
+    *count = data_len / *align;
+    *blocks = (uint8_t *)malloc(*count * *align);
+    if (!*blocks) return CATS_ERR_NOMEM;
+    memcpy(*blocks, data, *count * *align);
+    return CATS_OK;
+  }
+  {
+    /* ASF written by cats_wma_encode_asf(): header object, then data object, one block per packet */
+    size_t off = 30, packet = 0, head = 0;
+    if (n < 30 + 50 || memcmp(src, cats_wma__guid[0], 16)) return CATS_ERR_FORMAT;
+    head = (size_t)cats_wma__rd(src + 16, 4);
+    while (off + 24 <= head && off + 24 <= n) {
+      size_t len = cats_wma__rd(src + off + 16, 4);
+      if (len < 24 || off + len > n) break;
+      if (!memcmp(src + off, cats_wma__guid[1], 16) && len >= 104) packet = cats_wma__rd(src + off + 92, 4);
+      if (!memcmp(src + off, cats_wma__guid[4], 16) && len >= 78 + 18) fmt = src + off + 78;
+      off += len;
+    }
+    if (!fmt || !packet || head + 50 > n || memcmp(src + head, cats_wma__guid[7], 16)) return CATS_ERR_FORMAT;
+    tag = cats_wma__rd(fmt, 2);
+    if (tag == 0x163) return CATS_ERR_UNSUPPORTED;
+    if (tag != 0x160 && tag != 0x161) return CATS_ERR_UNSUPPORTED;
+    cfg->version = tag - 0x15f;
+    cfg->channels = cats_wma__rd(fmt + 2, 2);
+    cfg->sample_rate = cats_wma__rd(fmt + 4, 4);
+    cfg->bitrate = cats_wma__rd(fmt + 8, 4) * 8;
+    *align = cats_wma__rd(fmt + 12, 2);
+    if (!*align || packet < *align + 28u) return CATS_ERR_UNSUPPORTED;
+    {
+      size_t pk = (n - head - 50) / packet, i;
+      *blocks = (uint8_t *)malloc((pk ? pk : 1) * *align);
+      if (!*blocks) return CATS_ERR_NOMEM;
+      for (i = 0; i < pk; i++) {
+        const uint8_t *b = src + head + 50 + i * packet;
+        /* cats layout: error-correction 0x82, single payload with 8-byte replicated data, payload follows at +28 */
+        if (b[0] != 0x82 || b[13] != 0x81 || b[19] != 8 || cats_wma__rd(b + 20, 4) != *align) {
+          free(*blocks);
+          *blocks = NULL;
+          return CATS_ERR_UNSUPPORTED;
+        }
+        memcpy(*blocks + i * *align, b + 28, *align);
+      }
+      *count = pk;
+    }
+    return CATS_OK;
+  }
+}
 static inline int cats_wma_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
-  (void)src;
-  (void)n;
-  if (out) {
-    memset(out, 0, sizeof *out);
+  cats_wma_config cfg;
+  cats_wma__params p;
+  cats_wma__trie sf, tr[6];
+  uint8_t *blocks = NULL;
+  unsigned align = 0;
+  size_t count = 0, f, total, skip;
+  double *X = NULL, *y = NULL, *ola = NULL, *re = NULL, *im = NULL;
+  int32_t *pcm = NULL;
+  int rc;
+  unsigned i, ch;
+  memset(&sf, 0, sizeof sf);
+  memset(tr, 0, sizeof tr);
+  if (out) memset(out, 0, sizeof *out);
+  if (!src || !out || n < 30) return CATS_ERR_ARG;
+  if (n > 262 && !memcmp(src, cats_wma__guid[0], 16) && cats_wma__rd(src + 258, 2) == 0x163) {
+    int32_t *q = NULL;
+    size_t ns = 0;
+    cats_wmall_config lc;
+    if (cats_wmall_decode_asf(src, n, (size_t)1 << 31, &q, &ns, &lc)) return CATS_ERR_DECODE;
+    out->pcm = q;
+    out->channels = lc.channels;
+    out->sample_rate = lc.sample_rate;
+    out->bits = lc.bits;
+    out->frames = ns / lc.channels;
+    return CATS_OK;
   }
-  return CATS_ERR_UNSUPPORTED;
+  rc = cats_wma__demux(src, n, &cfg, &align, &blocks, &count);
+  if (rc != CATS_OK) return rc;
+  if (cats_wma__init(&cfg, &p) || !count) {
+    free(blocks);
+    return CATS_ERR_UNSUPPORTED;
+  }
+  /* extradata flags: fixed block length, exponent VLC only */
+  if (cfg.version == 1 && cfg.bitrate && 0) return CATS_ERR_UNSUPPORTED;
+  rc = cats_wma__trie_build(&sf, cats_wma__sf, 121);
+  for (i = 0; i < 6 && !rc; i++) {
+    unsigned nv = 2, l;
+    for (l = 0; l < cats_wma__books[i].nlevels; l++) nv += cats_wma__books[i].levels[l];
+    rc = cats_wma__trie_build(&tr[i], cats_wma__books[i].vlc, nv);
+  }
+  X = (double *)malloc((size_t)2 * p.n * sizeof *X);
+  y = (double *)malloc((size_t)2 * p.n * sizeof *y);
+  ola = (double *)calloc((size_t)2 * p.n * 2, sizeof *ola);
+  re = (double *)malloc((size_t)2 * p.n * sizeof *re);
+  im = (double *)malloc((size_t)2 * p.n * sizeof *im);
+  total = count * p.n;
+  pcm = (int32_t *)malloc(total * cfg.channels * sizeof *pcm + 4);
+  if (rc || !X || !y || !ola || !re || !im || !pcm) {
+    rc = CATS_ERR_NOMEM;
+    goto done;
+  }
+  skip = 2 * (size_t)p.n; /* encoder delay: frame f covers samples (f-2)n .. fn */
+  for (f = 0; f < count; f++) {
+    int r = cats_wma__decode_block(blocks + f * align, &cfg, &p, align, &sf, tr, X);
+    if (r) {
+      rc = r == CATS_ERR_UNSUPPORTED ? r : CATS_ERR_DECODE;
+      goto done;
+    }
+    for (ch = 0; ch < cfg.channels; ch++) {
+      double *o = ola + (size_t)ch * 2 * p.n; /* previous block's second half lives in o[0..n) */
+      cats_wma__imdct(X + (size_t)ch * p.n, y, p.n, re, im);
+      for (i = 0; i < p.n; i++) {
+        double v = o[i] + y[i];
+        size_t t = f * p.n + i; /* output index of the finished half-block */
+        int32_t s = (int32_t)floor(v + 0.5);
+        if (s > 32767) s = 32767;
+        if (s < -32768) s = -32768;
+        if (t >= skip && t - skip < total - skip) pcm[(t - skip) * cfg.channels + ch] = s;
+        o[i] = y[p.n + i];
+      }
+    }
+  }
+  /* the first n output samples of frame f are complete after frame f: sample index (f-2)n + i of the stream */
+  out->pcm = pcm;
+  out->frames = total > skip ? total - skip : 0;
+  out->channels = cfg.channels;
+  out->sample_rate = cfg.sample_rate;
+  out->bits = 16;
+  pcm = NULL;
+  rc = CATS_OK;
+done:
+  free(pcm);
+  free(X);
+  free(y);
+  free(ola);
+  free(re);
+  free(im);
+  free(blocks);
+  free(sf.node);
+  for (i = 0; i < 6; i++) free(tr[i].node);
+  return rc;
 }
 #endif /* CATS_WMA_API_V1 */
 

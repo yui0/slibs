@@ -39,6 +39,11 @@ LAME_ABI := $(B)/libmp3lame.so.0
 LAME_INSTALL_LIBDIR ?= $(LIBDIR)/cats-lame
 OPUS_ABI := $(B)/libopus.so.0
 OPUS_INSTALL_LIBDIR ?= $(LIBDIR)/cats-opus
+THEORADEC_ABI := $(B)/libtheoradec.so.1
+THEORADEC_INSTALL_LIBDIR ?= $(LIBDIR)/cats-theora
+THEORAENC_ABI := $(B)/libtheoraenc.so.1
+VISUAL_ABI := $(B)/libvisual-0.4.so.0
+THEORA_ABI := $(B)/libtheora.so.0
 MPG123_ABI := $(B)/libmpg123.so.0
 MPG123_INSTALL_LIBDIR ?= $(LIBDIR)/cats-mpg123
 SHARED_LINKS := $(B)/libcats_media.so $(B)/libmpg123.so $(AV_LINKS) $(CODEC_LINKS)
@@ -292,7 +297,7 @@ test-openjph-abi: $(B)/test_openjph_abi
 test: test-openjph-abi
 endif
 
-shared: $(OPENH264_ABI) $(OPENJPH_ABI) $(LAME_ABI) $(OPUS_ABI) $(GIFLIB_ABI) $(VPX_ABI) $(DAV1D_ABI) $(AOM_ABI) $(WEBP_ABI) $(WEBPDECODER_ABI) $(WEBPDEMUX_ABI) $(WEBPMUX_ABI) $(SHARPYUV_ABI) $(JXL_ABI) $(JXL_THREADS_ABI) $(JXL_CMS_ABI) $(MPG123_ABI) $(PNG12_SHARED) $(SNDFILE_SHARED) $(SHARED_LINKS) $(FDK_AAC_SHARED) $(AVDEVICE_ABI) $(POSTPROC_SHARED) $(AVRESAMPLE_SHARED) $(GDK_LINK) $(GDK_QUERY) $(GDK_TOOLS) $(GST_LINK) $(FLAC_LINKS) $(OGG_SHARED)
+shared: $(OPENH264_ABI) $(OPENJPH_ABI) $(LAME_ABI) $(OPUS_ABI) $(THEORADEC_ABI) $(THEORAENC_ABI) $(THEORA_ABI) $(VISUAL_ABI) $(GIFLIB_ABI) $(VPX_ABI) $(DAV1D_ABI) $(AOM_ABI) $(WEBP_ABI) $(WEBPDECODER_ABI) $(WEBPDEMUX_ABI) $(WEBPMUX_ABI) $(SHARPYUV_ABI) $(JXL_ABI) $(JXL_THREADS_ABI) $(JXL_CMS_ABI) $(MPG123_ABI) $(PNG12_SHARED) $(SNDFILE_SHARED) $(SHARED_LINKS) $(FDK_AAC_SHARED) $(AVDEVICE_ABI) $(POSTPROC_SHARED) $(AVRESAMPLE_SHARED) $(GDK_LINK) $(GDK_QUERY) $(GDK_TOOLS) $(GST_LINK) $(FLAC_LINKS) $(OGG_SHARED)
 
 $(B)/%.o: %.c Makefile | $(B)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
@@ -363,7 +368,7 @@ $(GST_TEST): tests/test_gstreamer.c $(GST_LINK)
 endif
 
 ifeq ($(WITH_LMPLAYER),1)
-$(LMPLAYER): ../lmplayer.c ../lmstream.h $(wildcard ../include/cats_opus.h ../include/cats_av1s.h ../include/cats_hevcs.h ../include/cats_ts.h ../include/cats_avi.h ../include/cats_msmpeg4.h ../include/cats_msmpeg4_tables.h ../include/cats_mkv.h ../include/cats_avc.h ../include/cats_aac.h ../include/cats_vorbis.h) $(SHARED) Makefile
+$(LMPLAYER): ../lmplayer.c ../lmstream.h $(wildcard ../include/cats_opus.h ../include/cats_av1s.h ../include/cats_hevcs.h ../include/cats_ts.h ../include/cats_avi.h ../include/cats_msmpeg4.h ../include/cats_msmpeg4_tables.h ../include/cats_indeo5.h ../include/cats_mpeg4v.h ../include/cats_m4vs.h ../include/cats_mkv.h ../include/cats_avc.h ../include/cats_aac.h ../include/cats_vorbis.h ../include/cats_asf.h ../include/cats_wmvs.h ../include/cats_wmv3.h ../include/cats_vc1_tables.h ../include/cats_wmapa.h ../include/cats_wmapd.h ../include/cats_wmav.h ../include/cats_ogm.h ../include/cats_wma.h) $(SHARED) Makefile
 	$(CC) -std=gnu11 -O2 -fPIE -I../include -Iinclude $(CPPFLAGS) $(LMPLAYER_CFLAGS) $(LDFLAGS) $< $(SHARED) $(LMPLAYER_LIBS) \
 	  -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../$(notdir $(LIBDIR))/cats-libav' -o $@
 endif
@@ -451,6 +456,40 @@ $(B)/test_opus_abi: tests/test_opus_abi.c $(OPUS_ABI)
 test-opus-abi: $(B)/test_opus_abi
 	$(B)/test_opus_abi
 test: test-opus-abi
+
+$(THEORADEC_ABI): $(B)/theoradec.o theoradec.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-Bsymbolic-functions -Wl,-soname,$(@F) -Wl,--version-script,theoradec.map $< -lm -o $@
+
+$(THEORAENC_ABI): $(B)/theoraenc.o theoraenc.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-Bsymbolic-functions -Wl,-soname,$(@F) -Wl,--version-script,theoraenc.map $< -lm -o $@
+
+$(THEORA_ABI): $(B)/theora.o theora.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-Bsymbolic-functions -Wl,-soname,$(@F) -Wl,--version-script,theora.map $< -lm -o $@
+
+$(B)/test_theoradec_abi: tests/test_theoradec_abi.c tests/theoradec_vector.h $(THEORADEC_ABI)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -Itests $< -L$(B) $(ORIGIN) -l:$(notdir $(THEORADEC_ABI)) -lm -o $@
+
+$(B)/test_theora_abi: tests/test_theora_abi.c $(THEORADEC_ABI) $(THEORAENC_ABI) $(THEORA_ABI)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< -L$(B) $(ORIGIN) -l:$(notdir $(THEORADEC_ABI)) -l:$(notdir $(THEORAENC_ABI)) -l:$(notdir $(THEORA_ABI)) -lm -o $@
+
+.PHONY: test-theoradec-abi test-theora-abi
+test-theoradec-abi: $(B)/test_theoradec_abi
+	$(B)/test_theoradec_abi
+test-theora-abi: $(B)/test_theora_abi
+	$(B)/test_theora_abi
+test: test-theoradec-abi test-theora-abi
+
+$(B)/visual.o $(B)/visual_ext.o: CPPFLAGS += -Iinclude/libvisual-0.4
+$(VISUAL_ABI): $(B)/visual.o $(B)/visual_ext.o visual.map Makefile
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-Bsymbolic-functions -Wl,-soname,$(@F) -Wl,--version-script,visual.map $(B)/visual.o $(B)/visual_ext.o -ldl -lm -lpthread -o $@
+
+$(B)/test_visual_abi: tests/test_visual_abi.c $(VISUAL_ABI)
+	$(CC) $(CPPFLAGS) -Iinclude/libvisual-0.4 $(CFLAGS) $(LDFLAGS) $< -L$(B) $(ORIGIN) -l:$(notdir $(VISUAL_ABI)) -lm -o $@
+
+.PHONY: test-visual-abi
+test-visual-abi: $(B)/test_visual_abi
+	$(B)/test_visual_abi
+test: test-visual-abi
 
 $(MPG123_ABI): $(B)/mpg123.o mpg123.map Makefile
 	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,mpg123.map $< -lm -o $@
@@ -564,6 +603,14 @@ ifeq ($(WITH_JXL),1)
 	ln -sfn $(notdir $(JXL_THREADS_ABI)) $(DESTDIR)$(JXL_INSTALL_LIBDIR)/libjxl_threads.so
 endif
 	install -Dpm0755 $(MPG123_ABI) $(DESTDIR)$(MPG123_INSTALL_LIBDIR)/$(notdir $(MPG123_ABI))
+	install -Dpm0755 $(THEORADEC_ABI) $(DESTDIR)$(THEORADEC_INSTALL_LIBDIR)/$(notdir $(THEORADEC_ABI))
+	install -Dpm0755 $(THEORAENC_ABI) $(DESTDIR)$(THEORADEC_INSTALL_LIBDIR)/$(notdir $(THEORAENC_ABI))
+	install -Dpm0755 $(THEORA_ABI) $(DESTDIR)$(THEORADEC_INSTALL_LIBDIR)/$(notdir $(THEORA_ABI))
+	ln -sfn $(notdir $(THEORADEC_ABI)) $(DESTDIR)$(THEORADEC_INSTALL_LIBDIR)/libtheoradec.so
+	ln -sfn $(notdir $(THEORAENC_ABI)) $(DESTDIR)$(THEORADEC_INSTALL_LIBDIR)/libtheoraenc.so
+	ln -sfn $(notdir $(THEORA_ABI)) $(DESTDIR)$(THEORADEC_INSTALL_LIBDIR)/libtheora.so
+	install -Dpm0755 $(VISUAL_ABI) $(DESTDIR)$(THEORADEC_INSTALL_LIBDIR)/$(notdir $(VISUAL_ABI))
+	ln -sfn $(notdir $(VISUAL_ABI)) $(DESTDIR)$(THEORADEC_INSTALL_LIBDIR)/libvisual-0.4.so
 ifeq ($(WITH_PNG12),1)
 	install -Dpm0755 $(PNG12_SHARED) $(DESTDIR)$(PNG12_INSTALL_LIBDIR)/$(notdir $(PNG12_SHARED))
 	ln -sfn $(notdir $(PNG12_SHARED)) $(DESTDIR)$(PNG12_INSTALL_LIBDIR)/libpng12.so
@@ -616,7 +663,7 @@ else
 	cp -a $(FLAC_SHARED) $(FLACXX_SHARED) $(FLAC_LINKS) $(DESTDIR)$(FLAC_INSTALL_LIBDIR)/
 	cp -a include/FLAC include/FLAC++ $(DESTDIR)$(INCLUDEDIR)/cats-libav/
 endif
-	cp -a include/lib* include/mpg123.h include/fdk-aac include/ogg include/lame include/opus include/sndfile.h include/gif_lib.h $(GDK_HEADER) $(GST_HEADER) $(if $(OPENH264_ABI),include/wels) $(DESTDIR)$(INCLUDEDIR)/cats-libav/
+	cp -a include/lib* include/mpg123.h include/fdk-aac include/ogg include/lame include/opus include/theora include/sndfile.h include/gif_lib.h $(GDK_HEADER) $(GST_HEADER) $(if $(OPENH264_ABI),include/wels) $(DESTDIR)$(INCLUDEDIR)/cats-libav/
 
 clean:
 	rm -rf $(B)

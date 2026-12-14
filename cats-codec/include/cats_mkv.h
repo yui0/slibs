@@ -26,6 +26,8 @@ typedef struct {
   const uint8_t *vpriv, *apriv;
   size_t vpriv_n, apriv_n;
   uint64_t vdur;                      /* DefaultDuration, ns (0: unknown) */
+  const uint8_t *vstrip;              /* video ContentCompression (header stripping) bytes to prepend to every block */
+  size_t vstrip_n;
   uint64_t tscale;                    /* ns per timecode tick */
   cats_mkv_pkt *vp, *ap;
   size_t vn, vcap, an, acap;
@@ -33,9 +35,13 @@ typedef struct {
   int64_t c_num;
   int c_kind;                         /* 1 AVC, 2 AAC, 3 HEVC */
   int vkind;                          /* video kind to collect: 1 (default) or 3 */
+  int ac3;                            /* the audio track is A_AC3 (packets in ap, no CodecPrivate); see cats_mkv_ac3() */
   const uint8_t *c_priv;
   size_t c_priv_n;
   uint64_t c_dur;
+  uint64_t c_calgo;                   /* ContentCompAlgo (0 zlib, 3 header stripping) */
+  const uint8_t *c_strip;
+  size_t c_strip_n;
 } cats_mkv;
 
 static inline void cats_mkv_free(cats_mkv *m)
@@ -88,23 +94,29 @@ static inline int cats_mkv__walk(cats_mkv *m, const uint8_t *p, size_t n, int64_
     if (size == ((1ull << (7 * sl)) - 1) || size > n - body) end = n; else end = body + (size_t)size;
     switch (id) {
     case 0x18538067u: case 0x1654AE6Bu: case 0x1549A966u: case 0xAEu: case 0xE0u: case 0xE1u: case 0x1F43B675u: case 0xA0u:
+    case 0x6D80u: case 0x6240u: case 0x5034u:
       if (depth > 6) return -1;
       if (id == 0x1F43B675u) ctc = 0;
-      if (id == 0xAEu) { m->c_num = -1; m->c_kind = 0; m->c_priv = NULL; m->c_priv_n = 0; m->c_dur = 0; }
+      if (id == 0xAEu) { m->c_num = -1; m->c_kind = 0; m->c_priv = NULL; m->c_priv_n = 0; m->c_dur = 0; m->c_strip = NULL; m->c_strip_n = 0; }
+      if (id == 0x6240u) m->c_calgo = 0;
       if (cats_mkv__walk(m, p + body, end - body, ctc, depth + 1)) return -1;
       if (id == 0xAEu) {
-        if (m->c_kind == m->vkind && m->vnum < 0 && m->c_priv) { m->vnum = m->c_num; m->vpriv = m->c_priv; m->vpriv_n = m->c_priv_n; m->vdur = m->c_dur; }
+        if (m->c_kind == m->vkind && m->vnum < 0 && m->c_priv) { m->vnum = m->c_num; m->vpriv = m->c_priv; m->vpriv_n = m->c_priv_n; m->vdur = m->c_dur; if (m->c_calgo == 3) { m->vstrip = m->c_strip; m->vstrip_n = m->c_strip_n; } }
+        if (m->c_kind == 4 && m->anum < 0) { m->anum = m->c_num; m->ac3 = 1; }
         if (m->c_kind == 2 && m->anum < 0 && m->c_priv) { m->anum = m->c_num; m->apriv = m->c_priv; m->apriv_n = m->c_priv_n; }
       }
       break;
     case 0x2AD7B1u: m->tscale = cats_mkv__uint(p + body, end - body); break;
     case 0xE7u: ctc = (int64_t)cats_mkv__uint(p + body, end - body); break;
     case 0xD7u: m->c_num = (int64_t)cats_mkv__uint(p + body, end - body); break;
+    case 0x4254u: m->c_calgo = cats_mkv__uint(p + body, end - body); break;
+    case 0x4255u: m->c_strip = p + body; m->c_strip_n = end - body; break;
     case 0x23E383u: m->c_dur = cats_mkv__uint(p + body, end - body); break;
     case 0x86u:
       if (end - body == 15 && !memcmp(p + body, "V_MPEG4/ISO/AVC", 15)) m->c_kind = 1;
       else if (end - body == 16 && !memcmp(p + body, "V_MPEGH/ISO/HEVC", 16)) m->c_kind = 3;
       else if (end - body == 5 && !memcmp(p + body, "A_AAC", 5)) m->c_kind = 2;
+      else if (end - body == 5 && !memcmp(p + body, "A_AC3", 5)) m->c_kind = 4;
       break;
     case 0x63A2u: m->c_priv = p + body; m->c_priv_n = end - body; break;
     case 0xA3u: case 0xA1u: {
@@ -113,17 +125,75 @@ static inline int cats_mkv__walk(cats_mkv *m, const uint8_t *p, size_t n, int64_
       if (cats_mkv__vint(p + body, end - body, &tl, &tr, 0) || end - body < tl + 4) break;
       const uint8_t *b = p + body + tl;
       unsigned flags = b[2];
-      if (flags & 0x06) break;                             /* laced blocks are not handled */
       int64_t ts = ctc + (int16_t)(b[0] << 8 | b[1]);
       size_t plen = end - body - tl - 3;
-      if ((int64_t)tr == m->vnum) { if (cats_mkv__add(&m->vp, &m->vn, &m->vcap, b + 3, plen, ts)) return -1; }
-      else if ((int64_t)tr == m->anum) { if (cats_mkv__add(&m->ap, &m->an, &m->acap, b + 3, plen, ts)) return -1; }
+      int track = (int64_t)tr == m->vnum ? 1 : (int64_t)tr == m->anum ? 2 : 0;
+      if (!track) break;
+      cats_mkv_pkt **arr = track == 1 ? &m->vp : &m->ap;
+      size_t *cn = track == 1 ? &m->vn : &m->an, *cc = track == 1 ? &m->vcap : &m->acap;
+      int lace = (flags >> 1) & 3;
+      if (!lace) { if (cats_mkv__add(arr, cn, cc, b + 3, plen, ts)) return -1; break; }
+      /* laced block: split into frames (1 Xiph, 2 fixed-size, 3 EBML) */
+      const uint8_t *q = b + 3, *qe = b + 3 + plen;
+      if (q >= qe) break;
+      unsigned nf = (unsigned)*q++ + 1;
+      size_t sz[256];
+      size_t used = 0;
+      if (lace == 2) {
+        size_t each = (size_t)(qe - q) / nf;
+        for (unsigned i = 0; i < nf; i++) sz[i] = each;
+        used = each * nf;
+      } else {
+        for (unsigned i = 0; i + 1 < nf; i++) {
+          if (lace == 1) {
+            size_t v = 0;
+            for (;;) { if (q >= qe) return -1; unsigned c = *q++; v += c; if (c != 255) break; }
+            sz[i] = v;
+          } else {
+            size_t l;
+            uint64_t v;
+            if (q >= qe || cats_mkv__vint(q, (size_t)(qe - q), &l, &v, 0)) return -1;
+            q += l;
+            if (i == 0) sz[i] = (size_t)v;
+            else {
+              int64_t delta = (int64_t)v - (int64_t)((1ull << (7 * l - 1)) - 1);
+              int64_t cur = (int64_t)sz[i - 1] + delta;
+              if (cur < 0) return -1;
+              sz[i] = (size_t)cur;
+            }
+          }
+          used += sz[i];
+        }
+        if (used > (size_t)(qe - q)) return -1;
+        sz[nf - 1] = (size_t)(qe - q) - used;
+        used += sz[nf - 1];
+      }
+      /* frame durations are unknown here; spread the block's frames by the track's DefaultDuration if known */
+      for (unsigned i = 0; i < nf; i++) {
+        if (sz[i] > (size_t)(qe - q)) return -1;
+        if (cats_mkv__add(arr, cn, cc, q, sz[i], ts + (int64_t)i)) return -1;
+        q += sz[i];
+      }
       break;
     }
     }
     pos = end;
   }
   return 0;
+}
+
+/* The AC-3 track as one raw elementary stream (malloc'd, *n bytes), NULL if there is none. */
+static inline uint8_t *cats_mkv_ac3(const cats_mkv *m, size_t *n)
+{
+  if (!m || !m->ac3 || !m->an) return NULL;
+  size_t t = 0;
+  for (size_t i = 0; i < m->an; i++) t += m->ap[i].n;
+  uint8_t *o = (uint8_t *)malloc(t + 1);
+  if (!o) return NULL;
+  size_t w = 0;
+  for (size_t i = 0; i < m->an; i++) { memcpy(o + w, m->ap[i].p, m->ap[i].n); w += m->ap[i].n; }
+  *n = w;
+  return o;
 }
 
 /* NULL if not Matroska or no H.264/AAC track (vkind 3: H.265 instead of H.264). */

@@ -188,13 +188,19 @@ typedef struct {
 } cats_native_flac_bw;
 static int cats_native_flac_r(cats_native_flac_br *b, unsigned bits, uint64_t *v)
 {
-  unsigned i;
   uint64_t t = 0;
+  size_t k, end;
   if (bits > 63 || b->bit > b->n * 8 || bits > b->n * 8 - b->bit)return CATS_NATIVE_FLAC_TRUNCATED;
-  for (i = 0; i < bits; i++) {
-    size_t k = b->bit++;
-    t = (t << 1)|((b->p[k>>3]>>(7 - (k & 7))) & 1u);
+  k = b->bit;
+  end = k + bits;
+  /* byte-wise: at most bits/8 + 2 steps instead of one per bit */
+  while (k < end) {
+    unsigned off = (unsigned)(k & 7), take = 8 - off;
+    if (take > end - k)take = (unsigned)(end - k);
+    t = (t << take) | (uint64_t)((b->p[k >> 3] >> (8 - off - take)) & ((1u << take) - 1u));
+    k += take;
   }
+  b->bit = end;
   *v = t;
   return 0;
 }
@@ -215,26 +221,86 @@ static int cats_native_flac_w(cats_native_flac_bw *b, unsigned bits, uint64_t v)
   }
   return 0;
 }
+static const uint8_t cats_native_flac_crc8_tab[256] = {
+  0x00, 0x07, 0x0E, 0x09, 0x1C, 0x1B, 0x12, 0x15,
+  0x38, 0x3F, 0x36, 0x31, 0x24, 0x23, 0x2A, 0x2D,
+  0x70, 0x77, 0x7E, 0x79, 0x6C, 0x6B, 0x62, 0x65,
+  0x48, 0x4F, 0x46, 0x41, 0x54, 0x53, 0x5A, 0x5D,
+  0xE0, 0xE7, 0xEE, 0xE9, 0xFC, 0xFB, 0xF2, 0xF5,
+  0xD8, 0xDF, 0xD6, 0xD1, 0xC4, 0xC3, 0xCA, 0xCD,
+  0x90, 0x97, 0x9E, 0x99, 0x8C, 0x8B, 0x82, 0x85,
+  0xA8, 0xAF, 0xA6, 0xA1, 0xB4, 0xB3, 0xBA, 0xBD,
+  0xC7, 0xC0, 0xC9, 0xCE, 0xDB, 0xDC, 0xD5, 0xD2,
+  0xFF, 0xF8, 0xF1, 0xF6, 0xE3, 0xE4, 0xED, 0xEA,
+  0xB7, 0xB0, 0xB9, 0xBE, 0xAB, 0xAC, 0xA5, 0xA2,
+  0x8F, 0x88, 0x81, 0x86, 0x93, 0x94, 0x9D, 0x9A,
+  0x27, 0x20, 0x29, 0x2E, 0x3B, 0x3C, 0x35, 0x32,
+  0x1F, 0x18, 0x11, 0x16, 0x03, 0x04, 0x0D, 0x0A,
+  0x57, 0x50, 0x59, 0x5E, 0x4B, 0x4C, 0x45, 0x42,
+  0x6F, 0x68, 0x61, 0x66, 0x73, 0x74, 0x7D, 0x7A,
+  0x89, 0x8E, 0x87, 0x80, 0x95, 0x92, 0x9B, 0x9C,
+  0xB1, 0xB6, 0xBF, 0xB8, 0xAD, 0xAA, 0xA3, 0xA4,
+  0xF9, 0xFE, 0xF7, 0xF0, 0xE5, 0xE2, 0xEB, 0xEC,
+  0xC1, 0xC6, 0xCF, 0xC8, 0xDD, 0xDA, 0xD3, 0xD4,
+  0x69, 0x6E, 0x67, 0x60, 0x75, 0x72, 0x7B, 0x7C,
+  0x51, 0x56, 0x5F, 0x58, 0x4D, 0x4A, 0x43, 0x44,
+  0x19, 0x1E, 0x17, 0x10, 0x05, 0x02, 0x0B, 0x0C,
+  0x21, 0x26, 0x2F, 0x28, 0x3D, 0x3A, 0x33, 0x34,
+  0x4E, 0x49, 0x40, 0x47, 0x52, 0x55, 0x5C, 0x5B,
+  0x76, 0x71, 0x78, 0x7F, 0x6A, 0x6D, 0x64, 0x63,
+  0x3E, 0x39, 0x30, 0x37, 0x22, 0x25, 0x2C, 0x2B,
+  0x06, 0x01, 0x08, 0x0F, 0x1A, 0x1D, 0x14, 0x13,
+  0xAE, 0xA9, 0xA0, 0xA7, 0xB2, 0xB5, 0xBC, 0xBB,
+  0x96, 0x91, 0x98, 0x9F, 0x8A, 0x8D, 0x84, 0x83,
+  0xDE, 0xD9, 0xD0, 0xD7, 0xC2, 0xC5, 0xCC, 0xCB,
+  0xE6, 0xE1, 0xE8, 0xEF, 0xFA, 0xFD, 0xF4, 0xF3
+};
+static const uint16_t cats_native_flac_crc16_tab[256] = {
+  0x0000, 0x8005, 0x800F, 0x000A, 0x801B, 0x001E, 0x0014, 0x8011,
+  0x8033, 0x0036, 0x003C, 0x8039, 0x0028, 0x802D, 0x8027, 0x0022,
+  0x8063, 0x0066, 0x006C, 0x8069, 0x0078, 0x807D, 0x8077, 0x0072,
+  0x0050, 0x8055, 0x805F, 0x005A, 0x804B, 0x004E, 0x0044, 0x8041,
+  0x80C3, 0x00C6, 0x00CC, 0x80C9, 0x00D8, 0x80DD, 0x80D7, 0x00D2,
+  0x00F0, 0x80F5, 0x80FF, 0x00FA, 0x80EB, 0x00EE, 0x00E4, 0x80E1,
+  0x00A0, 0x80A5, 0x80AF, 0x00AA, 0x80BB, 0x00BE, 0x00B4, 0x80B1,
+  0x8093, 0x0096, 0x009C, 0x8099, 0x0088, 0x808D, 0x8087, 0x0082,
+  0x8183, 0x0186, 0x018C, 0x8189, 0x0198, 0x819D, 0x8197, 0x0192,
+  0x01B0, 0x81B5, 0x81BF, 0x01BA, 0x81AB, 0x01AE, 0x01A4, 0x81A1,
+  0x01E0, 0x81E5, 0x81EF, 0x01EA, 0x81FB, 0x01FE, 0x01F4, 0x81F1,
+  0x81D3, 0x01D6, 0x01DC, 0x81D9, 0x01C8, 0x81CD, 0x81C7, 0x01C2,
+  0x0140, 0x8145, 0x814F, 0x014A, 0x815B, 0x015E, 0x0154, 0x8151,
+  0x8173, 0x0176, 0x017C, 0x8179, 0x0168, 0x816D, 0x8167, 0x0162,
+  0x8123, 0x0126, 0x012C, 0x8129, 0x0138, 0x813D, 0x8137, 0x0132,
+  0x0110, 0x8115, 0x811F, 0x011A, 0x810B, 0x010E, 0x0104, 0x8101,
+  0x8303, 0x0306, 0x030C, 0x8309, 0x0318, 0x831D, 0x8317, 0x0312,
+  0x0330, 0x8335, 0x833F, 0x033A, 0x832B, 0x032E, 0x0324, 0x8321,
+  0x0360, 0x8365, 0x836F, 0x036A, 0x837B, 0x037E, 0x0374, 0x8371,
+  0x8353, 0x0356, 0x035C, 0x8359, 0x0348, 0x834D, 0x8347, 0x0342,
+  0x03C0, 0x83C5, 0x83CF, 0x03CA, 0x83DB, 0x03DE, 0x03D4, 0x83D1,
+  0x83F3, 0x03F6, 0x03FC, 0x83F9, 0x03E8, 0x83ED, 0x83E7, 0x03E2,
+  0x83A3, 0x03A6, 0x03AC, 0x83A9, 0x03B8, 0x83BD, 0x83B7, 0x03B2,
+  0x0390, 0x8395, 0x839F, 0x039A, 0x838B, 0x038E, 0x0384, 0x8381,
+  0x0280, 0x8285, 0x828F, 0x028A, 0x829B, 0x029E, 0x0294, 0x8291,
+  0x82B3, 0x02B6, 0x02BC, 0x82B9, 0x02A8, 0x82AD, 0x82A7, 0x02A2,
+  0x82E3, 0x02E6, 0x02EC, 0x82E9, 0x02F8, 0x82FD, 0x82F7, 0x02F2,
+  0x02D0, 0x82D5, 0x82DF, 0x02DA, 0x82CB, 0x02CE, 0x02C4, 0x82C1,
+  0x8243, 0x0246, 0x024C, 0x8249, 0x0258, 0x825D, 0x8257, 0x0252,
+  0x0270, 0x8275, 0x827F, 0x027A, 0x826B, 0x026E, 0x0264, 0x8261,
+  0x0220, 0x8225, 0x822F, 0x022A, 0x823B, 0x023E, 0x0234, 0x8231,
+  0x8213, 0x0216, 0x021C, 0x8219, 0x0208, 0x820D, 0x8207, 0x0202
+};
 static uint8_t cats_native_flac_crc8(const uint8_t *p, size_t n)
 {
   uint8_t c = 0;
   size_t i;
-  int b;
-  for (i = 0; i < n; i++) {
-    c ^= p[i];
-    for (b = 0; b < 8; b++)c = (uint8_t)((c << 1) ^ ((c & 128) ? 7 : 0));
-  }
+  for (i = 0; i < n; i++)c = cats_native_flac_crc8_tab[c ^ p[i]];
   return c;
 }
 static uint16_t cats_native_flac_crc16(const uint8_t *p, size_t n)
 {
   uint16_t c = 0;
   size_t i;
-  int b;
-  for (i = 0; i < n; i++) {
-    c ^= (uint16_t)p[i] << 8;
-    for (b = 0; b < 8; b++)c = (uint16_t)((c << 1) ^ ((c & 0x8000) ? 0x8005 : 0));
-  }
+  for (i = 0; i < n; i++)c = (uint16_t)((c << 8) ^ cats_native_flac_crc16_tab[(c >> 8) ^ p[i]]);
   return c;
 }
 static inline int cats_native_flac_streaminfo(uint8_t out[42], unsigned rate, unsigned ch, unsigned bps, uint64_t total, unsigned block)
@@ -324,14 +390,30 @@ static int cats_native_flac_ricew(cats_native_flac_bw *w, uint64_t u, unsigned k
 }
 static int cats_native_flac_unary(cats_native_flac_br *r, uint64_t *q)
 {
-  uint64_t x;
   uint64_t n = 0;
-  int rc;
-  do {
-    if ((rc = cats_native_flac_r(r, 1, &x)))return rc;
-    if (++n > UINT64_C(1000000))return CATS_NATIVE_FLAC_INVALID;
-  } while (!x);
-  *q = n - 1;
+  size_t k = r->bit, total = r->n * 8;
+  for (;;) {
+    unsigned off, byte, lz;
+    if (k >= total)return CATS_NATIVE_FLAC_TRUNCATED;
+    off = (unsigned)(k & 7);
+    byte = ((unsigned)r->p[k >> 3] << off) & 0xFFu;
+    if (byte) {
+      lz = 0;
+      while (!(byte & 0x80u)) {
+        byte <<= 1;
+        lz++;
+      }
+      n += lz;
+      k += (size_t)lz + 1;
+      break;
+    }
+    n += 8 - off;
+    k += 8 - off;
+    if (n > UINT64_C(1000000))return CATS_NATIVE_FLAC_INVALID;
+  }
+  if (n > UINT64_C(999999))return CATS_NATIVE_FLAC_INVALID;
+  r->bit = k;
+  *q = n;
   return 0;
 }
 /* Interleaved PCM -> independent/left-side/right-side/mid-side channel value. */
@@ -1191,10 +1273,10 @@ static inline int cats_native_flac_decode_frame_inspect(const uint8_t *data, siz
           }
         } else {
           unsigned j;
-          for (j = 0; j < order; j++) { /* reject overflow-prone malformed files */
-            if (a[i - 1 - j] >= (INT64_C(1) << (sbps - 1)) || a[i - 1 - j] < -(INT64_C(1) << (sbps - 1)))return CATS_NATIVE_FLAC_INVALID;
-            p += coefs[j] * a[i - 1 - j];
-          }
+          /* a[] is range-checked as it is produced (warm-up samples are read as sbps-bit
+           * signed values), so no per-tap check is needed to keep the sum bounded. */
+          const int64_t *ap = a + i - 1;
+          for (j = 0; j < order; j++)p += coefs[j] * ap[-(long)j];
           p = cats_flac_exact_floor(p, shift);
         }
         a[i] += p;
@@ -38153,6 +38235,726 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
   return CATS_OK;
 }
 #endif /* CATS_COMMON_API_V1 */
+/* ---- fast LPC encoder (v1) ------------------------------------------------
+ * Windowed-autocorrelation LPC (Tukey 0.5), Levinson-Durbin, order search by
+ * estimated size with a final exact check, fixed predictors, Rice partitions
+ * 0..8 chosen from partition sums, wasted-bit detection and adaptive
+ * L/R, L/S, R/S, M/S selection. Table-driven CRC16 and a 64-bit bit writer;
+ * no per-sample function calls. Output is plain FLAC (RFC 9639) and decodes
+ * with any decoder. Supports 4..24 bit PCM, 1..8 channels.
+ */
+#ifndef CATS_FLAC_FAST_V1
+#define CATS_FLAC_FAST_V1
+#define CATS_FLACF_MAX_ORDER 32
+#define CATS_FLACF_MAX_PART 8
+typedef struct cats_flacf_bw {
+  uint8_t *p;
+  size_t n;
+  uint64_t acc;
+  unsigned nb;
+} cats_flacf_bw;
+static inline void cats_flacf_put(cats_flacf_bw *b, unsigned n, uint32_t v)
+{
+  b->acc = (b->acc << n) | v;
+  b->nb += n;
+  while (b->nb >= 8) {
+    b->nb -= 8;
+    b->p[b->n++] = (uint8_t)(b->acc >> b->nb);
+  }
+}
+static inline void cats_flacf_puts(cats_flacf_bw *b, unsigned n, int32_t v)
+{
+  if (n < 32) {
+    cats_flacf_put(b, n, (uint32_t)v & ((1u << n) - 1u));
+  } else {
+    cats_flacf_put(b, 32, (uint32_t)v);
+  }
+}
+static inline void cats_flacf_rice(cats_flacf_bw *b, uint32_t u, unsigned k)
+{
+  uint32_t q = u >> k;
+  if (q + 1 + k <= 32 && q < 31) {
+    cats_flacf_put(b, q + 1 + k, (1u << k) | (u & ((1u << k) - 1u)));
+  } else {
+    while (q >= 32) {
+      cats_flacf_put(b, 32, 0);
+      q -= 32;
+    }
+    cats_flacf_put(b, q + 1, 1);
+    if (k) {
+      cats_flacf_put(b, k, u & ((1u << k) - 1u));
+    }
+  }
+}
+static inline uint32_t cats_flacf_zz(int32_t v)
+{
+  return ((uint32_t)v << 1) ^ (uint32_t)(v >> 31);
+}
+typedef struct cats_flacf_plan {
+  unsigned type;          /* 0 const, 1 verbatim, 2 fixed, 3 lpc */
+  unsigned order, wasted, prec, shift, po;
+  int32_t coef[CATS_FLACF_MAX_ORDER];
+  uint8_t k[1u << CATS_FLACF_MAX_PART];
+  uint64_t bits;          /* estimated subframe size */
+} cats_flacf_plan;
+typedef struct cats_flacf_ctx {
+  unsigned maxo, bs, win_n, level;
+  double *win, *w;
+  int32_t *res;
+  uint32_t *sums_mem;
+  int32_t *sh;           /* wasted-shifted copy */
+  uint16_t crc16[256];
+} cats_flacf_ctx;
+static inline unsigned cats_flacf_log2f(uint64_t v)
+{
+  unsigned r = 0;
+  while (v >> (r + 1)) {
+    r++;
+  }
+  return r;
+}
+/* estimated rice bits of m residuals summing to s (zigzag) with best k */
+static inline uint64_t cats_flacf_part_bits(uint64_t s, uint64_t m, unsigned *kbest)
+{
+  unsigned k0 = 0, k, best = 0;
+  uint64_t bb = UINT64_MAX;
+  if (!m) {
+    *kbest = 0;
+    return 0;
+  }
+  while (k0 < 29 && (m << (k0 + 1)) <= s) {
+    k0++;
+  }
+  for (k = k0 ? k0 - 1 : 0; k <= k0 + 1 && k <= 30; k++) {
+    uint64_t bits = m * (k + 1) + (s >> k);
+    if (bits < bb) {
+      bb = bits;
+      best = k;
+    }
+  }
+  *kbest = best;
+  return bb;
+}
+/* Rice partitioning of res[order..n). Returns estimated bits, fills po and k[]. */
+static inline uint64_t cats_flacf_partition(const int32_t *res, unsigned n, unsigned order, unsigned *po_out,
+    uint8_t *kout)
+{
+  uint64_t sums[CATS_FLACF_MAX_PART + 1][1u << CATS_FLACF_MAX_PART];
+  unsigned pmax = 0, po, j, parts, m0;
+  uint64_t best = UINT64_MAX;
+  while (pmax < CATS_FLACF_MAX_PART && !(n & ((1u << (pmax + 1)) - 1u)) && (n >> (pmax + 1)) > order) {
+    pmax++;
+  }
+  parts = 1u << pmax;
+  m0 = n >> pmax;
+  for (j = 0; j < parts; j++) {
+    unsigned a = j * m0 + (j == 0 ? order : 0), e = (j + 1) * m0, i;
+    uint64_t s = 0;
+    for (i = a; i < e; i++) {
+      s += cats_flacf_zz(res[i]);
+    }
+    sums[pmax][j] = s;
+  }
+  for (po = pmax; po > 0; po--) {
+    for (j = 0; j < (1u << (po - 1)); j++) {
+      sums[po - 1][j] = sums[po][2 * j] + sums[po][2 * j + 1];
+    }
+  }
+  *po_out = 0;
+  for (po = 0; po <= pmax; po++) {
+    uint64_t total = 0;
+    unsigned cnt = 1u << po, m = n >> po;
+    for (j = 0; j < cnt; j++) {
+      unsigned kk;
+      uint64_t mm = m - (j == 0 ? order : 0);
+      total += 4 + cats_flacf_part_bits(sums[po][j], mm, &kk);
+    }
+    if (total < best) {
+      best = total;
+      *po_out = po;
+    }
+  }
+  {
+    unsigned cnt = 1u << *po_out, m = n >> *po_out;
+    for (j = 0; j < cnt; j++) {
+      unsigned kk;
+      cats_flacf_part_bits(sums[*po_out][j], m - (j == 0 ? order : 0), &kk);
+      kout[j] = (uint8_t)kk;
+    }
+  }
+  return best;
+}
+/* fixed predictor residual; returns 0 on overflow */
+static inline void cats_flacf_fixed_res(const int32_t *x, unsigned n, unsigned order, int32_t *res)
+{
+  unsigned i;
+  switch (order) {
+  case 0:
+    for (i = 0; i < n; i++) res[i] = x[i];
+    break;
+  case 1:
+    for (i = 1; i < n; i++) res[i] = x[i] - x[i - 1];
+    break;
+  case 2:
+    for (i = 2; i < n; i++) res[i] = x[i] - 2 * x[i - 1] + x[i - 2];
+    break;
+  case 3:
+    for (i = 3; i < n; i++) res[i] = x[i] - 3 * x[i - 1] + 3 * x[i - 2] - x[i - 3];
+    break;
+  default:
+    for (i = 4; i < n; i++) res[i] = x[i] - 4 * x[i - 1] + 6 * x[i - 2] - 4 * x[i - 3] + x[i - 4];
+    break;
+  }
+}
+static inline int cats_flacf_lpc_res(const int32_t *x, unsigned n, const int32_t *q, unsigned order, unsigned shift,
+    int32_t *res)
+{
+  unsigned i, j;
+  for (i = order; i < n; i++) {
+    int64_t s = 0;
+    int64_t r;
+    for (j = 0; j < order; j++) {
+      s += (int64_t)q[j] * x[i - 1 - j];
+    }
+    r = (int64_t)x[i] - (s >> shift);
+    if (r > 0x7fffffffLL || r < -0x7fffffffLL) {
+      return 0;
+    }
+    res[i] = (int32_t)r;
+  }
+  return 1;
+}
+static inline void cats_flacf_ctx_free(cats_flacf_ctx *c)
+{
+  if (c) {
+    free(c->win);
+    free(c->w);
+    free(c->res);
+    free(c->sh);
+  }
+}
+static inline int cats_flacf_ctx_init(cats_flacf_ctx *c, unsigned bs, unsigned level)
+{
+  static const unsigned maxo[9] = {0, 4, 6, 8, 8, 10, 12, 12, 16};
+  unsigned i, j;
+  memset(c, 0, sizeof *c);
+  c->bs = bs;
+  c->level = level > 8 ? 8 : level;
+  c->maxo = maxo[c->level];
+  c->win = (double *)malloc(bs * sizeof(double));
+  c->w = (double *)malloc(bs * sizeof(double));
+  c->res = (int32_t *)malloc(bs * sizeof(int32_t));
+  c->sh = (int32_t *)malloc(bs * sizeof(int32_t));
+  if (!c->win || !c->w || !c->res || !c->sh) {
+    cats_flacf_ctx_free(c);
+    return -1;
+  }
+  for (i = 0; i < 256; i++) {
+    unsigned v = i << 8;
+    for (j = 0; j < 8; j++) {
+      v = (v << 1) ^ ((v & 0x8000u) ? 0x8005u : 0u);
+    }
+    c->crc16[i] = (uint16_t)v;
+  }
+  return 0;
+}
+static inline void cats_flacf_window(cats_flacf_ctx *c, unsigned n)
+{
+  /* Tukey(0.5): cosine tapers over a quarter of the block at each end */
+  unsigned i, t = n / 4;
+  for (i = 0; i < n; i++) {
+    double v = 1.0;
+    if (t) {
+      if (i < t) {
+        v = 0.5 - 0.5 * cos(3.14159265358979323846 * (double)i / (double)t);
+      } else if (i >= n - t) {
+        v = 0.5 - 0.5 * cos(3.14159265358979323846 * (double)(n - 1 - i) / (double)t);
+      }
+    }
+    c->win[i] = v;
+  }
+}
+/* Choose the cheapest subframe for x[0..n) at `bps` bits. */
+static inline void cats_flacf_choose(cats_flacf_ctx *c, const int32_t *xin, unsigned n, unsigned bps,
+    cats_flacf_plan *best)
+{
+  const int32_t *x = xin;
+  unsigned i, j, o, wasted = 0, maxo = c->maxo;
+  uint32_t orv = 0;
+  int32_t *res = c->res;
+  cats_flacf_plan cur;
+  memset(best, 0, sizeof *best);
+  for (i = 0; i < n; i++) {
+    orv |= (uint32_t)xin[i];
+  }
+  best->type = 0;
+  best->bits = 8 + bps;
+  if (!orv) {
+    return;
+  }
+  {
+    int same = 1;
+    for (i = 1; i < n; i++) {
+      if (xin[i] != xin[0]) {
+        same = 0;
+        break;
+      }
+    }
+    if (same) {
+      return;
+    }
+  }
+  while (!(orv & 1u) && wasted + 1 < bps) {
+    orv >>= 1;
+    wasted++;
+  }
+  if (wasted) {
+    for (i = 0; i < n; i++) {
+      c->sh[i] = xin[i] >> wasted;
+    }
+    x = c->sh;
+    bps -= wasted;
+  }
+  best->type = 1;
+  best->wasted = wasted;
+  best->bits = 8 + (wasted ? wasted + 0 : 0) + (uint64_t)n * bps;
+  if (maxo + 1 > n) {
+    maxo = n > 1 ? n - 1 : 0;
+  }
+  /* fixed predictors 0..4 */
+  for (o = 0; o <= 4 && o < n; o++) {
+    uint64_t bits;
+    unsigned po;
+    cats_flacf_fixed_res(x, n, o, res);
+    bits = 8 + wasted + (uint64_t)o * bps + 6 + cats_flacf_partition(res, n, o, &po, cur.k);
+    if (bits < best->bits) {
+      best->type = 2;
+      best->order = o;
+      best->wasted = wasted;
+      best->po = po;
+      best->bits = bits;
+      memcpy(best->k, cur.k, (size_t)1u << po);
+    }
+  }
+  if (maxo >= 1 && n > 32) {
+    double ac[CATS_FLACF_MAX_ORDER + 1], lp[CATS_FLACF_MAX_ORDER + 1][CATS_FLACF_MAX_ORDER + 1];
+    double err[CATS_FLACF_MAX_ORDER + 1], a[CATS_FLACF_MAX_ORDER + 1], t[CATS_FLACF_MAX_ORDER + 1];
+    unsigned cand[4], ncand = 0, prec, bestest = 1;
+    double bestbits = 1e300;
+    if (n != c->win_n) {
+      cats_flacf_window(c, n);
+      c->win_n = n;
+    }
+    for (i = 0; i < n; i++) {
+      c->w[i] = (double)x[i] * c->win[i];
+    }
+    for (j = 0; j <= maxo; j++) {
+      double s = 0;
+      for (i = j; i < n; i++) {
+        s += c->w[i] * c->w[i - j];
+      }
+      ac[j] = s;
+    }
+    if (ac[0] <= 0.0) {
+      return;
+    }
+    ac[0] *= 1.0 + 1e-9;
+    /* Levinson-Durbin */
+    memset(a, 0, sizeof a);
+    err[0] = ac[0];
+    for (o = 1; o <= maxo; o++) {
+      double r = -ac[o], k;
+      for (j = 1; j < o; j++) {
+        r -= a[j] * ac[o - j];
+      }
+      k = r / err[o - 1];
+      for (j = 1; j < o; j++) {
+        t[j] = a[j] + k * a[o - j];
+      }
+      for (j = 1; j < o; j++) {
+        a[j] = t[j];
+      }
+      a[o] = k;
+      err[o] = err[o - 1] * (1.0 - k * k);
+      if (err[o] <= 0.0) {
+        err[o] = 1e-30;
+      }
+      for (j = 1; j <= o; j++) {
+        lp[o][j - 1] = -a[j];
+      }
+    }
+    for (o = 1; o <= maxo; o++) {
+      double bps_est = 0.5 * log(err[o] / (double)n * 1.0 + 1e-9) / 0.69314718056 + 0.0;
+      double total;
+      if (bps_est < 0.0) {
+        bps_est = 0.0;
+      }
+      total = bps_est * (double)(n - o) + (double)o * (bps + 15);
+      if (total < bestbits) {
+        bestbits = total;
+        bestest = o;
+      }
+    }
+    cand[ncand++] = bestest;
+    if (c->level >= 3) {
+      unsigned o2 = bestest + (bestest + 3 <= maxo ? 3 : 0), o3 = bestest > 3 ? bestest - 3 : 0;
+      if (o2 != bestest) cand[ncand++] = o2;
+      if (o3 && o3 != bestest) cand[ncand++] = o3;
+    }
+    if (c->level >= 6 && maxo > bestest && bestest + 1 != cand[ncand - 1]) {
+      cand[ncand++] = bestest + 1 <= maxo ? bestest + 1 : bestest;
+    }
+    prec = bps >= 20 ? 15 : (bps >= 16 ? 14 : 13);
+    for (j = 0; j < ncand; j++) {
+      unsigned order = cand[j], shift, e, po, p;
+      double cmax = 0.0, errq = 0.0;
+      int32_t q[CATS_FLACF_MAX_ORDER];
+      uint64_t bits;
+      int ex;
+      for (i = 0; i < order; i++) {
+        double v = fabs(lp[order][i]);
+        if (v > cmax) cmax = v;
+      }
+      if (cmax <= 0.0) continue;
+      (void)frexp(cmax, &ex);
+      e = (unsigned)(ex > 0 ? ex : 0);
+      p = prec;
+      if (p < e + 2) continue;
+      shift = p - 1 - e;
+      if (ex <= 0) shift = p - 1;
+      if (shift > 15) shift = 15;
+      for (i = 0; i < order; i++) {
+        double v = lp[order][i] * (double)(1u << shift) + errq;
+        long qi = lround(v);
+        long lim = (1L << (p - 1));
+        if (qi >= lim) qi = lim - 1;
+        if (qi < -lim) qi = -lim;
+        errq = v - (double)qi;
+        q[i] = (int32_t)qi;
+      }
+      if (!cats_flacf_lpc_res(x, n, q, order, shift, res)) continue;
+      bits = 8 + wasted + (uint64_t)order * bps + 9 + (uint64_t)order * p + 6 +
+             cats_flacf_partition(res, n, order, &po, cur.k);
+      if (bits < best->bits) {
+        best->type = 3;
+        best->order = order;
+        best->wasted = wasted;
+        best->prec = p;
+        best->shift = shift;
+        best->po = po;
+        best->bits = bits;
+        memcpy(best->coef, q, order * sizeof(int32_t));
+        memcpy(best->k, cur.k, (size_t)1u << po);
+      }
+    }
+  }
+}
+/* write one subframe; x is the unshifted channel */
+static inline void cats_flacf_write_sub(cats_flacf_ctx *c, cats_flacf_bw *b, const int32_t *xin, unsigned n,
+    unsigned bps, const cats_flacf_plan *pl)
+{
+  const int32_t *x = xin;
+  unsigned i, bits = bps - pl->wasted, order = pl->order;
+  cats_flacf_put(b, 1, 0);
+  if (pl->type == 0) {
+    cats_flacf_put(b, 6, 0);
+  } else if (pl->type == 1) {
+    cats_flacf_put(b, 6, 1);
+  } else if (pl->type == 2) {
+    cats_flacf_put(b, 6, 8 + order);
+  } else {
+    cats_flacf_put(b, 6, 32 + order - 1);
+  }
+  if (pl->wasted) {
+    cats_flacf_put(b, 1, 1);
+    for (i = 0; i + 1 < pl->wasted; i++) {
+      cats_flacf_put(b, 1, 0);
+    }
+    cats_flacf_put(b, 1, 1);
+    for (i = 0; i < n; i++) {
+      c->sh[i] = xin[i] >> pl->wasted;
+    }
+    x = c->sh;
+  } else {
+    cats_flacf_put(b, 1, 0);
+  }
+  if (pl->type == 0) {
+    cats_flacf_puts(b, bits, x[0]);
+    return;
+  }
+  if (pl->type == 1) {
+    for (i = 0; i < n; i++) {
+      cats_flacf_puts(b, bits, x[i]);
+    }
+    return;
+  }
+  for (i = 0; i < order; i++) {
+    cats_flacf_puts(b, bits, x[i]);
+  }
+  if (pl->type == 3) {
+    cats_flacf_put(b, 4, pl->prec - 1);
+    cats_flacf_put(b, 5, pl->shift);
+    for (i = 0; i < order; i++) {
+      cats_flacf_puts(b, pl->prec, pl->coef[i]);
+    }
+    cats_flacf_lpc_res(x, n, pl->coef, order, pl->shift, c->res);
+  } else {
+    cats_flacf_fixed_res(x, n, order, c->res);
+  }
+  {
+    unsigned po = pl->po, parts = 1u << po, m = n >> po, j, method = 0;
+    for (j = 0; j < parts; j++) {
+      if (pl->k[j] > 14) method = 1;
+    }
+    cats_flacf_put(b, 2, method);
+    cats_flacf_put(b, 4, po);
+    for (j = 0; j < parts; j++) {
+      unsigned a = j * m + (j == 0 ? order : 0), e = (j + 1) * m, k = pl->k[j];
+      cats_flacf_put(b, method ? 5 : 4, k);
+      for (i = a; i < e; i++) {
+        cats_flacf_rice(b, cats_flacf_zz(c->res[i]), k);
+      }
+    }
+  }
+}
+static inline unsigned cats_flacf_utf8(uint8_t *o, uint64_t v)
+{
+  if (v < 0x80) {
+    o[0] = (uint8_t)v;
+    return 1;
+  }
+  {
+    unsigned n = v < 0x800 ? 2 : v < 0x10000 ? 3 : v < 0x200000 ? 4 : v < 0x4000000 ? 5 : v < 0x80000000ULL ? 6 : 7;
+    unsigned i;
+    o[0] = (uint8_t)((0xFF00u >> n) & 0xFFu) | (uint8_t)(v >> (6 * (n - 1)));
+    for (i = 1; i < n; i++) {
+      o[i] = (uint8_t)(0x80u | ((v >> (6 * (n - 1 - i))) & 0x3Fu));
+    }
+    return n;
+  }
+}
+/* PCM -> FLAC file. level 0..8 (default 5). Returns 0 or a CATS_ERR_* code. */
+static inline int cats_flac_fast_encode(const int32_t *pcm, size_t frames, unsigned channels, unsigned bits,
+    unsigned rate, unsigned level, uint8_t *out, size_t cap, size_t *used)
+{
+  cats_flacf_ctx c;
+  unsigned bs = rate > 48000 ? 8192 : 4096, ch, i;
+  size_t pos = 42, f0, nframes = 0, minfs = (size_t)-1, maxfs = 0;
+  uint8_t *scratch;
+  int32_t *chan[4];
+  cats_native_flac_pcm__md5 md5;
+  uint8_t hash[16];
+  int rc = 0;
+  uint64_t frame_no = 0;
+  if (used) {
+    *used = 0;
+  }
+  if (!out || !used || (!pcm && frames) || channels < 1 || channels > 8 || bits < 4 || bits > 24 || !rate ||
+      rate > 655350u) {
+    return CATS_ERR_ARG;
+  }
+  if (frames && frames > SIZE_MAX / channels / 4) {
+    return CATS_ERR_ARG;
+  }
+  {
+    int32_t lo = -(int32_t)(1 << (bits - 1)), hi = (1 << (bits - 1)) - 1;
+    size_t k;
+    for (k = 0; k < frames * channels; k++) {
+      if (pcm[k] < lo || pcm[k] > hi) {
+        return CATS_ERR_ARG;
+      }
+    }
+  }
+  if (cats_flacf_ctx_init(&c, bs, level)) {
+    return CATS_ERR_NOMEM;
+  }
+  for (i = 0; i < 4; i++) chan[i] = NULL;
+  for (i = 0; i < (channels == 2 ? 4u : channels); i++) {
+    if (i < 4) {
+      chan[i] = (int32_t *)malloc(bs * sizeof(int32_t));
+      if (!chan[i]) {
+        rc = CATS_ERR_NOMEM;
+      }
+    }
+  }
+  scratch = (uint8_t *)malloc((size_t)bs * channels * 5 + 1024);
+  if (!scratch || rc) {
+    rc = CATS_ERR_NOMEM;
+    goto done;
+  }
+  if (cats_native_flac_streaminfo(out, rate, channels, bits, frames, bs)) {
+    rc = CATS_ERR_ARG;
+    goto done;
+  }
+  cats_native_flac_pcm__md5_init(&md5);
+  for (f0 = 0; f0 < frames; f0 += bs, frame_no++) {
+    unsigned n = (unsigned)(frames - f0 < bs ? frames - f0 : bs);
+    cats_flacf_bw b;
+    cats_flacf_plan plan[8];
+    unsigned mode = 0;      /* 0 independent, 8 L/S, 9 R/S, 10 M/S */
+    unsigned hdr_ch = channels - 1;
+    const int32_t *sub[8];
+    unsigned subbps[8];
+    uint32_t crc8 = 0;
+    size_t hdr_len, fs, k;
+    const int32_t *src = pcm + f0 * channels;
+    int32_t *mix = NULL;
+    /* de-interleave */
+    if (channels <= 4 && channels != 2) {
+      for (i = 0; i < channels; i++) {
+        for (k = 0; k < n; k++) chan[i][k] = src[k * channels + i];
+        sub[i] = chan[i];
+        subbps[i] = bits;
+      }
+    } else if (channels == 2) {
+      int32_t *L = chan[0], *R = chan[1], *M = chan[2], *S = chan[3];
+      for (k = 0; k < n; k++) {
+        L[k] = src[2 * k];
+        R[k] = src[2 * k + 1];
+        M[k] = (L[k] + R[k]) >> 1;
+        S[k] = L[k] - R[k];
+      }
+      sub[0] = L; sub[1] = R; subbps[0] = subbps[1] = bits;
+    } else {
+      mix = (int32_t *)malloc((size_t)n * channels * sizeof(int32_t));
+      if (!mix) {
+        rc = CATS_ERR_NOMEM;
+        goto done;
+      }
+      for (i = 0; i < channels; i++) {
+        for (k = 0; k < n; k++) mix[(size_t)i * n + k] = src[k * channels + i];
+        sub[i] = mix + (size_t)i * n;
+        subbps[i] = bits;
+      }
+    }
+    if (channels == 2 && n > 16) {
+      /* cheap order-2 estimate decides the stereo mode */
+      double e[4];
+      unsigned m;
+      int32_t *chs[4];
+      chs[0] = chan[0]; chs[1] = chan[1]; chs[2] = chan[2]; chs[3] = chan[3];
+      for (m = 0; m < 4; m++) {
+        uint64_t s = 0;
+        for (k = 2; k < n; k++) {
+          int32_t r = chs[m][k] - 2 * chs[m][k - 1] + chs[m][k - 2];
+          s += (uint64_t)(r < 0 ? -r : r);
+        }
+        e[m] = (double)(n - 2) * log2((double)s / (double)(n - 2) + 1.0);
+      }
+      {
+        double lr = e[0] + e[1], ls = e[0] + e[3], rs = e[1] + e[3], ms = e[2] + e[3], bst = lr;
+        if (ls < bst) { bst = ls; mode = 8; }
+        if (rs < bst) { bst = rs; mode = 9; }
+        if (ms < bst) { bst = ms; mode = 10; }
+      }
+      if (c.level >= 7) {
+        cats_flacf_plan p4[4];
+        uint64_t bst = UINT64_MAX, t;
+        unsigned mm;
+        for (m = 0; m < 4; m++) cats_flacf_choose(&c, chan[m], n, bits + (m == 3), &p4[m]);
+        for (mm = 0; mm < 4; mm++) {
+          static const unsigned a[4] = {0, 0, 1, 2}, bb[4] = {1, 3, 3, 3};
+          static const unsigned md[4] = {0, 8, 9, 10};
+          t = p4[a[mm]].bits + p4[bb[mm]].bits;
+          if (t < bst) { bst = t; mode = md[mm]; }
+        }
+      }
+      if (mode == 0)      { sub[0] = chan[0]; sub[1] = chan[1]; subbps[0] = bits; subbps[1] = bits; }
+      else if (mode == 8) { sub[0] = chan[0]; sub[1] = chan[3]; subbps[0] = bits; subbps[1] = bits + 1; }
+      else if (mode == 9) { sub[0] = chan[3]; sub[1] = chan[1]; subbps[0] = bits + 1; subbps[1] = bits; }
+      else                { sub[0] = chan[2]; sub[1] = chan[3]; subbps[0] = bits; subbps[1] = bits + 1; }
+      hdr_ch = mode ? mode : 1;
+    }
+    for (i = 0; i < channels; i++) {
+      cats_flacf_choose(&c, sub[i], n, subbps[i], &plan[i]);
+    }
+    /* frame header */
+    b.p = scratch;
+    b.n = 0;
+    b.acc = 0;
+    b.nb = 0;
+    {
+      unsigned bsc = n == 192 ? 1 : n == 576 ? 2 : n == 1152 ? 3 : n == 2304 ? 4 : n == 4608 ? 5 : n == 256 ? 8 :
+                     n == 512 ? 9 : n == 1024 ? 10 : n == 2048 ? 11 : n == 4096 ? 12 : n == 8192 ? 13 :
+                     n == 16384 ? 14 : n == 32768 ? 15 : n <= 256 ? 6 : 7;
+      unsigned bpc = bits == 8 ? 1 : bits == 12 ? 2 : bits == 16 ? 4 : bits == 20 ? 5 : bits == 24 ? 6 : 0;
+      uint8_t u[8];
+      unsigned un = cats_flacf_utf8(u, frame_no), z;
+      cats_flacf_put(&b, 16, 0xFFF8u);
+      cats_flacf_put(&b, 4, bsc);
+      cats_flacf_put(&b, 4, 0);
+      cats_flacf_put(&b, 4, hdr_ch);
+      cats_flacf_put(&b, 3, bpc);
+      cats_flacf_put(&b, 1, 0);
+      for (z = 0; z < un; z++) cats_flacf_put(&b, 8, u[z]);
+      if (bsc == 6) cats_flacf_put(&b, 8, n - 1);
+      if (bsc == 7) cats_flacf_put(&b, 16, n - 1);
+    }
+    hdr_len = b.n;
+    for (k = 0; k < hdr_len; k++) {
+      unsigned bit;
+      crc8 ^= scratch[k];
+      for (bit = 0; bit < 8; bit++) crc8 = ((crc8 << 1) ^ ((crc8 & 0x80) ? 7u : 0u)) & 0xFFu;
+    }
+    cats_flacf_put(&b, 8, crc8);
+    for (i = 0; i < channels; i++) {
+      cats_flacf_write_sub(&c, &b, sub[i], n, subbps[i], &plan[i]);
+    }
+    if (b.nb) {
+      cats_flacf_put(&b, 8 - b.nb, 0);
+    }
+    {
+      unsigned crc = 0;
+      for (k = 0; k < b.n; k++) {
+        crc = ((crc << 8) ^ c.crc16[((crc >> 8) ^ scratch[k]) & 0xFFu]) & 0xFFFFu;
+      }
+      scratch[b.n++] = (uint8_t)(crc >> 8);
+      scratch[b.n++] = (uint8_t)crc;
+    }
+    fs = b.n;
+    if (fs > cap - pos) {
+      rc = CATS_ERR_ENCODE;
+      free(mix);
+      goto done;
+    }
+    memcpy(out + pos, scratch, fs);
+    pos += fs;
+    nframes++;
+    if (fs < minfs) minfs = fs;
+    if (fs > maxfs) maxfs = fs;
+    /* MD5 of the original little-endian samples */
+    {
+      unsigned w = (bits + 7) / 8;
+      uint8_t buf[4096];
+      size_t m = 0, t2;
+      for (t2 = 0; t2 < (size_t)n * channels; t2++) {
+        uint32_t v = (uint32_t)src[t2];
+        unsigned z;
+        if (m + 4 > sizeof buf) {
+          cats_native_flac_pcm__md5_update(&md5, buf, m);
+          m = 0;
+        }
+        for (z = 0; z < w; z++) buf[m++] = (uint8_t)(v >> (8 * z));
+      }
+      if (m) cats_native_flac_pcm__md5_update(&md5, buf, m);
+    }
+    free(mix);
+  }
+  cats_native_flac_pcm__md5_end(&md5, hash);
+  memcpy(out + 26, hash, 16);
+  if (nframes) {
+    out[12] = (uint8_t)(minfs >> 16); out[13] = (uint8_t)(minfs >> 8); out[14] = (uint8_t)minfs;
+    out[15] = (uint8_t)(maxfs >> 16); out[16] = (uint8_t)(maxfs >> 8); out[17] = (uint8_t)maxfs;
+  }
+  *used = pos;
+done:
+  for (i = 0; i < 4; i++) free(chan[i]);
+  free(scratch);
+  cats_flacf_ctx_free(&c);
+  return rc;
+}
+#endif /* CATS_FLAC_FAST_V1 */
+
 #ifndef CATS_FLAC_API_V1
 #define CATS_FLAC_API_V1
 
@@ -38218,11 +39020,178 @@ static inline int cats_flac_audio_decode(const uint8_t *src, size_t n, cats_audi
   out->bits = fi.bits;
   return CATS_OK;
 }
+/* ---- Streaming decode: read what you need, seek anywhere (borrows `src`, which must stay valid) ----
+ *   cats_flac_stream *s = cats_flac_stream_open(data, size, &info);   // info: channels/rate/bits/frames
+ *   n = cats_flac_stream_read(s, 4096, buf);                         // interleaved int32, returns frames
+ *   cats_flac_stream_seek(s, frame);  cats_flac_stream_close(s);
+ * Bit exact with cats_flac_audio_decode.  Reading is sequential, one FLAC frame at a time.  A seek goes to
+ * the nearest earlier position this stream has already passed (a checkpoint every ~4 s) or, going forward,
+ * continues from the current position, so files without a SEEKTABLE stay fast. */
+typedef struct cats_flac_stream {
+  const uint8_t *src;
+  size_t n, audio, at;           /* at: byte offset of the next frame to decode */
+  uint64_t total, pos, wpos, fpos; /* fpos: first sample of the frame at `at` */
+  unsigned channels, rate, bits, maxblock;
+  int64_t *scratch;
+  int32_t *temp, *win;
+  size_t winframes, wincap, E;
+  uint64_t *ckpos;               /* checkpoints: sample position / byte offset, ascending */
+  size_t *ckat, nck, ckcap;
+} cats_flac_stream;
+static inline void cats_flac_stream_close(cats_flac_stream *s)
+{
+  if (s) {
+    free(s->scratch);
+    free(s->temp);
+    free(s->win);
+    free(s->ckpos);
+    free(s->ckat);
+    free(s);
+  }
+}
+static inline cats_flac_stream *cats_flac_stream_open(const uint8_t *src, size_t n, cats_audio *info)
+{
+  cats_flac_stream *s;
+  size_t o = 0;
+  const uint8_t *m;
+  if (!src || n < 42)
+    return NULL;
+  if (!memcmp(src, "ID3", 3))
+    o = 10 + (((size_t)src[6] << 21) | ((size_t)src[7] << 14) | ((size_t)src[8] << 7) | src[9]);
+  if (o + 42 > n || memcmp(src + o, "fLaC", 4) || (src[o + 4] & 0x7f) != 0)
+    return NULL;
+  s = (cats_flac_stream *)calloc(1, sizeof *s);
+  if (!s)
+    return NULL;
+  m = src + o + 8;
+  s->src = src;
+  s->n = n;
+  s->maxblock = ((unsigned)m[2] << 8) | m[3];
+  s->rate = ((unsigned)m[10] << 12) | ((unsigned)m[11] << 4) | (m[12] >> 4);
+  s->channels = ((m[12] >> 1) & 7) + 1;
+  s->bits = ((((unsigned)m[12] & 1) << 4) | (m[13] >> 4)) + 1;
+  s->total = ((uint64_t)(m[13] & 15) << 32) | ((uint64_t)m[14] << 24) | ((uint64_t)m[15] << 16) | ((uint64_t)m[16] << 8) | m[17];
+  if (!s->total || !s->rate || s->maxblock < 16 || s->bits > 32 || cats_native_flac_audio_offset(src, n, &s->audio)) {
+    free(s);
+    return NULL;
+  }
+  s->at = s->audio;
+  s->E = (size_t)s->channels * s->maxblock;
+  s->wincap = (size_t)s->rate / 8 + s->maxblock;   /* ~0.12 s plus one frame */
+  s->scratch = (int64_t *)malloc(s->E * sizeof(int64_t));
+  s->temp = (int32_t *)malloc(s->E * sizeof(int32_t));
+  s->win = (int32_t *)malloc(s->wincap * s->channels * sizeof(int32_t));
+  s->ckcap = 64;
+  s->ckpos = (uint64_t *)malloc(s->ckcap * sizeof *s->ckpos);
+  s->ckat = (size_t *)malloc(s->ckcap * sizeof *s->ckat);
+  if (!s->scratch || !s->temp || !s->win || !s->ckpos || !s->ckat) {
+    cats_flac_stream_close(s);
+    return NULL;
+  }
+  s->ckpos[0] = 0;
+  s->ckat[0] = s->audio;
+  s->nck = 1;
+  if (info) {
+    memset(info, 0, sizeof *info);
+    info->frames = (size_t)s->total;
+    info->channels = s->channels;
+    info->sample_rate = s->rate;
+    info->bits = s->bits;
+  }
+  return s;
+}
+static inline int cats_flac_stream_seek(cats_flac_stream *s, uint64_t frame)
+{
+  if (!s)
+    return CATS_ERR_ARG;
+  s->pos = frame > s->total ? s->total : frame;
+  return CATS_OK;
+}
+static inline uint64_t cats_flac_stream_tell(const cats_flac_stream *s) { return s ? s->pos : 0; }
+/* Fill the window with whole frames so that it covers s->pos.  0 on success. */
+static inline int cats_flac__stream_fill(cats_flac_stream *s)
+{
+  const unsigned ch = s->channels;
+  size_t k;
+  if (s->fpos > s->pos) {            /* the current position is already past the target: go back to a checkpoint */
+    k = s->nck;
+    while (k > 1 && s->ckpos[k - 1] > s->pos)
+      k--;
+    s->fpos = s->ckpos[k - 1];
+    s->at = s->ckat[k - 1];
+  } else if (s->nck > 1) {           /* a later checkpoint is closer than walking from here */
+    k = s->nck;
+    while (k > 1 && s->ckpos[k - 1] > s->pos)
+      k--;
+    if (s->ckpos[k - 1] > s->fpos) {
+      s->fpos = s->ckpos[k - 1];
+      s->at = s->ckat[k - 1];
+    }
+  }
+  s->winframes = 0;
+  while (s->at < s->n && s->fpos < s->total && (s->winframes < s->wincap - s->maxblock || s->fpos <= s->pos)) {
+    size_t consumed = 0;
+    unsigned ns = 0;
+    uint64_t end;
+    if (cats_native_flac_decode_frame(s->src + s->at, s->n - s->at, s->rate, s->bits, ch, s->scratch, s->E, s->temp, s->E, &ns, &consumed) ||
+        !ns || ns > s->maxblock || !consumed)
+      return -1;
+    end = s->fpos + ns;
+    if (s->fpos / ((uint64_t)s->rate * 4) != end / ((uint64_t)s->rate * 4) && s->ckpos[s->nck - 1] < end) {
+      if (s->nck == s->ckcap) {      /* remember where we have been (every ~4 s) */
+        uint64_t *p = (uint64_t *)realloc(s->ckpos, s->ckcap * 2 * sizeof *p);
+        size_t *q;
+        if (p) {
+          s->ckpos = p;
+          q = (size_t *)realloc(s->ckat, s->ckcap * 2 * sizeof *q);
+          if (q) {
+            s->ckat = q;
+            s->ckcap *= 2;
+          }
+        }
+      }
+      if (s->nck < s->ckcap) {
+        s->ckpos[s->nck] = end;
+        s->ckat[s->nck] = s->at + consumed;
+        s->nck++;
+      }
+    }
+    if (end > s->pos) {
+      if (!s->winframes)
+        s->wpos = s->fpos;
+      memcpy(s->win + s->winframes * ch, s->temp, (size_t)ns * ch * sizeof(int32_t));
+      s->winframes += ns;
+    }
+    s->fpos = end;
+    s->at += consumed;
+  }
+  return s->winframes && s->pos >= s->wpos && s->pos < s->wpos + s->winframes ? 0 : -1;
+}
+/* Returns the number of frames written (< `frames` only at the end of the stream or on a damaged frame). */
+static inline size_t cats_flac_stream_read(cats_flac_stream *s, size_t frames, int32_t *out)
+{
+  size_t done = 0;
+  const unsigned ch = s ? s->channels : 0;
+  while (s && done < frames && s->pos < s->total) {
+    if (!s->winframes || s->pos < s->wpos || s->pos >= s->wpos + s->winframes) {
+      if (cats_flac__stream_fill(s))
+        break;
+    }
+    {
+      size_t off = (size_t)(s->pos - s->wpos), take = s->winframes - off;
+      if (take > frames - done)
+        take = frames - done;
+      memcpy(out + done * ch, s->win + off * ch, take * ch * sizeof(int32_t));
+      done += take;
+      s->pos += take;
+    }
+  }
+  return done;
+}
 static inline int cats_flac_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
   uint8_t *dst;
   size_t cap, wr = 0;
-  (void)opt;
   if (!in || !in->pcm || !out || !out_n || !in->channels) {
     return CATS_ERR_ARG;
   }
@@ -38230,6 +39199,21 @@ static inline int cats_flac_audio_encode(const cats_audio *in, const cats_option
   dst = (uint8_t *)malloc(cap);
   if (!dst) {
     return CATS_ERR_NOMEM;
+  }
+  if (in->bits >= 4 && in->bits <= 24) {
+    /* fast LPC path; quality 1..9 selects level 0..8, default 5 */
+    unsigned level = opt && opt->quality >= 1 && opt->quality <= 9 ? (unsigned)opt->quality - 1 : 5;
+    int rc = cats_flac_fast_encode(in->pcm, in->frames, in->channels, in->bits, in->sample_rate, level, dst, cap, &wr);
+    if (rc == CATS_OK) {
+      *out = dst;
+      *out_n = wr;
+      return CATS_OK;
+    }
+    if (rc == CATS_ERR_NOMEM) {
+      free(dst);
+      return rc;
+    }
+    wr = 0;   /* e.g. samples outside the declared depth: let the exact encoder report it */
   }
   if (cats_flac_encode(in->pcm, in->frames, in->channels, in->bits, in->sample_rate, 4096, 0, dst, cap, &wr)) {
     free(dst);

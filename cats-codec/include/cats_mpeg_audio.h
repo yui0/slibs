@@ -34,6 +34,9 @@
  */
 #ifndef CATS_MPEG_AUDIO_H
 #define CATS_MPEG_AUDIO_H
+#ifndef CATS_MP3_PCM_BITS
+#define CATS_MP3_PCM_BITS 24   /* significant bits of the int32 PCM this decoder returns: 24, or 32 for full-scale int32 */
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -910,7 +913,7 @@ static inline void cats_mpeg_audio_l12_decoder_init(cats_mpeg_audio_l12_decoder 
     s->window[i] = v / 65536.0;
   }
 }
-static inline void cats_mpeg_audio__synth(cats_mpeg_audio_l12_decoder *s, unsigned ch, const double *sb, float *pcm, unsigned stride)
+static inline void cats_mpeg_audio__synth(cats_mpeg_audio_l12_decoder *s, unsigned ch, const double *sb, double *pcm, unsigned stride)
 {
   double *v = s->delay[ch];
   memmove(v + 64, v, 960 * sizeof(double));
@@ -925,12 +928,12 @@ static inline void cats_mpeg_audio__synth(cats_mpeg_audio_l12_decoder *s, unsign
       x += s->window[64 * k + j] * v[128 * k + j];
       x += s->window[64 * k + 32 + j] * v[128 * k + 96 + j];
     }
-    pcm[j * stride] = (float)x;
+    pcm[j * stride] = (double)x;
   }
 }
 /* Parse and validate a whole frame before touching the synthesis history.
- * Returns normalized, unclipped float PCM, interleaved channels. */
-static inline int cats_mpeg_audio_l12_decode_frame(cats_mpeg_audio_l12_decoder *s, const uint8_t *p, size_t n, float *pcm, size_t capacity, size_t *written, cats_mpeg_audio_l12_info *info)
+ * Returns normalized, unclipped double PCM, interleaved channels. */
+static inline int cats_mpeg_audio_l12_decode_frame(cats_mpeg_audio_l12_decoder *s, const uint8_t *p, size_t n, double *pcm, size_t capacity, size_t *written, cats_mpeg_audio_l12_info *info)
 {
   cats_mpeg_audio_l12_info h;
   if (!s || !pcm || !written || cats_mpeg_audio_l12_header(p, n, &h) || n != h.frame_bytes || capacity < (size_t)h.frame_samples * h.channels)return -1;
@@ -1006,7 +1009,7 @@ static inline int cats_mpeg_audio_l12_decode_frame(cats_mpeg_audio_l12_decoder *
 }
 /* Complete raw MP1/MP2 stream; optional leading ID3v2 and trailing ID3v1 tags.
  * No free-format, MPEG-2.5 layer I/II, MPEG transport stream or concealment. */
-static inline int cats_mpeg_audio_l12_decode(const uint8_t *data, size_t bytes, size_t max_values, float **out, size_t *values, cats_mpeg_audio_l12_info *info)
+static inline int cats_mpeg_audio_l12_decode(const uint8_t *data, size_t bytes, size_t max_values, double **out, size_t *values, cats_mpeg_audio_l12_info *info)
 {
   if (!data || !out || !values || bytes < 4)return -1;
   size_t at = 0, end = bytes, n = 0;
@@ -1021,16 +1024,20 @@ static inline int cats_mpeg_audio_l12_decode(const uint8_t *data, size_t bytes, 
   if (end - at >= 128 && !memcmp(data + end - 128, "TAG", 3))end -= 128;
   size_t start = at;
   while (at < end) {
-    if (cats_mpeg_audio_l12_header(data + at, end - at, &h) || h.frame_bytes > end - at)return -1;
+    if (cats_mpeg_audio_l12_header(data + at, end - at, &h) || h.frame_bytes > end - at ||
+        (first.layer && (first.layer != h.layer || first.rate != h.rate || first.channels != h.channels))) {
+      if (!n)return -1;
+      end = at;   /* trailing junk (tag remnants, truncated last frame) after decodable audio */
+      break;
+    }
     if (!first.layer)first = h;
-    else if (first.layer != h.layer || first.rate != h.rate || first.channels != h.channels)return -1;
     size_t v = (size_t)h.frame_samples * h.channels;
-    if (v > max_values - n || v > SIZE_MAX / sizeof(float) - n)return -2;
+    if (v > max_values - n || v > SIZE_MAX / sizeof(double) - n)return -2;
     n += v;
     at += h.frame_bytes;
   }
   if (!n)return -1;
-  float *pcm = (float*)malloc(n * sizeof(float));
+  double *pcm = (double*)malloc(n * sizeof(double));
   cats_mpeg_audio_l12_decoder *s = (cats_mpeg_audio_l12_decoder*)malloc(sizeof(*s));
   if (!pcm || !s) {
     free(pcm);
@@ -1887,6 +1894,742 @@ static inline int cats_mpeg_audio_encode_mp3_adaptive(const int16_t *pcm, size_t
   return cats_mpeg_audio_encode_mp3_adaptive_ex(pcm, samples, c, out, out_bytes, stats, adaptive, 0, 0);
 }
 
+/* ---- perceptual Layer III encoder (MPEG-1, 32/44.1/48 kHz, mono/stereo) ----------------
+ * Replaces the single global-gain / MSE quantiser with:
+ *   - per-band masking thresholds (Bark spreading + absolute threshold of hearing),
+ *   - closed-form scalefactor selection, then one binary search on a global noise
+ *     offset so each granule exactly fills its bit budget,
+ *   - exact Huffman region/table optimisation from per-band prefix costs,
+ *   - adaptive L/R / M/S per frame from estimated perceptual entropy,
+ *   - a real bit reservoir (main_data_begin) driven by perceptual entropy,
+ *   - long/start/short/stop block switching (short blocks keep the plain quantiser).
+ * Output is standard MPEG-1 Layer III. Other sample rates fall back to
+ * cats_mpeg_audio_encode_mp3().
+ */
+#ifndef CATS_MPEG_AUDIO_MP3Q_V1
+#define CATS_MPEG_AUDIO_MP3Q_V1
+static const uint8_t cats_mp3q_lin24[8] = {4, 5, 6, 7, 8, 9, 11, 13};
+typedef struct cats_mp3q_unit {
+  int q[576];
+  unsigned gg, big, quad_end, table[3], r0, r1, bound[2], quad, bits, part2, slen_idx, block, nz;
+  uint8_t sf[22];
+} cats_mp3q_unit;
+typedef struct cats_mp3q_model {
+  unsigned ri, start[23];
+  double spread[22][22], ath[22], gtab[320];
+  cats_mpeg_audio__hbook3 tab[32];
+  unsigned maxv[32];
+} cats_mp3q_model;
+static const uint8_t cats_mp3q_slen[16][2] = {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {3, 0}, {1, 1}, {1, 2}, {1, 3},
+  {2, 1}, {2, 2}, {2, 3}, {3, 1}, {3, 2}, {3, 3}, {4, 2}, {4, 3}};
+static inline double cats_mp3q_bark(double f)
+{
+  return 13.0 * atan(0.00076 * f) + 3.5 * atan((f / 7500.0) * (f / 7500.0));
+}
+static inline void cats_mp3q_init(cats_mp3q_model *m, unsigned ri, const cats_mpeg_audio__tables *t)
+{
+  static const unsigned rates[3] = {44100, 48000, 32000};
+  double z[22], fc[22], efs = 0, xr[576], hist[32][18];
+  unsigned b, j, k, i;
+  int16_t sine[2304];
+  m->ri = ri;
+  m->start[0] = 0;
+  for (b = 0; b < 22; b++) m->start[b + 1] = m->start[b] + cats_mpeg_audio__sfb3[ri][b];
+  for (b = 0; b < 22; b++) {
+    fc[b] = ((double)m->start[b] + 0.5 * (double)cats_mpeg_audio__sfb3[ri][b]) * (double)rates[ri] * 0.5 / 576.0;
+    z[b] = cats_mp3q_bark(fc[b]);
+  }
+  for (b = 0; b < 22; b++) {
+    for (j = 0; j < 22; j++) {
+      double dz = z[b] - z[j], s = 15.81 + 7.5 * (dz + 0.474) - 17.5 * sqrt(1.0 + (dz + 0.474) * (dz + 0.474));
+      double off = -(9.0 + 0.5 * z[j]);   /* masker-to-threshold offset, dB */
+      m->spread[b][j] = pow(10.0, (s + off) / 10.0);
+    }
+  }
+  /* energy of a full-scale 4 kHz sine in one granule (steady state) calibrates the ATH */
+  for (i = 0; i < 2304; i++) sine[i] = (int16_t)floor(32767.0 * sin(6.283185307179586 * 4000.0 * (double)i / 44100.0) + 0.5);
+  memset(hist, 0, sizeof hist);
+  for (k = 0; k < 3; k++) cats_mpeg_audio__transform(t, sine, 2304, 1, 0, 576u * k, hist, xr);
+  for (i = 0; i < 576; i++) efs += xr[i] * xr[i];
+  for (b = 0; b < 22; b++) {
+    double f = fc[b] / 1000.0, ath;
+    if (f < 0.02) f = 0.02;
+    ath = 3.64 * pow(f, -0.8) - 6.5 * exp(-0.6 * (f - 3.3) * (f - 3.3)) + 0.001 * pow(f, 4.0);
+    if (ath > 70.0) ath = 70.0;
+    /* tone energy at ATH relative to a 96 dB SPL full-scale sine, spread over the lines of the band */
+    m->ath[b] = efs * pow(10.0, (ath - 96.0 + 3.0) / 10.0) / 4.0;
+  }
+  for (i = 0; i < 320; i++) m->gtab[i] = pow(2.0, ((double)((int)i - 32) * -1.0 + 210.0) * 3.0 / 16.0);
+  memset(m->tab, 0, sizeof m->tab);
+  for (i = 1; i < 32; i++) {
+    m->tab[i] = cats_mpeg_audio__hbook(i);
+    if (!m->tab[i].dim) m->maxv[i] = 0;
+    else if (!m->tab[i].lin) m->maxv[i] = m->tab[i].dim - 1;
+    else m->maxv[i] = 15u + (1u << (i < 24 ? cats_mpeg_audio__lin[i - 16] : cats_mp3q_lin24[i - 24])) - 1u;
+  }
+}
+/* Exact Huffman layout of u->q. Fills big, quad_end, tables, regions, quad, bits (excl. part2). */
+static inline unsigned cats_mp3q_layout(const cats_mp3q_model *m, cats_mp3q_unit *u)
+{
+  static const unsigned flat[13] = {1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15};
+  const int *q = u->q;
+  unsigned last = 576, lastbig, e, qe, nb, b, t, i, j;
+  uint32_t vmask[22];
+  unsigned peak[22];
+  uint32_t pc[15][23];            /* prefix cost: 13 flat trees, tree 16, tree 24 */
+  uint32_t pn[2][23];             /* prefix escape counts for tree 16 / 24 */
+  uint32_t best_cost[23][23];
+  uint8_t best_tab[23][23];
+  unsigned best = UINT32_MAX, qc[2] = {0, 0};
+  while (last && !q[last - 1]) last--;
+  if (!last) {
+    u->big = u->quad_end = 0;
+    u->table[0] = u->table[1] = u->table[2] = 0;
+    u->r0 = u->r1 = 0;
+    u->bound[0] = u->bound[1] = 0;
+    u->quad = 0;
+    u->bits = 0;
+    return 0;
+  }
+  lastbig = last;
+  while (lastbig && cats_mpeg_audio__abs(q[lastbig - 1]) <= 1) lastbig--;
+  e = (lastbig + 1) & ~1u;
+  for (;;) {
+    qe = e + ((last > e ? last - e : 0) + 3) / 4 * 4;
+    if (qe <= 576) break;
+    e += 2;
+  }
+  for (i = e; i < qe; i += 4) {
+    unsigned pat = 0, sg = 0;
+    for (j = 0; j < 4; j++) {
+      unsigned nz = q[i + j] != 0;
+      pat = pat * 2 + nz;
+      sg += nz;
+    }
+    qc[0] += cats_mpeg_audio__qa_len[pat] + sg;
+    qc[1] += 4 + sg;
+  }
+  u->quad = qc[1] < qc[0];
+  nb = 0;
+  while (nb < 22 && m->start[nb] < e) nb++;
+  for (t = 0; t < 15; t++) pc[t][0] = 0;
+  pn[0][0] = pn[1][0] = 0;
+  for (b = 0; b < nb; b++) {
+    unsigned a0 = m->start[b], a1 = m->start[b + 1] < e ? m->start[b + 1] : e, pk = 0;
+    uint32_t cost[15];
+    for (i = a0; i < a1; i++) {
+      unsigned v = cats_mpeg_audio__abs(q[i]);
+      if (v > pk) pk = v;
+    }
+    peak[b] = pk;
+    for (t = 0; t < 13; t++) {
+      const cats_mpeg_audio__hbook3 *tb = &m->tab[flat[t]];
+      uint32_t c = 0;
+      if (pk > m->maxv[flat[t]]) {
+        cost[t] = 0;
+      } else {
+        for (i = a0; i < a1; i += 2) {
+          unsigned x = cats_mpeg_audio__abs(q[i]), y = cats_mpeg_audio__abs(q[i + 1]);
+          c += tb->len[x * tb->dim + y];
+        }
+        cost[t] = c;
+      }
+    }
+    for (t = 0; t < 2; t++) {
+      const cats_mpeg_audio__hbook3 *tb = &m->tab[t ? 24 : 16];
+      uint32_t c = 0;
+      for (i = a0; i < a1; i += 2) {
+        unsigned x = cats_mpeg_audio__abs(q[i]), y = cats_mpeg_audio__abs(q[i + 1]);
+        c += tb->len[(x > 15 ? 15 : x) * 16 + (y > 15 ? 15 : y)];
+      }
+      cost[13 + t] = c;
+    }
+    vmask[b] = 0;
+    for (t = 0; t < 13; t++) if (pk <= m->maxv[flat[t]]) vmask[b] |= 1u << t;
+    for (t = 0; t < 15; t++) pc[t][b + 1] = pc[t][b] + cost[t];
+    for (t = 0; t < 2; t++) {
+      unsigned n2 = 0;
+      for (i = a0; i < a1; i++) n2 += cats_mpeg_audio__abs(q[i]) >= 15;
+      pn[t][b + 1] = pn[t][b] + n2;
+    }
+  }
+  /* best table for every band range [i, j) */
+  for (i = 0; i < nb; i++) {
+    unsigned pk = 0;
+    uint32_t vm = 0x1FFFu;
+    for (j = i + 1; j <= nb; j++) {
+      uint32_t bc = UINT32_MAX;
+      unsigned bt = 0, set;
+      if (peak[j - 1] > pk) pk = peak[j - 1];
+      vm &= vmask[j - 1];
+      if (!pk) {
+        best_cost[i][j] = 0;
+        best_tab[i][j] = 0;
+        continue;
+      }
+      for (t = 0; t < 13; t++) {
+        if (vm & (1u << t)) {
+          uint32_t c = pc[t][j] - pc[t][i];
+          if (c < bc) {
+            bc = c;
+            bt = flat[t];
+          }
+        }
+      }
+      for (set = 0; set < 2; set++) {
+        unsigned k0 = set ? 24 : 16, kk;
+        for (kk = k0; kk < k0 + 8; kk++) {
+          if (m->maxv[kk] >= pk) {
+            const uint8_t *lt = set ? cats_mp3q_lin24 : cats_mpeg_audio__lin;
+            uint32_t c = pc[13 + set][j] - pc[13 + set][i] + (uint32_t)lt[kk - k0] * (pn[set][j] - pn[set][i]);
+            if (c < bc) {
+              bc = c;
+              bt = kk;
+            }
+            break;
+          }
+        }
+      }
+      best_cost[i][j] = bc;
+      best_tab[i][j] = (uint8_t)bt;
+    }
+  }
+  {
+    unsigned r0, r1;
+    unsigned bests[2] = {0, 0};
+    for (r0 = 0; r0 < 16; r0++) {
+      unsigned c0 = r0 + 1 < nb ? r0 + 1 : nb;
+      for (r1 = 0; r1 < 8; r1++) {
+        unsigned c1 = r0 + r1 + 2 < nb ? r0 + r1 + 2 : nb;
+        uint32_t cost = (c0 ? best_cost[0][c0] : 0) + (c1 > c0 ? best_cost[c0][c1] : 0) + (nb > c1 ? best_cost[c1][nb] : 0);
+        if (cost < best) {
+          best = cost;
+          bests[0] = r0;
+          bests[1] = r1;
+          u->table[0] = c0 ? best_tab[0][c0] : 0;
+          u->table[1] = c1 > c0 ? best_tab[c0][c1] : 0;
+          u->table[2] = nb > c1 ? best_tab[c1][nb] : 0;
+        }
+      }
+    }
+    u->r0 = bests[0];
+    u->r1 = bests[1];
+    u->bound[0] = m->start[bests[0] + 1 < 22 ? bests[0] + 1 : 22];
+    u->bound[1] = m->start[bests[0] + bests[1] + 2 < 22 ? bests[0] + bests[1] + 2 : 22];
+  }
+  u->big = e / 2;
+  u->quad_end = qe;
+  u->bits = best + qc[u->quad];
+  return u->bits;
+}
+/* Quantise with band offsets G0 (+d); fills q, gg, sf, part2, and bits via layout. Returns total bits
+ * (part2 + huffman) or UINT32_MAX when a value exceeds the Huffman range. */
+static inline unsigned cats_mp3q_quantize(const cats_mp3q_model *m, const double *x, const double *p34, const double *G0,
+    const uint8_t *active, int d, cats_mp3q_unit *u)
+{
+  int gband[22], gg = -1000, any = 0;
+  unsigned b, i, mx1 = 0, mx2 = 0, k, best = 0, bestcost = UINT32_MAX;
+  for (b = 0; b < 22; b++) {
+    if (active[b]) {
+      double g = G0[b] + (double)d;
+      gband[b] = (int)floor(g + 0.5);
+      if (b < 21 && gband[b] > gg) gg = gband[b];
+      any = 1;
+    } else gband[b] = -1000;
+  }
+  if (!any || gg == -1000) gg = 210;
+  if (gg > 255) gg = 255;
+  if (gg < 0) gg = 0;
+  u->gg = (unsigned)gg;
+  for (b = 0; b < 22; b++) {
+    int sf = 0, e;
+    if (b < 21 && active[b]) {
+      sf = (gg - gband[b] + 1) / 2;
+      if (sf < 0) sf = 0;
+      if (sf > (b < 11 ? 15 : 7)) sf = b < 11 ? 15 : 7;
+    }
+    u->sf[b] = (uint8_t)sf;
+    e = gg - 2 * sf;
+    {
+      double f = m->gtab[e + 32];
+      for (i = m->start[b]; i < m->start[b + 1]; i++) {
+        double v = p34[i] * f + 0.4054;
+        unsigned a;
+        if (v >= 8207.0) return UINT32_MAX;
+        a = (unsigned)v;
+        u->q[i] = x[i] < 0 ? -(int)a : (int)a;
+      }
+    }
+    if (b < 11 && sf > (int)mx1) mx1 = (unsigned)sf;
+    if (b >= 11 && b < 21 && sf > (int)mx2) mx2 = (unsigned)sf;
+  }
+  for (k = 0; k < 16; k++) {
+    unsigned s1 = cats_mp3q_slen[k][0], s2 = cats_mp3q_slen[k][1];
+    if ((mx1 >> s1) == 0 && (mx2 >> s2) == 0) {
+      unsigned c = 11 * s1 + 10 * s2;
+      if (c < bestcost) {
+        bestcost = c;
+        best = k;
+      }
+    }
+  }
+  if (bestcost == UINT32_MAX) return UINT32_MAX;
+  u->slen_idx = best;
+  u->part2 = bestcost;
+  cats_mp3q_layout(m, u);
+  return u->bits + u->part2;
+}
+static inline void cats_mp3q_nz(cats_mp3q_unit *u)
+{
+  unsigned i, n = 0;
+  for (i = 0; i < 576; i++) n += u->q[i] != 0;
+  u->nz = n;
+}
+/* per-band analysis: dens (power/line), A (mean sqrt|x|), thresholds T; p34 filled */
+static inline double cats_mp3q_analyse(const cats_mp3q_model *m, const double *x, double *p34, double *dens, double *A)
+{
+  unsigned b, i;
+  for (b = 0; b < 22; b++) {
+    double e = 0, a = 0;
+    unsigned n = m->start[b + 1] - m->start[b];
+    for (i = m->start[b]; i < m->start[b + 1]; i++) {
+      double s = sqrt(fabs(x[i]));
+      p34[i] = s * sqrt(s);
+      a += s;
+      e += x[i] * x[i];
+    }
+    dens[b] = e / (double)n;
+    A[b] = a / (double)n;
+  }
+  return 0;
+}
+#ifndef CATS_MP3Q_GAMMA
+#define CATS_MP3Q_GAMMA 0.7   /* 1: noise follows the masking curve, 0: flat MSE noise */
+#endif
+static inline void cats_mp3q_thresholds(const cats_mp3q_model *m, const double *dens, double *T)
+{
+  unsigned b, j;
+  double ref = 0, wsum = 0;
+  for (b = 0; b < 22; b++) {
+    double t = m->ath[b];
+    for (j = 0; j < 22; j++) {
+      double v = dens[j] * m->spread[b][j];
+      if (v > t) t = v;
+    }
+    T[b] = t;
+    if (dens[b] > m->ath[b]) {
+      double w = (double)(m->start[b + 1] - m->start[b]);
+      ref += w * log(t);
+      wsum += w;
+    }
+  }
+  /* compress the noise-shaping range toward the signal's mean masking level */
+  if (wsum > 0) {
+    ref /= wsum;
+    for (b = 0; b < 22; b++) {
+      double lt = log(T[b]);
+      if (lt > log(m->ath[b])) T[b] = exp(CATS_MP3Q_GAMMA * lt + (1.0 - CATS_MP3Q_GAMMA) * ref);
+      if (T[b] < m->ath[b]) T[b] = m->ath[b];
+    }
+  }
+}
+static inline double cats_mp3q_pe(const cats_mp3q_model *m, const double *dens, const double *T)
+{
+  unsigned b;
+  double pe = 0;
+  for (b = 0; b < 22; b++) {
+    double r = dens[b] / T[b];
+    if (r > 1.0) pe += (double)(m->start[b + 1] - m->start[b]) * 0.5 * log2(1.0 + r);
+  }
+  return pe;
+}
+static inline void cats_mp3q_g0(const cats_mp3q_model *m, const double *dens, const double *A, const double *T, double *G0,
+    uint8_t *active)
+{
+  unsigned b;
+  for (b = 0; b < 22; b++) {
+    active[b] = dens[b] > 1e-30 && A[b] > 1e-15;
+    if (active[b]) {
+      double s = pow(T[b] / (0.148 * A[b]), 2.0 / 3.0);
+      G0[b] = 210.0 + 4.0 * log2(s);
+      if (G0[b] > 400.0) G0[b] = 400.0;
+      if (G0[b] < -60.0) G0[b] = -60.0;
+    } else G0[b] = 0.0;
+  }
+}
+/* binary search for the finest offset that fits `budget` bits */
+static inline void cats_mp3q_fit(const cats_mp3q_model *m, const double *x, const double *p34, const double *G0,
+    const uint8_t *active, unsigned budget, cats_mp3q_unit *u)
+{
+  int lo = -60, hi = 260;
+  if (budget > 4095) budget = 4095;
+  while (lo < hi) {
+    int mid = (lo + hi) >> 1;
+    unsigned bits = cats_mp3q_quantize(m, x, p34, G0, active, mid, u);
+    if (bits <= budget) hi = mid;
+    else lo = mid + 1;
+  }
+  {
+    unsigned bits = cats_mp3q_quantize(m, x, p34, G0, active, lo, u);
+    while (bits > budget && lo < 400) {
+      lo += 2;
+      bits = cats_mp3q_quantize(m, x, p34, G0, active, lo, u);
+    }
+    if (bits > budget) {
+      memset(u->q, 0, sizeof u->q);
+      u->gg = 210;
+      memset(u->sf, 0, sizeof u->sf);
+      u->slen_idx = u->part2 = 0;
+      cats_mp3q_layout(m, u);
+    }
+  }
+  u->block = 0;
+  cats_mp3q_nz(u);
+}
+typedef struct cats_mp3q_stream {
+  uint8_t *data;
+  size_t *slot_off, *slot_len;
+  size_t cur_frame, cur_off, nframes;
+} cats_mp3q_stream;
+static inline void cats_mp3q_emit(cats_mp3q_stream *s, const uint8_t *src, size_t n)
+{
+  while (n && s->cur_frame < s->nframes) {
+    size_t space = s->slot_len[s->cur_frame] - s->cur_off, take = n < space ? n : space;
+    memcpy(s->data + s->slot_off[s->cur_frame] + s->cur_off, src, take);
+    s->cur_off += take;
+    src += take;
+    n -= take;
+    if (s->cur_off == s->slot_len[s->cur_frame]) {
+      s->cur_frame++;
+      s->cur_off = 0;
+    }
+  }
+}
+static inline int cats_mpeg_audio_encode_mp3_q(const int16_t *pcm, size_t samples, const cats_mpeg_audio_config *c,
+    uint8_t **out, size_t *out_bytes, cats_mpeg_audio_stats *stats)
+{
+  static const unsigned rates[3] = {44100, 48000, 32000}, br1[15] = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320};
+  unsigned ri = 0, bi = 1, ch, units, side, unit_bytes, rem, acc = 0, previous = 0;
+  size_t n, delay = 1057, frames, f, at = 0, total_slot = 0, stream_pos = 0;
+  cats_mpeg_audio__tables t;
+  cats_mp3q_model *m;
+  cats_mp3q_stream st_;
+  double hist[2][32][18] = {{{0}}}, pe_avg = 0;
+  cats_mpeg_audio_stats st;
+  uint8_t *data = NULL, md[4200];
+  size_t *slot_off = NULL, *slot_len = NULL;
+  int rc = 0;
+  if (!pcm || !samples || !c || !out || !out_bytes || c->channels < 1 || c->channels > 2 || samples % c->channels) return -1;
+  while (ri < 3 && rates[ri] != c->sample_rate) ri++;
+  if (ri == 3) return cats_mpeg_audio_encode_mp3(pcm, samples, c, out, out_bytes, stats);
+  while (bi < 15 && br1[bi] * 1000 != c->bitrate) bi++;
+  if (bi == 15) return -1;
+  ch = c->channels;
+  units = 2 * ch;
+  side = ch == 1 ? 17 : 32;
+  n = samples / ch;
+  if (n > SIZE_MAX - 2304) return -1;
+  frames = (n + delay + 1151) / 1152;
+  if (frames < 2) frames = 2;
+  unit_bytes = 72 * 2 * c->bitrate / c->sample_rate;
+  rem = 72 * 2 * c->bitrate % c->sample_rate;
+  if (unit_bytes < 4 + side + 8 || frames > SIZE_MAX / (unit_bytes + 1) / 2) return -1;
+  data = (uint8_t *)calloc(frames, unit_bytes + 1);
+  slot_off = (size_t *)malloc(frames * sizeof(size_t));
+  slot_len = (size_t *)malloc(frames * sizeof(size_t));
+  m = (cats_mp3q_model *)malloc(sizeof *m);
+  if (!data || !slot_off || !slot_len || !m) {
+    rc = -2;
+    goto fail;
+  }
+  cats_mpeg_audio__init(&t);
+  cats_mp3q_init(m, ri, &t);
+  st = (cats_mpeg_audio_stats){frames, 0, 0, delay, frames * 1152 - n - delay};
+  st_.data = data;
+  st_.slot_off = slot_off;
+  st_.slot_len = slot_len;
+  st_.cur_frame = st_.cur_off = 0;
+  st_.nframes = frames;
+  /* precompute slot layout (CBR padding pattern is deterministic) */
+  {
+    unsigned a2 = 0;
+    size_t pos = 0;
+    for (f = 0; f < frames; f++) {
+      unsigned pad;
+      a2 += rem;
+      pad = a2 >= c->sample_rate;
+      if (pad) a2 -= c->sample_rate;
+      slot_off[f] = pos + 4 + side;
+      slot_len[f] = unit_bytes + pad - 4 - side;
+      pos += unit_bytes + pad;
+    }
+  }
+  for (f = 0; f < frames; f++) {
+    unsigned pad, len, mode = 0, blocks[4] = {0, 0, 0, 0}, k, gr, u_i, switched = 0;
+    double x[4][576], xm[4][576], p34[4][576], dens[4][22], A[4][22], T[4][22], G0[4][22], pe_u[4], pe_lr = 0, pe_ms = 0;
+    uint8_t act[4][22];
+    cats_mp3q_unit unit[4];
+    size_t main_begin;
+    unsigned slot_bits, avail_bits, target, left, burn;
+    acc += rem;
+    pad = acc >= c->sample_rate;
+    if (pad) acc -= c->sample_rate;
+    len = unit_bytes + pad;
+    slot_bits = (len - 4 - side) * 8;
+    for (gr = 0; gr < 2; gr++) {
+      unsigned block = 0;
+      size_t gi = f * 2 + gr;
+      int now = cats_mpeg_audio__mp3_attack(pcm, n, ch, gi), next = (gi + 1 < frames * 2) && cats_mpeg_audio__mp3_attack(pcm, n, ch, gi + 1);
+      if (previous == 1) block = 2;
+      else if (previous == 2) block = now ? 2 : 3;
+      else block = (next || (!gi && now)) ? 1 : 0;
+      previous = block;
+      if (block) switched = 1;
+      for (k = 0; k < ch; k++) {
+        blocks[gr * ch + k] = block;
+        cats_mpeg_audio__mp3_transform_switch(&t, pcm, n, ch, k, f * 1152 + gr * 576, hist[k], block, ri, x[gr * ch + k]);
+      }
+    }
+    (void)switched;
+    /* analysis and thresholds (long granules only) */
+    for (u_i = 0; u_i < units; u_i++) {
+      pe_u[u_i] = 200.0;
+      if (!blocks[u_i]) {
+        cats_mp3q_analyse(m, x[u_i], p34[u_i], dens[u_i], A[u_i]);
+        cats_mp3q_thresholds(m, dens[u_i], T[u_i]);
+      }
+    }
+    if (ch == 2 && f >= 2) {
+      for (gr = 0; gr < 2; gr++) {
+        unsigned i, b;
+        double dm[22], ds[22], Tm[22], pl, pr, pm, ps;
+        if (blocks[gr * 2]) continue;
+        for (i = 0; i < 576; i++) {
+          xm[gr * 2][i] = (x[gr * 2][i] + x[gr * 2 + 1][i]) * 0.7071067811865475244;
+          xm[gr * 2 + 1][i] = (x[gr * 2][i] - x[gr * 2 + 1][i]) * 0.7071067811865475244;
+        }
+        for (b = 0; b < 22; b++) {
+          double em = 0, es = 0;
+          unsigned j;
+          for (j = m->start[b]; j < m->start[b + 1]; j++) {
+            em += xm[gr * 2][j] * xm[gr * 2][j];
+            es += xm[gr * 2 + 1][j] * xm[gr * 2 + 1][j];
+          }
+          dm[b] = em / (double)(m->start[b + 1] - m->start[b]);
+          ds[b] = es / (double)(m->start[b + 1] - m->start[b]);
+          Tm[b] = T[gr * 2][b] < T[gr * 2 + 1][b] ? T[gr * 2][b] : T[gr * 2 + 1][b];
+        }
+        pl = cats_mp3q_pe(m, dens[gr * 2], T[gr * 2]);
+        pr = cats_mp3q_pe(m, dens[gr * 2 + 1], T[gr * 2 + 1]);
+        pm = cats_mp3q_pe(m, dm, Tm);
+        ps = cats_mp3q_pe(m, ds, Tm);
+        pe_lr += pl + pr;
+        pe_ms += pm + ps;
+      }
+      mode = pe_ms > 0 && pe_ms < 0.95 * pe_lr;
+    }
+    if (mode) {
+      for (gr = 0; gr < 2; gr++) {
+        unsigned i;
+        double Tm[22], *Tl = T[gr * 2], *Tr = T[gr * 2 + 1];
+        unsigned b;
+        if (blocks[gr * 2]) {
+          for (i = 0; i < 576; i++) {
+            double l = x[gr * 2][i], r = x[gr * 2 + 1][i];
+            x[gr * 2][i] = (l + r) * 0.7071067811865475244;
+            x[gr * 2 + 1][i] = (l - r) * 0.7071067811865475244;
+          }
+          continue;
+        }
+        for (b = 0; b < 22; b++) Tm[b] = Tl[b] < Tr[b] ? Tl[b] : Tr[b];
+        for (k = 0; k < 2; k++) {
+          memcpy(x[gr * 2 + k], xm[gr * 2 + k], sizeof x[0]);
+          cats_mp3q_analyse(m, x[gr * 2 + k], p34[gr * 2 + k], dens[gr * 2 + k], A[gr * 2 + k]);
+          memcpy(T[gr * 2 + k], Tm, sizeof Tm);
+        }
+      }
+    }
+    for (u_i = 0; u_i < units; u_i++) {
+      if (!blocks[u_i]) {
+        cats_mp3q_g0(m, dens[u_i], A[u_i], T[u_i], G0[u_i], act[u_i]);
+        pe_u[u_i] = cats_mp3q_pe(m, dens[u_i], T[u_i]) + 20.0;
+      }
+    }
+    /* bit reservoir bookkeeping: bytes available before this frame's slot */
+    {
+      size_t S = total_slot, R = S - stream_pos;
+      if (R > 511) {
+        uint8_t z[512];
+        burn = (unsigned)(R - 511);
+        memset(z, 0, sizeof z);
+        while (burn) {
+          unsigned take = burn > 512 ? 512 : burn;
+          cats_mp3q_emit(&st_, z, take);
+          stream_pos += take;
+          burn -= take;
+        }
+        R = S - stream_pos;
+      }
+      main_begin = R;
+      avail_bits = (unsigned)((R + (len - 4 - side)) * 8);
+    }
+    {
+      double pe = 0, ratio, want;
+      for (u_i = 0; u_i < units; u_i++) pe += pe_u[u_i];
+      if (pe_avg <= 0) pe_avg = pe;
+      ratio = pe / pe_avg;
+      pe_avg = pe_avg * 0.92 + pe * 0.08;
+      if (ratio < 0.5) ratio = 0.5;
+      if (ratio > 2.0) ratio = 2.0;
+      want = (double)slot_bits * pow(ratio, 0.6);
+      target = (unsigned)want;
+      if (target > avail_bits) target = avail_bits;
+      if (target > 4095 * units) target = 4095 * units;
+      left = target;
+    }
+    {
+      double wsum = 0;
+      unsigned ui;
+      for (ui = 0; ui < units; ui++) wsum += pe_u[ui];
+      for (ui = 0; ui < units; ui++) {
+        unsigned budget = (unsigned)((double)left * pe_u[ui] / wsum);
+        if (budget > 4095) budget = 4095;
+        wsum -= pe_u[ui];
+        if (blocks[ui]) {
+          cats_mpeg_audio__mp3_choice ch_;
+          cats_mpeg_audio__mp3_quant(x[ui], budget, ri, blocks[ui], &ch_);
+          memcpy(unit[ui].q, ch_.g.q, sizeof unit[ui].q);
+          unit[ui].gg = ch_.g.gain;
+          unit[ui].big = ch_.g.big;
+          unit[ui].quad_end = ch_.g.quad_end;
+          memcpy(unit[ui].table, ch_.g.book, sizeof unit[ui].table);
+          unit[ui].r0 = ch_.r0;
+          unit[ui].r1 = ch_.r1;
+          unit[ui].bound[0] = ch_.bound[0];
+          unit[ui].bound[1] = ch_.bound[1];
+          unit[ui].quad = ch_.quad;
+          unit[ui].bits = ch_.g.bits;
+          unit[ui].part2 = 0;
+          unit[ui].slen_idx = 0;
+          unit[ui].block = blocks[ui];
+          unit[ui].nz = ch_.g.nz;
+          memset(unit[ui].sf, 0, sizeof unit[ui].sf);
+        } else {
+          cats_mp3q_fit(m, x[ui], p34[ui], G0[ui], act[ui], budget, &unit[ui]);
+          unit[ui].bits += unit[ui].part2;
+        }
+        left = left > unit[ui].bits ? left - unit[ui].bits : 0;
+      }
+    }
+    /* main data into a temp buffer, then through the reservoir */
+    {
+      cats_mpeg_audio__bw w;
+      unsigned ui, total_bits;
+      memset(md, 0, sizeof md);
+      w.p = md;
+      w.bit = 0;
+      w.limit = sizeof md * 8;
+      w.bad = 0;
+      for (ui = 0; ui < units; ui++) {
+        cats_mp3q_unit *p = &unit[ui];
+        size_t before = w.bit;
+        unsigned j, s1 = cats_mp3q_slen[p->slen_idx][0], s2 = cats_mp3q_slen[p->slen_idx][1];
+        if (!p->block && p->part2) {
+          for (j = 0; j < 11; j++) if (s1) cats_mpeg_audio__put(&w, s1, p->sf[j]);
+          for (j = 11; j < 21; j++) if (s2) cats_mpeg_audio__put(&w, s2, p->sf[j]);
+        }
+        for (j = 0; j < 2 * p->big; j += 2) {
+          unsigned region = j < p->bound[0] ? 0 : j < p->bound[1] ? 1 : 2;
+          cats_mpeg_audio__mp3_hput(&w, p->q[j], p->q[j + 1], p->table[region]);
+        }
+        for (j = 2 * p->big; j < p->quad_end; j += 4) {
+          unsigned pat = 0, z;
+          for (z = 0; z < 4; z++) pat = pat * 2 + (p->q[j + z] != 0);
+          cats_mpeg_audio__put(&w, p->quad ? 4 : cats_mpeg_audio__qa_len[pat], p->quad ? 15 - pat : cats_mpeg_audio__qa_code[pat]);
+          for (z = 0; z < 4; z++) if (p->q[j + z]) cats_mpeg_audio__put(&w, 1, p->q[j + z] < 0);
+        }
+        if (w.bad || w.bit - before != p->bits) {
+          rc = -1;
+          goto fail;
+        }
+      }
+      total_bits = (unsigned)w.bit;
+      {
+        unsigned bytes = (total_bits + 7) / 8;
+        cats_mp3q_emit(&st_, md, bytes);
+        stream_pos += bytes;
+        if ((size_t)(stream_pos) > total_slot + (len - 4 - side)) {
+          rc = -1;
+          goto fail;
+        }
+      }
+    }
+    total_slot += len - 4 - side;
+    /* header + side info */
+    {
+      cats_mpeg_audio__bw w = {data + at, 0, (size_t)(4 + side) * 8, 0};
+      unsigned ui;
+      cats_mpeg_audio__put(&w, 11, 0x7ff);
+      cats_mpeg_audio__put(&w, 2, 3);
+      cats_mpeg_audio__put(&w, 2, 1);
+      cats_mpeg_audio__put(&w, 1, 1);
+      cats_mpeg_audio__put(&w, 4, bi);
+      cats_mpeg_audio__put(&w, 2, ri);
+      cats_mpeg_audio__put(&w, 1, pad);
+      cats_mpeg_audio__put(&w, 1, 0);
+      cats_mpeg_audio__put(&w, 2, ch == 1 ? 3 : mode ? 1 : 0);
+      cats_mpeg_audio__put(&w, 2, mode ? 2 : 0);
+      cats_mpeg_audio__put(&w, 4, 0);
+      cats_mpeg_audio__put(&w, 9, (unsigned)main_begin);
+      cats_mpeg_audio__put(&w, ch == 1 ? 5 : 3, 0);
+      cats_mpeg_audio__put(&w, 4 * ch, 0);
+      for (ui = 0; ui < units; ui++) {
+        cats_mp3q_unit *p = &unit[ui];
+        unsigned j;
+        st.nonzero_coefficients += p->nz;
+        cats_mpeg_audio__put(&w, 12, p->bits);
+        cats_mpeg_audio__put(&w, 9, p->big);
+        cats_mpeg_audio__put(&w, 8, p->gg);
+        cats_mpeg_audio__put(&w, 4, p->slen_idx);
+        cats_mpeg_audio__put(&w, 1, p->block != 0);
+        if (p->block) {
+          cats_mpeg_audio__put(&w, 2, p->block);
+          cats_mpeg_audio__put(&w, 1, 0);
+          for (j = 0; j < 2; j++) cats_mpeg_audio__put(&w, 5, p->table[j]);
+          cats_mpeg_audio__put(&w, 9, 0);
+        } else {
+          for (j = 0; j < 3; j++) cats_mpeg_audio__put(&w, 5, p->table[j]);
+          cats_mpeg_audio__put(&w, 4, p->r0);
+          cats_mpeg_audio__put(&w, 3, p->r1);
+        }
+        cats_mpeg_audio__put(&w, 1, 0);
+        cats_mpeg_audio__put(&w, 1, 0);
+        cats_mpeg_audio__put(&w, 1, p->quad);
+      }
+      if (w.bad || w.bit != (size_t)(4 + side) * 8) {
+        rc = -1;
+        goto fail;
+      }
+    }
+    at += len;
+  }
+  st.bytes = at;
+  free(slot_off);
+  free(slot_len);
+  free(m);
+  *out = data;
+  *out_bytes = at;
+  if (stats) *stats = st;
+  return 0;
+fail:
+  free(data);
+  free(slot_off);
+  free(slot_len);
+  free(m);
+  return rc;
+}
+#endif /* CATS_MPEG_AUDIO_MP3Q_V1 */
+
 /* v1416: independent Layer III decoder. All arrays owned by caller state;
  * no global initialization, external library or dynamically loaded codec. */
 typedef struct {
@@ -2249,7 +2992,7 @@ static inline void cats_mpeg_audio__mp3_hybrid(cats_mpeg_audio_mp3_decoder *s, c
 }
 /* Decode exactly one complete frame; transactional on invalid syntax. Reservoir
  * is built from the physical main-data bytes of previous frames. */
-static inline int cats_mpeg_audio_mp3_decode_frame(cats_mpeg_audio_mp3_decoder *s, const uint8_t *p, size_t n, float *pcm, size_t cap, size_t *written, cats_mpeg_audio_mp3_info *info)
+static inline int cats_mpeg_audio_mp3_decode_frame(cats_mpeg_audio_mp3_decoder *s, const uint8_t *p, size_t n, double *pcm, size_t cap, size_t *written, cats_mpeg_audio_mp3_info *info)
 {
   cats_mpeg_audio_mp3_info h;
   if (!s || !pcm || !written || cats_mpeg_audio_mp3_header(p, n, &h) || n != h.frame_bytes || cap < (size_t)h.channels * h.frame_samples || (s->rate && (s->rate != h.rate || s->channels != h.channels)))return -1;
@@ -2305,7 +3048,7 @@ static inline int cats_mpeg_audio_mp3_decode_frame(cats_mpeg_audio_mp3_decoder *
 }
 /* Raw frame stream with bounded allocation, ID3v2/v1 skipping. No automatic
  * encoder-delay/Xing/LAME trimming, free-format, or concealment. */
-static inline int cats_mpeg_audio_mp3_decode(const uint8_t *data, size_t bytes, size_t max_values, float **out, size_t *values, cats_mpeg_audio_mp3_info *info)
+static inline int cats_mpeg_audio_mp3_decode(const uint8_t *data, size_t bytes, size_t max_values, double **out, size_t *values, cats_mpeg_audio_mp3_info *info)
 {
   if (!data || !out || !values || bytes < 4)return -1;
   size_t at = 0, end = bytes, n = 0;
@@ -2324,12 +3067,12 @@ static inline int cats_mpeg_audio_mp3_decode(const uint8_t *data, size_t bytes, 
     if (!n)first = h;
     else if (first.rate != h.rate || first.channels != h.channels)return -1;
     size_t v = (size_t)h.frame_samples * h.channels;
-    if (v > max_values - n || v > SIZE_MAX / sizeof(float) - n)return -2;
+    if (v > max_values - n || v > SIZE_MAX / sizeof(double) - n)return -2;
     n += v;
     at += h.frame_bytes;
   }
   if (!n)return -1;
-  float *pcm = (float*)malloc(n * sizeof(float));
+  double *pcm = (double*)malloc(n * sizeof(double));
   cats_mpeg_audio_mp3_decoder *s = (cats_mpeg_audio_mp3_decoder*)malloc(sizeof *s);
   if (!pcm || !s) {
     free(pcm);
@@ -2439,13 +3182,13 @@ static inline int cats_mpeg_audio_mp3_gapless_metadata(const uint8_t *data, size
 }
 /* Decode with Xing/Info frame exclusion and validated gapless trim. If no
  * known delay extension is present, only the metadata frame is excluded. */
-static inline int cats_mpeg_audio_mp3_decode_gapless(const uint8_t *data, size_t bytes, size_t max_values, float **out, size_t *values, cats_mpeg_audio_mp3_info *info, cats_mpeg_audio_mp3_gapless_info *metadata)
+static inline int cats_mpeg_audio_mp3_decode_gapless(const uint8_t *data, size_t bytes, size_t max_values, double **out, size_t *values, cats_mpeg_audio_mp3_info *info, cats_mpeg_audio_mp3_gapless_info *metadata)
 {
   if (!out || !values)return -1;
   size_t start, end;
   cats_mpeg_audio_mp3_gapless_info g;
   if (cats_mpeg_audio__mp3_tag_bounds(data, bytes, &start, &end) || cats_mpeg_audio_mp3_gapless_metadata(data, bytes, &g) || g.tag_bytes >= end - start)return -1;
-  float *pcm = NULL;
+  double *pcm = NULL;
   size_t n = 0;
   cats_mpeg_audio_mp3_info h;
   int rc = cats_mpeg_audio_mp3_decode(data + start + g.tag_bytes, end - start - g.tag_bytes, max_values, &pcm, &n, &h);
@@ -2461,7 +3204,7 @@ static inline int cats_mpeg_audio_mp3_decode_gapless(const uint8_t *data, size_t
       return -1;
     }
     n = (per - g.trim_start - g.trim_end) * h.channels;
-    memmove(pcm, pcm + g.trim_start * h.channels, n * sizeof(float));
+    memmove(pcm, pcm + g.trim_start * h.channels, n * sizeof(double));
   }
   *out = pcm;
   *values = n;
@@ -4070,13 +4813,111 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 #define CATS_MPEG_AUDIO_API_V1
 
 /* Decode MPEG Layers I–III into native float samples. */
-static inline int cats_mpeg_audio_decode_float(const uint8_t *src, size_t n,
-    size_t max_values, int gapless, float **out, size_t *values, unsigned *rate, unsigned *channels)
+/* MP3 frames wrapped in RIFF (RMP3, or WAVE with an MPEG format tag), optionally after an ID3v2 tag:
+ * point at the "data" chunk.  Returns 1 and updates *d / *n if a wrapper was found, 0 otherwise. */
+static inline int cats_mpeg_audio__unwrap(const uint8_t **d, size_t *n)
+{
+  const uint8_t *p = *d;
+  size_t len = *n, at = 0;
+  if (len >= 10 && !memcmp(p, "ID3", 3))
+    at = 10 + (((size_t)p[6] << 21) | ((size_t)p[7] << 14) | ((size_t)p[8] << 7) | p[9]);
+  if (at > len || len - at < 20 || memcmp(p + at, "RIFF", 4) || (memcmp(p + at + 8, "RMP3", 4) && memcmp(p + at + 8, "WAVE", 4)))
+    return 0;
+  at += 12;
+  while (len - at >= 8) {
+    size_t cl = (size_t)p[at + 4] | ((size_t)p[at + 5] << 8) | ((size_t)p[at + 6] << 16) | ((size_t)p[at + 7] << 24);
+    if (!memcmp(p + at, "data", 4)) {
+      at += 8;
+      if (cl > len - at)
+        cl = len - at;
+      *d = p + at;
+      *n = cl;
+      return 1;
+    }
+    if (cl > len - at - 8)
+      return 0;
+    at += 8 + cl + (cl & 1);
+  }
+  return 0;
+}
+/* Length of the MPEG audio frame (Layer I/II/III) whose header is at p, 0 if p is not a valid header.
+ * *sig receives the fields that must stay equal between frames of one stream. */
+static inline size_t cats_mpeg_audio__frame_len(const uint8_t *p, unsigned *sig)
+{
+  static const int t1[3][16] = {{0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0},
+                                {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0},
+                                {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0}};
+  static const int t2[3][16] = {{0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0},
+                                {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0},
+                                {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0}};
+  static const int sr1[4] = {44100, 48000, 32000, 0};
+  unsigned ver, lay, bi, si, pad;
+  int br, sr;
+  if (p[0] != 0xff || (p[1] & 0xe0) != 0xe0)
+    return 0;
+  ver = (p[1] >> 3) & 3;
+  lay = (p[1] >> 1) & 3;
+  bi = p[2] >> 4;
+  si = (p[2] >> 2) & 3;
+  pad = (p[2] >> 1) & 1;
+  if (ver == 1 || !lay || !bi || bi == 15 || si == 3)
+    return 0;
+  br = (ver == 3 ? t1 : t2)[3 - lay][bi] * 1000;
+  sr = sr1[si] >> (ver == 3 ? 0 : ver == 2 ? 1 : 2);
+  if (sig)
+    *sig = ver | (lay << 2) | (si << 4) | ((p[3] >> 6) == 3 ? 64u : 0);
+  if (lay == 3)
+    return (size_t)((12 * br / sr + pad) * 4);
+  return (size_t)((lay == 2 || ver == 3 ? 144 : 72) * br / sr + pad);
+}
+
+/* Skip ID3 tags, zero padding and other junk in front of the audio: advance *d to the first offset where
+ * four frame headers chain with one format.  Returns 1 when *d moved. */
+static inline int cats_mpeg_audio__sync(const uint8_t **d, size_t *n)
+{
+  const uint8_t *p = *d;
+  size_t len = *n, o = 0;
+  while (len - o >= 10 && !memcmp(p + o, "ID3", 3)) {
+    size_t t = 10 + (((size_t)p[o + 6] << 21) | ((size_t)p[o + 7] << 14) | ((size_t)p[o + 8] << 7) | p[o + 9]);
+    if (t > len - o)
+      break;
+    o += t;
+  }
+  for (; o + 4 <= len; o++) {
+    unsigned sig0, sig;
+    size_t fl = cats_mpeg_audio__frame_len(p + o, &sig0), at = o;
+    int k = 0;
+    if (p[o] != 0xff)
+      continue;
+    while (fl && k < 4 && at + fl + 4 <= len) {
+      k++;
+      at += fl;
+      fl = cats_mpeg_audio__frame_len(p + at, &sig);
+      if (fl && sig != sig0)
+        fl = 0;
+    }
+    if (k >= 4 || (k >= 1 && at + fl + 4 > len && fl)) {
+      if (o) {
+        *d = p + o;
+        *n = len - o;
+        return 1;
+      }
+      return 0;
+    }
+  }
+  return 0;
+}
+
+/* Decode MPEG Layers I-III into interleaved double samples (nominal +-1.0): the decoder's own precision. */
+static inline int cats_mpeg_audio_decode_f64(const uint8_t *src, size_t n,
+    size_t max_values, int gapless, double **out, size_t *values, unsigned *rate, unsigned *channels)
 {
   if (!src || !out || !values || !rate || !channels)
     return CATS_ERR_ARG;
   *out = NULL;
   *values = 0;
+  cats_mpeg_audio__unwrap(&src, &n);
+  cats_mpeg_audio__sync(&src, &n);
   int tagged = n >= 10 && !memcmp(src, "ID3", 3);
   if (!tagged && (n < 4 || src[0] != 0xFF || (src[1] & 0xE0) != 0xE0 ||
                   !((src[1] >> 1) & 3) || ((src[1] >> 3) & 3) == 1))
@@ -4097,6 +4938,31 @@ static inline int cats_mpeg_audio_decode_float(const uint8_t *src, size_t n,
     return CATS_ERR_DECODE;
   *rate = l12.rate;
   *channels = l12.channels;
+  return CATS_OK;
+}
+
+/* float32 flavour: rounded from the double result */
+static inline int cats_mpeg_audio_decode_float(const uint8_t *src, size_t n,
+    size_t max_values, int gapless, float **out, size_t *values, unsigned *rate, unsigned *channels)
+{
+  double *d = NULL;
+  size_t v = 0;
+  int rc;
+  if (!out || !values)
+    return CATS_ERR_ARG;
+  rc = cats_mpeg_audio_decode_f64(src, n, max_values, gapless, &d, &v, rate, channels);
+  if (rc)
+    return rc;
+  float *f = (float *)malloc(v * sizeof(float) + 4);
+  if (!f) {
+    free(d);
+    return CATS_ERR_NOMEM;
+  }
+  for (size_t i = 0; i < v; i++)
+    f[i] = (float)d[i];
+  free(d);
+  *out = f;
+  *values = v;
   return CATS_OK;
 }
 
@@ -4133,6 +4999,367 @@ static inline int cats_mpeg_audio_audio_decode(const uint8_t *src, size_t n, cat
   return CATS_OK;
 }
 
+/* Same decode, but 24 significant bits (au.bits == 24): the decoder's float result is kept to
+ * 1/2^23 instead of being rounded to 16 bits, for float / 24-bit / DSD back ends. */
+static inline int cats_mpeg_audio_audio_decode24(const uint8_t *src, size_t n, cats_audio *out)
+{
+  double *pcm;
+  size_t values;
+  unsigned rate, channels;
+  int rc;
+  if (!src || !out)
+    return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  rc = cats_mpeg_audio_decode_f64(src, n, (size_t)1 << 28, 1, &pcm, &values, &rate, &channels);
+  if (rc)
+    return rc;
+  out->pcm = (int32_t *)malloc(values * sizeof(int32_t) + 4);
+  if (!out->pcm) {
+    free(pcm);
+    return CATS_ERR_NOMEM;
+  }
+  for (size_t i = 0; i < values; i++) {
+    double v = pcm[i] * ldexp(1.0, CATS_MP3_PCM_BITS - 1);
+    out->pcm[i] = (int32_t)(v >= ldexp(1.0, CATS_MP3_PCM_BITS - 1) - 1.0 ? ldexp(1.0, CATS_MP3_PCM_BITS - 1) - 1.0 : v <= -ldexp(1.0, CATS_MP3_PCM_BITS - 1) ? -ldexp(1.0, CATS_MP3_PCM_BITS - 1) : floor(v + 0.5));
+  }
+  free(pcm);
+  out->frames = values / channels;
+  out->channels = channels;
+  out->sample_rate = rate;
+  out->bits = CATS_MP3_PCM_BITS;
+  return CATS_OK;
+}
+
+/* Decode a run of whole Layer III frames that starts mid-stream: the bit reservoir is taken as full of zeros,
+ * so the first frames (which refer to data before the slice) are garbage.  Up to `tolerate` leading frames may
+ * fail to decode (they become silence, their bytes still feed the reservoir); the caller discards them. */
+/* Decode one frame with a persistent decoder.  While *tolerate is set a frame that fails (unreachable bit
+ * reservoir after a seek) becomes silence but still feeds the reservoir; the first good frame clears it. */
+static inline int cats_mpeg_audio__mp3_step(cats_mpeg_audio_mp3_decoder *s, const uint8_t *p, const cats_mpeg_audio_mp3_info *hp,
+                                            double *pcm, size_t cap, size_t *wp, size_t *tolerate)
+{
+  const cats_mpeg_audio_mp3_info h = *hp;
+  size_t w = 0;
+  if (cats_mpeg_audio_mp3_decode_frame(s, p, h.frame_bytes, pcm, cap, &w, NULL)) {
+    size_t payload, len, keep;
+    if (!*tolerate)
+      return -1;
+    (*tolerate)--;
+    w = (size_t)h.frame_samples * h.channels;
+    if (w > cap)
+      return -1;
+    memset(pcm, 0, w * sizeof(double));
+    payload = 4 + 2 * h.crc + (h.version == 3 ? (h.channels == 1 ? 17 : 32) : (h.channels == 1 ? 9 : 17));
+    len = h.frame_bytes - payload;
+    keep = s->reservoir_bytes;
+    if (keep > 511 - (len < 511 ? len : 511))
+      keep = 511 - (len < 511 ? len : 511);
+    if (len >= 511) {
+      memcpy(s->reservoir, p + h.frame_bytes - 511, 511);
+      s->reservoir_bytes = 511;
+    } else {
+      memmove(s->reservoir, s->reservoir + s->reservoir_bytes - keep, keep);
+      memcpy(s->reservoir + keep, p + payload, len);
+      s->reservoir_bytes = keep + len;
+    }
+  } else if (*tolerate) {
+    *tolerate = 0;
+  }
+  *wp = w;
+  return 0;
+}
+static inline int cats_mpeg_audio__mp3_decode_slice(const uint8_t *data, size_t bytes, size_t tolerate, double **out, size_t *values, unsigned *channels)
+{
+  cats_mpeg_audio_mp3_info h;
+  cats_mpeg_audio_mp3_decoder *s;
+  double *pcm;
+  size_t at = 0, n = 0, pos = 0;
+  while (at < bytes) {
+    if (cats_mpeg_audio_mp3_header(data + at, bytes - at, &h) || h.frame_bytes > bytes - at)
+      return -1;
+    n += (size_t)h.frame_samples * h.channels;
+    *channels = h.channels;
+    at += h.frame_bytes;
+  }
+  if (!n)
+    return -1;
+  pcm = (double *)malloc(n * sizeof(double));
+  s = (cats_mpeg_audio_mp3_decoder *)malloc(sizeof *s);
+  if (!pcm || !s) {
+    free(pcm);
+    free(s);
+    return -2;
+  }
+  cats_mpeg_audio_mp3_decoder_init(s);
+  s->reservoir_bytes = sizeof s->reservoir;
+  memset(s->reservoir, 0, sizeof s->reservoir);
+  for (at = 0; at < bytes;) {
+    size_t w = 0;
+    if (cats_mpeg_audio_mp3_header(data + at, bytes - at, &h)) {
+      free(s);
+      free(pcm);
+      return -1;
+    }
+    if (cats_mpeg_audio__mp3_step(s, data + at, &h, pcm + pos, n - pos, &w, &tolerate)) {
+      free(s);
+      free(pcm);
+      return -1;
+    }
+    pos += w;
+    at += h.frame_bytes;
+  }
+  free(s);
+  *out = pcm;
+  *values = n;
+  return 0;
+}
+
+/* ---- Streaming decode of MP3 (Layer III): read what you need, seek anywhere ----
+ *   cats_mp3_stream *s = cats_mp3_stream_open(data, size, &info);   // borrows data; info: channels/rate/bits(24)/frames
+ *   n = cats_mp3_stream_read(s, 4096, buf);  cats_mp3_stream_seek(s, frame);  cats_mp3_stream_close(s);
+ * Output is bit exact with cats_mpeg_audio_audio_decode24.  The file is indexed once at open (frame walk,
+ * ~0.1 s per 10 MB); pieces of ~0.25 s are decoded on demand, starting far enough back that the bit reservoir is full.  Returns NULL for non Layer III. */
+typedef struct cats_mp3_stream {
+  const uint8_t *src;
+  size_t n, *foff, nfr;
+  unsigned spf, channels, rate;
+  uint64_t total, end, trim, pos, wpos;   /* positions are in decoder timeline; trim/end = gapless (LAME) start and end */
+  double *win;   /* decoded frame, nominal +-1.0 */
+  size_t winframes;
+  cats_mpeg_audio_mp3_decoder *dec;   /* persistent decoder: sequential reads decode one frame at a time */
+  size_t dec_next;                    /* frame index the decoder expects next */
+} cats_mp3_stream;
+static inline void cats_mp3_stream_close(cats_mp3_stream *s)
+{
+  if (s) {
+    free(s->foff);
+    free(s->win);
+    free(s->dec);
+    free(s);
+  }
+}
+static inline cats_mp3_stream *cats_mp3_stream_open(const uint8_t *d, size_t n, cats_audio *info)
+{
+  static const int br1[16] = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0};
+  static const int br2[16] = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0};
+  static const int sr1[4] = {44100, 48000, 32000, 0};
+  cats_mp3_stream *s;
+  size_t o = 0, cap = 4096, cnt = 0, *fo;
+  unsigned want_sr = 0, want_ch = 0, mpeg = 0;
+  if (!d || n < 64)
+    return NULL;
+  cats_mpeg_audio__unwrap(&d, &n);
+  cats_mpeg_audio__sync(&d, &n);
+  if (!memcmp(d, "ID3", 3))
+    o = 10 + (((size_t)d[6] << 21) | ((size_t)d[7] << 14) | ((size_t)d[8] << 7) | d[9]);
+  fo = (size_t *)malloc(cap * sizeof *fo);
+  if (!fo)
+    return NULL;
+  while (o + 4 <= n) {
+    unsigned ver, lay, bi, si, pad, ch;
+    int br, sr;
+    size_t fl;
+    if (d[o] != 0xff || (d[o + 1] & 0xe0) != 0xe0)
+      break;
+    ver = (d[o + 1] >> 3) & 3;
+    lay = (d[o + 1] >> 1) & 3;
+    bi = d[o + 2] >> 4;
+    si = (d[o + 2] >> 2) & 3;
+    pad = (d[o + 2] >> 1) & 1;
+    ch = (d[o + 3] >> 6) == 3 ? 1 : 2;
+    if (ver == 1 || lay != 1 || bi == 0 || bi == 15 || si == 3)
+      break;
+    br = (ver == 3 ? br1 : br2)[bi] * 1000;
+    sr = sr1[si] >> (ver == 3 ? 0 : ver == 2 ? 1 : 2);
+    fl = (size_t)((ver == 3 ? 144 : 72) * br / sr) + pad;
+    if (!want_sr) {
+      want_sr = (unsigned)sr;
+      want_ch = ch;
+      mpeg = ver;
+    } else if ((unsigned)sr != want_sr || ch != want_ch)
+      break;
+    if (o + fl > n)
+      break;
+    if (cnt + 2 > cap) {
+      size_t *t = (size_t *)realloc(fo, (cap *= 2) * sizeof *fo);
+      if (!t) {
+        free(fo);
+        return NULL;
+      }
+      fo = t;
+    }
+    fo[cnt++] = o;
+    o += fl;
+  }
+  if (cnt < 8) {
+    free(fo);
+    return NULL;
+  }
+  fo[cnt] = o;
+  {  /* a leading Xing/Info frame carries no audio (the decoder skips it) */
+    const uint8_t *h = d + fo[0];
+    unsigned ver = (h[1] >> 3) & 3, c1 = (h[3] >> 6) == 3;
+    unsigned side = ver == 3 ? (c1 ? 17 : 32) : (c1 ? 9 : 17);
+    size_t x = 4 + ((h[1] & 1) ? 0 : 2) + side;
+    if (fo[1] > fo[0] + x + 4 && (!memcmp(h + x, "Xing", 4) || !memcmp(h + x, "Info", 4))) {
+      memmove(fo, fo + 1, cnt * sizeof *fo);
+      cnt--;
+    }
+  }
+  s = (cats_mp3_stream *)calloc(1, sizeof *s);
+  if (!s) {
+    free(fo);
+    return NULL;
+  }
+  s->src = d;
+  s->n = n;
+  s->foff = fo;
+  s->nfr = cnt;
+  s->spf = mpeg == 3 ? 1152 : 576;
+  s->channels = want_ch;
+  s->rate = want_sr;
+  s->total = (uint64_t)cnt * s->spf;
+  s->end = s->total;
+  {  /* LAME/Xing delay and padding, trimmed exactly like cats_mpeg_audio_audio_decode24 */
+    cats_mpeg_audio_mp3_gapless_info g;
+    if (!cats_mpeg_audio_mp3_gapless_metadata(d, n, &g) && g.valid_delay && (!g.frames || g.frames == cnt) &&
+        g.trim_start <= s->total && g.trim_end <= s->total - g.trim_start) {
+      s->trim = g.trim_start;
+      s->end = s->total - g.trim_end;
+    }
+  }
+  if (info) {
+    memset(info, 0, sizeof *info);
+    info->frames = (size_t)(s->end - s->trim);
+    info->channels = s->channels;
+    info->sample_rate = s->rate;
+    info->bits = CATS_MP3_PCM_BITS;
+  }
+  return s;
+}
+static inline int cats_mp3_stream_seek(cats_mp3_stream *s, uint64_t frame)
+{
+  if (!s)
+    return CATS_ERR_ARG;
+  s->pos = frame + s->trim > s->end ? s->end : frame + s->trim;
+  return CATS_OK;
+}
+static inline uint64_t cats_mp3_stream_tell(const cats_mp3_stream *s) { return s ? s->pos - s->trim : 0; }
+/* Returns frames written (< `frames` only at the end or if the data is damaged). */
+/* Read `frames` interleaved double frames (nominal +-1.0, the decoder's own precision); fewer at the end. */
+static inline size_t cats_mp3_stream_read_f64(cats_mp3_stream *s, size_t frames, double *out)
+{
+  size_t done = 0;
+  const unsigned ch = s ? s->channels : 0;
+  while (s && done < frames && s->pos < s->end) {
+    if (!s->winframes || s->pos < s->wpos || s->pos >= s->wpos + s->winframes) {
+      /* one frame at a time from a persistent decoder; after a seek it is re-primed from the frames before `a`:
+       * far enough back that a full bit reservoir (511 bytes) precedes it, plus two frames of filterbank warm-up */
+      const size_t spf = s->spf, a = (size_t)(s->pos / spf);
+      cats_mpeg_audio_mp3_info h;
+      double *pcm;
+      size_t f0 = a, acc = 0, w = 0, tol = 0, i;
+      if (a >= s->nfr)
+        break;
+      pcm = (double *)malloc(spf * ch * sizeof(double));
+      if (!s->win)
+        s->win = (double *)malloc(spf * ch * sizeof(double));
+      if (!pcm || !s->win) {
+        free(pcm);
+        break;
+      }
+      if (!s->dec || s->dec_next != a) {
+        if (!s->dec)
+          s->dec = (cats_mpeg_audio_mp3_decoder *)malloc(sizeof *s->dec);
+        if (!s->dec) {
+          free(pcm);
+          break;
+        }
+        cats_mpeg_audio_mp3_decoder_init(s->dec);
+        s->dec->reservoir_bytes = sizeof s->dec->reservoir;
+        memset(s->dec->reservoir, 0, sizeof s->dec->reservoir);
+        while (f0 > 0 && acc < 511) {
+          f0--;
+          acc += s->foff[f0 + 1] - s->foff[f0];
+        }
+        f0 = f0 > 2 ? f0 - 2 : 0;
+        tol = a - f0;
+        for (; f0 < a; f0++) {
+          if (cats_mpeg_audio_mp3_header(s->src + s->foff[f0], s->foff[f0 + 1] - s->foff[f0], &h) ||
+              cats_mpeg_audio__mp3_step(s->dec, s->src + s->foff[f0], &h, pcm, spf * ch, &w, &tol))
+            break;
+        }
+        if (f0 != a) {
+          free(pcm);
+          free(s->dec);
+          s->dec = NULL;
+          break;
+        }
+      }
+      tol = 1;
+      if (cats_mpeg_audio_mp3_header(s->src + s->foff[a], s->foff[a + 1] - s->foff[a], &h) || h.channels != ch ||
+          cats_mpeg_audio__mp3_step(s->dec, s->src + s->foff[a], &h, pcm, spf * ch, &w, &tol)) {
+        free(pcm);
+        break;
+      }
+      for (i = 0; i < w; i++)
+        s->win[i] = pcm[i];
+      if (w < spf * ch)
+        memset(s->win + w, 0, (spf * ch - w) * sizeof(double));
+      free(pcm);
+      s->dec_next = a + 1;
+      s->wpos = (uint64_t)a * spf;
+      s->winframes = spf;
+    }
+    {
+      size_t off = (size_t)(s->pos - s->wpos), take = s->winframes - off;
+      if (take > frames - done)
+        take = frames - done;
+      if (take > s->end - s->pos)
+        take = (size_t)(s->end - s->pos);   /* stop at the gapless end */
+      memcpy(out + done * ch, s->win + off * ch, take * ch * sizeof(double));
+      done += take;
+      s->pos += take;
+    }
+  }
+  return done;
+}
+/* int32 flavour: CATS_MP3_PCM_BITS significant bits (24, or 32 = full-scale int32), rounded and clipped */
+static inline size_t cats_mp3_stream_read(cats_mp3_stream *s, size_t frames, int32_t *out)
+{
+  double t[2304 * 2];
+  const unsigned ch = s ? s->channels : 0;
+  const double sc = ldexp(1.0, CATS_MP3_PCM_BITS - 1);
+  size_t done = 0, per = ch ? sizeof t / sizeof *t / ch : 0;
+  while (ch && done < frames) {
+    size_t n = frames - done < per ? frames - done : per, g = cats_mp3_stream_read_f64(s, n, t);
+    for (size_t i = 0; i < g * ch; i++) {
+      double v = floor(t[i] * sc + 0.5);
+      out[done * ch + i] = (int32_t)(v >= sc - 1.0 ? sc - 1.0 : v < -sc ? -sc : v);
+    }
+    done += g;
+    if (g < n) break;
+  }
+  return done;
+}
+/* int64 flavour: full-scale int64 */
+static inline size_t cats_mp3_stream_read_i64(cats_mp3_stream *s, size_t frames, int64_t *out)
+{
+  double t[2304 * 2];
+  const unsigned ch = s ? s->channels : 0;
+  size_t done = 0, per = ch ? sizeof t / sizeof *t / ch : 0;
+  while (ch && done < frames) {
+    size_t n = frames - done < per ? frames - done : per, g = cats_mp3_stream_read_f64(s, n, t);
+    for (size_t i = 0; i < g * ch; i++) {
+      double v = t[i] * 9223372036854775808.0;
+      out[done * ch + i] = v >= 9223372036854775807.0 ? INT64_MAX : v <= -9223372036854775808.0 ? INT64_MIN : (int64_t)floor(v + 0.5);
+    }
+    done += g;
+    if (g < n) break;
+  }
+  return done;
+}
+
 /* MP3 (MPEG-1/2 Layer III). opt->bitrate in bits per second, default 128000 (64000 below 16 kHz). */
 static inline int cats_mpeg_audio_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
@@ -4152,7 +5379,7 @@ static inline int cats_mpeg_audio_audio_encode(const cats_audio *in, const cats_
   }
   uint8_t *stream = NULL;
   size_t stream_size = 0;
-  rc = cats_mpeg_audio_encode_mp3(s16, in->frames * in->channels, &c, &stream, &stream_size, &st);
+  rc = cats_mpeg_audio_encode_mp3_q(s16, in->frames * in->channels, &c, &stream, &stream_size, &st);
   free(s16);
   if (!rc) {
     rc = cats_mpeg_audio_mp3_wrap_gapless(stream, stream_size, &st, out, out_n);

@@ -15,7 +15,8 @@
  *   uint8_t *a = cats_avis_audio(v, &bytes, &fmt);   // MP3 / AC-3 / PCM(as WAV) stream, malloc'd, or NULL
  *   cats_avis_close(v);
  *
- * Video: MS-MPEG4 v1 (MPG4 / DIV1 / MP41), v2 (MP42 / DIV2), v3 (DIV3 / DIV4 / DIV5 / DIV6 / MP43 / MPG3 / COL1), see cats_msmpeg4.h.
+ * Video: Indeo 5 (IV50), see cats_indeo5.h. MS-MPEG4 v1 (MPG4 / DIV1 / MP41), v2 (MP42 / DIV2), v3 (DIV3 / DIV4 / DIV5 / DIV6 / MP43 / MPG3 / COL1), see cats_msmpeg4.h.
+ * Audio: mp3, ac3, AAC, PCM and IMA ADPCM (decoded to PCM).
  * The whole file is walked once (the 'idx1' index is not needed, so truncated files still play).
  * `file` must stay mapped for the lifetime of the reader. */
 #ifndef CATS_AVI_H
@@ -26,6 +27,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cats_msmpeg4.h"
+#include "cats_indeo5.h"
+#include "cats_ts.h"
 
 typedef struct {
   uint32_t off, size;
@@ -36,16 +39,17 @@ typedef struct {
   const uint8_t *src;
   size_t n;
   unsigned width, height, fps_num, fps_den;
-  int ver;                      /* MS-MPEG4 version of the video stream */
+  int ver;                      /* MS-MPEG4 version of the video stream (1, 2, 3), or 5: Indeo 5 */
   cats_avis__pkt *pk;
   size_t count, cap;
   uint64_t frames;
   /* audio chunks */
   uint32_t *ao;                 /* offset, size pairs */
   size_t acount, acap, abytes;
-  unsigned atag, arate, ach, abits;
+  unsigned atag, arate, ach, abits, ablock;
   unsigned asc_n, asc[2];       /* AAC AudioSpecificConfig (first two bytes) from the wave format extra data */
   cats_msmp4 *dec;
+  cats_ivi5 *ivi;
   int64_t last;                 /* last decoded frame index, -1 if none */
 } cats_avis;
 
@@ -56,6 +60,7 @@ static inline void cats_avis_close(cats_avis *v)
 {
   if (!v) return;
   cats_msmp4_free(v->dec);
+  cats_ivi5_free(v->ivi);
   free(v->pk);
   free(v->ao);
   free(v);
@@ -63,13 +68,14 @@ static inline void cats_avis_close(cats_avis *v)
 
 static inline uint64_t cats_avis_frames(const cats_avis *v) { return v->frames; }
 
-/* FourCC -> MS-MPEG4 version (1, 2, 3), 0 if not one of ours */
+/* FourCC -> MS-MPEG4 version (1, 2, 3), 5 for Indeo 5, 0 if not one of ours */
 static int cats_avis__is_v3(const uint8_t *cc)
 {
   static const struct { const char *t; int v; } tags[] = {
     {"MPG4", 1}, {"mpg4", 1}, {"DIV1", 1}, {"div1", 1}, {"MP41", 1}, {"mp41", 1},
     {"MP42", 2}, {"mp42", 2}, {"DIV2", 2}, {"div2", 2},
-    {"DIV3", 3}, {"DIV4", 3}, {"DIV5", 3}, {"DIV6", 3}, {"div3", 3}, {"div4", 3}, {"MP43", 3}, {"mp43", 3}, {"MPG3", 3}, {"COL1", 3}, {"COL0", 3}, {"AP41", 3}};
+    {"DIV3", 3}, {"DIV4", 3}, {"DIV5", 3}, {"DIV6", 3}, {"div3", 3}, {"div4", 3}, {"MP43", 3}, {"mp43", 3}, {"MPG3", 3}, {"COL1", 3}, {"COL0", 3}, {"AP41", 3}, {"IV50", 5}, {"iv50", 5},
+    {"DX50", 4}, {"XVID", 4}, {"xvid", 4}, {"DIVX", 4}, {"divx", 4}, {"FMP4", 4}, {"MP4V", 4}, {"mp4v", 4}, {"M4S2", 4}, {"3IV2", 4}, {"RMP4", 4}, {"H264", 264}, {"h264", 264}, {"X264", 264}, {"x264", 264}, {"AVC1", 264}, {"avc1", 264}, {"DAVC", 264}};
   for (size_t i = 0; i < sizeof tags / sizeof *tags; ++i)
     if (!memcmp(cc, tags[i].t, 4)) return tags[i].v;
   return 0;
@@ -87,7 +93,7 @@ static int cats_avis__add_video(cats_avis *v, uint32_t off, uint32_t size)
   cats_avis__pkt *k = &v->pk[v->count++];
   k->off = off;
   k->size = size;
-  k->key = size >= 2 && (v->ver == 1 ? size >= 5 && ((v->src[off + 4] >> 1) & 3) == 0 : (v->src[off] >> 6) == 0);       /* picture type 0 = I */
+  k->key = v->ver == 264 || size >= 2 && (v->ver == 5 ? cats_ivi5_key(v->src + off, size) : v->ver == 1 ? size >= 5 && ((v->src[off + 4] >> 1) & 3) == 0 : (v->src[off] >> 6) == 0);       /* picture type 0 = I */
   return 0;
 }
 
@@ -159,6 +165,7 @@ static int cats_avis__walk(cats_avis *v, size_t pos, size_t end, int *cur, cats_
         v->ach = cats_avis__u16(s + body + 2);
         v->arate = cats_avis__u32(s + body + 4);
         v->abits = cats_avis__u16(s + body + 14);
+        v->ablock = cats_avis__u16(s + body + 12);
         if (sz >= 20 && cats_avis__u16(s + body + 16) >= 2) { v->asc_n = 2; v->asc[0] = s[body + 18]; v->asc[1] = s[body + 19]; }
       }
     } else if (vs >= 0 && depth >= 1) {
@@ -196,17 +203,88 @@ static inline cats_avis *cats_avis_open(const uint8_t *src, size_t n)
   }
   if (!v->fps_num || !v->fps_den) { v->fps_num = 30; v->fps_den = 1; }
   v->frames = v->count;
-  v->dec = cats_msmp4_new_ver(v->width, v->height, v->ver);
-  if (!v->dec) { cats_avis_close(v); return NULL; }
+  if (v->ver == 264 || v->ver == 4) { /* H.264 / MPEG-4 ASP: see cats_avis_h264() / cats_avis_mpeg4() */ }
+  else if (0) { /* H.264 (Annex B): see cats_avis_h264() */ }
+  else if (v->ver == 5) v->ivi = cats_ivi5_new(v->width, v->height);
+  else v->dec = cats_msmp4_new_ver(v->width, v->height, v->ver);
+  if (!v->dec && !v->ivi && v->ver != 264 && v->ver != 4) { cats_avis_close(v); return NULL; }
   return v;
+}
+
+/* MS IMA ADPCM (WAVE tag 0x11): blocks of ablock bytes, each starting with a 4 byte header per channel
+ * (int16 predictor, step index, reserved); then 4-bit codes, low nibble first, in groups of 4 bytes per channel. */
+static const int16_t cats_avis__ima_step[89] = {
+  7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+  157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552,
+  1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487,
+  12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767};
+
+static inline int cats_avis__ima_nibble(int n, int *pred, int *idx)
+{
+  static const int8_t it[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
+  int step = cats_avis__ima_step[*idx], diff = ((2 * (n & 7) + 1) * step) >> 3;
+  *pred += (n & 8) ? -diff : diff;
+  if (*pred > 32767) *pred = 32767;
+  if (*pred < -32768) *pred = -32768;
+  *idx += it[n];
+  if (*idx < 0) *idx = 0;
+  if (*idx > 88) *idx = 88;
+  return *pred;
+}
+
+/* the whole stream as a 16-bit PCM WAV file */
+static uint8_t *cats_avis__ima_wav(const cats_avis *v, size_t *bytes)
+{
+  unsigned ch = v->ach, ba = v->ablock;
+  if ((ch != 1 && ch != 2) || ba < 4 * ch + 4 || ba > 65536 || !v->arate) return NULL;
+  size_t total = v->abytes, nb = total / ba, spb = (size_t)(ba - 4 * ch) * 2 / ch + 1;
+  if (!nb) return NULL;
+  uint8_t *cat = (uint8_t *)malloc(total), *o = (uint8_t *)malloc(44 + nb * spb * ch * 2);
+  if (!cat || !o) { free(cat); free(o); return NULL; }
+  size_t w = 0;
+  for (size_t i = 0; i < v->acount; ++i) { memcpy(cat + w, v->src + v->ao[i * 2], v->ao[i * 2 + 1]); w += v->ao[i * 2 + 1]; }
+  int16_t *pcm = (int16_t *)(o + 44);
+  for (size_t b = 0; b < nb; ++b) {
+    const uint8_t *blk = cat + b * ba;
+    int pred[2], idx[2];
+    int16_t *out = pcm + b * spb * ch;
+    for (unsigned c = 0; c < ch; ++c) {
+      pred[c] = (int16_t)(blk[c * 4] | blk[c * 4 + 1] << 8);
+      idx[c] = blk[c * 4 + 2] > 88 ? 88 : blk[c * 4 + 2];
+      out[c] = (int16_t)pred[c];
+    }
+    size_t n = 1;
+    const uint8_t *q = blk + 4 * ch, *qe = blk + ba;
+    while (q + 4 * ch <= qe) {
+      for (unsigned c = 0; c < ch; ++c)
+        for (int k = 0; k < 4; ++k) {
+          unsigned by = q[c * 4 + k];
+          out[(n + (size_t)k * 2) * ch + c] = (int16_t)cats_avis__ima_nibble((int)(by & 15), &pred[c], &idx[c]);
+          out[(n + (size_t)k * 2 + 1) * ch + c] = (int16_t)cats_avis__ima_nibble((int)(by >> 4), &pred[c], &idx[c]);
+        }
+      n += 8;
+      q += 4 * ch;
+    }
+  }
+  free(cat);
+  {
+    uint32_t ds = (uint32_t)(nb * spb * ch * 2), rs = ds + 36, fl = 16, rate = v->arate, br = rate * ch * 2;
+    uint16_t t1 = 1, c16 = (uint16_t)ch, bl = (uint16_t)(ch * 2), bt = 16;
+    memcpy(o, "RIFF", 4); memcpy(o + 4, &rs, 4); memcpy(o + 8, "WAVEfmt ", 8); memcpy(o + 16, &fl, 4);
+    memcpy(o + 20, &t1, 2); memcpy(o + 22, &c16, 2); memcpy(o + 24, &rate, 4); memcpy(o + 28, &br, 4);
+    memcpy(o + 32, &bl, 2); memcpy(o + 34, &bt, 2); memcpy(o + 36, "data", 4); memcpy(o + 40, &ds, 4);
+    *bytes = 44 + ds;
+  }
+  return o;
 }
 
 /* Concatenated audio of the first audio stream (the whole elementary stream, ready for an mp3/ac3/wav reader).
  * *fmt: 'm' mp3 (tag 0x55), 'a' ac3 (0x2000), 'c' AAC as ADTS (0xFF / 0x706D / 0x1600: raw frames get an ADTS header),
- * 'w' wav (PCM, a RIFF header is added); NULL when there is no usable audio. */
+ * 'w' wav (PCM or IMA ADPCM decoded to PCM, a RIFF header is added); NULL when there is no usable audio. */
 static inline uint8_t *cats_avis_audio(const cats_avis *v, size_t *bytes, int *fmt)
 {
   if (!v->acount || !v->abytes) return NULL;
+  if (v->atag == 0x11) { uint8_t *w = cats_avis__ima_wav(v, bytes); if (w) *fmt = 'w'; return w; }
   int aac = v->atag == 0xff || v->atag == 0x706d || v->atag == 0x1600 || v->atag == 0x1601;
   int f = aac ? 'c' : v->atag == 0x55 ? 'm' : v->atag == 0x2000 ? 'a' : v->atag == 1 && v->ach && v->arate && (v->abits == 16 || v->abits == 8) ? 'w' : 0;
   if (!f) return NULL;
@@ -244,6 +322,29 @@ static inline uint8_t *cats_avis_audio(const cats_avis *v, size_t *bytes, int *f
   return o;
 }
 
+/* H.264 (Annex B) AVI: the video chunks as a cats_ts access-unit list for cats_m4s_video_open_ts(); NULL otherwise.
+ * Free with cats_ts_free() (or hand it to cats_m4s_video_open_ts(), which takes the lists). */
+static inline cats_ts *cats_avis_h264(const cats_avis *v)
+{
+  if (!v || v->ver != 264 || !v->count) return NULL;
+  cats_ts *t = (cats_ts *)calloc(1, sizeof *t);
+  if (!t) return NULL;
+  t->file = v->src;
+  t->seg = (cats_ts_seg *)malloc(v->count * sizeof *t->seg);
+  t->au = (uint32_t *)malloc((v->count + 1) * sizeof *t->au);
+  t->pts = (int64_t *)malloc(v->count * sizeof *t->pts);
+  if (!t->seg || !t->au || !t->pts) { cats_ts_free(t); return NULL; }
+  for (size_t k = 0; k < v->count; k++) {
+    t->seg[k].off = v->pk[k].off;
+    t->seg[k].len = v->pk[k].size;
+    t->au[k] = (uint32_t)k;
+    t->pts[k] = (int64_t)((double)k * 90000.0 * v->fps_den / v->fps_num + 0.5);
+  }
+  t->au[v->count] = (uint32_t)v->count;
+  t->nseg = t->cseg = t->count = t->cau = v->count;
+  return t;
+}
+
 static inline int cats_avis_get(cats_avis *v, uint64_t frame, uint8_t *rgba)
 {
   if (!v || frame >= v->frames) return -1;
@@ -258,8 +359,16 @@ static inline int cats_avis_get(cats_avis *v, uint64_t frame, uint8_t *rgba)
   }
   for (int64_t i = from; i <= f; ++i) {
     const cats_avis__pkt *k = &v->pk[i];
-    if (k->size >= 2) cats_msmp4_decode(v->dec, v->src + k->off, k->size);     /* size 0/1: dropped frame, repeat */
+    if (k->size >= 2) {                                                         /* size 0/1: dropped frame, repeat */
+      if (v->ivi) cats_ivi5_decode(v->ivi, v->src + k->off, k->size);
+      else cats_msmp4_decode(v->dec, v->src + k->off, k->size);
+    }
     v->last = i;
+  }
+  if (v->ivi) {
+    if (!cats_ivi5_have(v->ivi)) return -1;
+    cats_ivi5_rgba(v->ivi, rgba);
+    return 0;
   }
   if (!v->dec->have_ref) return -1;
   cats_msmp4_rgba(v->dec, rgba);

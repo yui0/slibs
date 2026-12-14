@@ -2564,7 +2564,6 @@ done: free(part);
   free(out);
   return rc;
 }
-#undef CATS_ALAC__TAG
 
 #ifdef __cplusplus
 }
@@ -2791,4 +2790,151 @@ static inline int cats_alac_audio_encode(const cats_audio *in, const cats_option
 }
 #endif /* CATS_ALAC_API_V1 */
 
+/* ---- Streaming decode of ALAC in M4A: read what you need, seek anywhere (borrows `file`, which must stay valid) ----
+ *   cats_alac_stream *s = cats_alac_stream_open(file, bytes, &info);   // info: channels/rate/bits/frames
+ *   n = cats_alac_stream_read(s, 4096, buf);                           // interleaved int32, returns frames
+ *   cats_alac_stream_seek(s, frame);  cats_alac_stream_close(s);
+ * Packets are independent, so seeking is exact and costs one packet.  Output equals cats_alac_decode_m4a. */
+typedef struct cats_alac_stream {
+  const uint8_t *src;
+  uint8_t cookie[24];
+  cats_alac_config cfg;
+  uint32_t packets;
+  uint64_t *off, total, pos, wpos;
+  uint32_t *sz;
+  int32_t *win;
+  size_t winframes;
+} cats_alac_stream;
+static inline void cats_alac_stream_close(cats_alac_stream *s)
+{
+  if (s) {
+    free(s->off);
+    free(s->sz);
+    free(s->win);
+    free(s);
+  }
+}
+static inline cats_alac_stream *cats_alac_stream_open(const uint8_t *file, size_t bytes, cats_audio *info)
+{
+  cats_alac__span f = {file, bytes}, table, sz, sc, co;
+  const uint8_t *cookie = NULL;
+  cats_alac_config c;
+  uint32_t chunks, packets, constant, scount, idx = 0, chunk, run = 0, per = 0;
+  unsigned cw = 4;
+  cats_alac_stream *s;
+  size_t last = 0;
+  if (!file || bytes < 16 || cats_alac__m4a_table(f, &table, &cookie) || cats_alac_read_cookie(cookie, &c))
+    return NULL;
+  if (cats_alac__find_box(table, CATS_ALAC__TAG('s', 't', 's', 'z'), &sz) || sz.n < 12 || cats_alac__cread32(sz.p) ||
+      cats_alac__find_box(table, CATS_ALAC__TAG('s', 't', 's', 'c'), &sc) || sc.n < 8 || cats_alac__cread32(sc.p))
+    return NULL;
+  if (cats_alac__find_box(table, CATS_ALAC__TAG('s', 't', 'c', 'o'), &co)) {
+    cw = 8;
+    if (cats_alac__find_box(table, CATS_ALAC__TAG('c', 'o', '6', '4'), &co))
+      return NULL;
+  }
+  if (co.n < 8 || cats_alac__cread32(co.p))
+    return NULL;
+  constant = cats_alac__cread32(sz.p + 4);
+  packets = cats_alac__cread32(sz.p + 8);
+  scount = cats_alac__cread32(sc.p + 4);
+  chunks = cats_alac__cread32(co.p + 4);
+  if (!packets || !chunks || !scount || scount > (sc.n - 8) / 12 || chunks > (co.n - 8) / cw || chunks > packets ||
+      (!constant && packets > (sz.n - 12) / 4) || cats_alac__cread32(sc.p + 8) != 1)
+    return NULL;
+  s = (cats_alac_stream *)calloc(1, sizeof *s);
+  if (!s)
+    return NULL;
+  s->src = file;
+  s->cfg = c;
+  s->packets = packets;
+  memcpy(s->cookie, cookie, 24);
+  s->off = (uint64_t *)malloc((size_t)packets * sizeof *s->off);
+  s->sz = (uint32_t *)malloc((size_t)packets * sizeof *s->sz);
+  s->win = (int32_t *)malloc((size_t)c.frame_length * c.channels * sizeof *s->win);
+  if (!s->off || !s->sz || !s->win)
+    goto fail;
+  for (chunk = 0; chunk < chunks; chunk++) {
+    const uint8_t *entry = sc.p + 8 + (size_t)run * 12;
+    uint64_t off = cw == 4 ? cats_alac__cread32(co.p + 8 + (size_t)chunk * 4) : cats_alac__read64(co.p + 8 + (size_t)chunk * 8);
+    uint32_t j;
+    size_t remaining = 0;
+    if (run < scount && cats_alac__cread32(entry) == chunk + 1) {
+      per = cats_alac__cread32(entry + 4);
+      if (!per || cats_alac__cread32(entry + 8) != 1)
+        goto fail;
+      run++;
+      if (run < scount && cats_alac__cread32(entry + 12) <= chunk + 1)
+        goto fail;
+    }
+    if (!per || per > packets - idx || cats_alac__media_extent(f, off, &remaining))
+      goto fail;
+    for (j = 0; j < per; j++, idx++) {
+      size_t n = constant ? constant : cats_alac__cread32(sz.p + 12 + (size_t)idx * 4);
+      if (!n || n > remaining)
+        goto fail;
+      s->off[idx] = off;
+      s->sz[idx] = (uint32_t)n;
+      off += n;
+      remaining -= n;
+    }
+  }
+  if (idx != packets || run != scount)
+    goto fail;
+  /* every packet but the last has frame_length frames; learn the last one's length */
+  if (cats_alac_decode_packet(file + (size_t)s->off[packets - 1], s->sz[packets - 1], s->cookie, s->win,
+                              (size_t)c.frame_length * c.channels, &last) || !last)
+    goto fail;
+  s->total = (uint64_t)(packets - 1) * c.frame_length + last;
+  if (info) {
+    memset(info, 0, sizeof *info);
+    info->frames = (size_t)s->total;
+    info->channels = c.channels;
+    info->sample_rate = c.sample_rate;
+    info->bits = c.bit_depth;
+  }
+  return s;
+fail:
+  cats_alac_stream_close(s);
+  return NULL;
+}
+static inline int cats_alac_stream_seek(cats_alac_stream *s, uint64_t frame)
+{
+  if (!s)
+    return CATS_ERR_ARG;
+  s->pos = frame > s->total ? s->total : frame;
+  return CATS_OK;
+}
+static inline uint64_t cats_alac_stream_tell(const cats_alac_stream *s) { return s ? s->pos : 0; }
+/* Returns frames written (< `frames` only at the end or on a damaged packet). */
+static inline size_t cats_alac_stream_read(cats_alac_stream *s, size_t frames, int32_t *out)
+{
+  size_t done = 0;
+  const unsigned ch = s ? s->cfg.channels : 0;
+  while (s && done < frames && s->pos < s->total) {
+    if (!s->winframes || s->pos < s->wpos || s->pos >= s->wpos + s->winframes) {
+      uint32_t k = (uint32_t)(s->pos / s->cfg.frame_length);
+      size_t got = 0;
+      s->winframes = 0;
+      if (k >= s->packets || cats_alac_decode_packet(s->src + (size_t)s->off[k], s->sz[k], s->cookie, s->win,
+                                                     (size_t)s->cfg.frame_length * ch, &got) || !got)
+        break;
+      s->wpos = (uint64_t)k * s->cfg.frame_length;
+      s->winframes = got;
+      if (s->pos < s->wpos || s->pos >= s->wpos + s->winframes)
+        break;
+    }
+    {
+      size_t off = (size_t)(s->pos - s->wpos), take = s->winframes - off;
+      if (take > frames - done)
+        take = frames - done;
+      memcpy(out + done * ch, s->win + off * ch, take * ch * sizeof(int32_t));
+      done += take;
+      s->pos += take;
+    }
+  }
+  return done;
+}
+
+#undef CATS_ALAC__TAG
 /* ==== cats common API (end) ==== */

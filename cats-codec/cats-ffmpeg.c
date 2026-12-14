@@ -46,6 +46,7 @@
 #include "cats_flac.h"
 #include "cats_caf.h"
 #include "cats_qoa.h"
+#include "cats_dsd.h"
 #include "cats_tta.h"
 #include "cats_wavpack.h"
 #include "cats_mpeg_audio.h"
@@ -100,7 +101,7 @@ static const Codec CODECS[] = {
   {"j2k", "j2k,j2c,jpc", cats_jpeg2000_image_decode, cats_j2k_image_encode, NULL, NULL},
   AUD(wav, "wav"), AUD(flac, "flac"), AUD(caf, "caf"), AUD(qoa, "qoa"),
   AUD(tta, "tta"), AUD(wavpack, "wv"), AUD(mpeg_audio, "mp3"), AUD(vorbis, "ogg,oga"),
-  AUD(aac, "aac"), AUD(alac, "m4a"), AUD(ac3, "ac3"), AUD(eac3, "eac3,ec3"), AUD(wma, "wma"),
+  AUD(aac, "aac"), AUD(alac, "m4a"), AUD(ac3, "ac3"), AUD(eac3, "eac3,ec3"), AUD(wma, "wma"), AUD(dsd, "dsf,dff"),
   VID(y4m, "y4m"), VID(huffyuv, "avi"), VID(utvideo, ""), VID(vpx, "ivf"),
   {"h264", "h264,264", NULL, NULL, NULL, NULL, cats_shared_h264_decode, cats_h264_video_encode},
   VID(qtrle, "mov"),
@@ -596,7 +597,7 @@ static const Codec *decode_any(const uint8_t *b, size_t n, const char *name, cat
 static void usage(void)
 {
   puts(VERSION "\nusage: cats-ffmpeg [options] -i input output\n"
-               "  -i file        input (png jpeg jp2 j2k gif bmp tga tiff pnm qoi heic hevc | wav flac caf qoa tta wv mp3 ogg aac m4a ac3 eac3 | y4m avi h264 mp4 mov)\n"
+               "  -i file        input (png jpeg jp2 j2k gif bmp tga tiff pnm qoi heic hevc | wav flac caf qoa dsf dff tta wv mp3 ogg aac m4a ac3 eac3 | y4m avi h264 mp4 mov)\n"
                "  -f fmt         output format (default: from extension)\n"
                "  -y             overwrite output\n"
                "  -ar hz         audio sample rate    -ac n   audio channels\n"

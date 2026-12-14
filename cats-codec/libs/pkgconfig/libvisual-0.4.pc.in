@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@/libvisual-0.4
+pluginsbasedir=@LIBDIR@/libvisual-0.4
+
+Name: libvisual
+Version: 0.4.2
+Description: an audio visualisation abstraction library (CATS compatible)
+Libs: -L${libdir} -lvisual-0.4
+Cflags: -I${includedir}

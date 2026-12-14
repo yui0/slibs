@@ -31,6 +31,9 @@
  */
 #ifndef CATS_VORBIS_H
 #define CATS_VORBIS_H
+#ifndef CATS_VORBIS_PCM_BITS
+#define CATS_VORBIS_PCM_BITS 24   /* significant bits of the int32 PCM this decoder returns: 24, or 32 for full-scale int32 */
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -2417,7 +2420,7 @@ static inline double cats_vorbis__win(unsigned i, unsigned n)
  * the preceding overlap and statistics remain intact, output untouched.
  * Caller may reset then prime with an arbitrary packet for seeking. */
 static inline int cats_vorbis_decode_packet(cats_vorbis_decoder *d, const uint8_t *packet, size_t bytes,
-    float *out, size_t capacity, size_t *output_frames)
+    double *out, size_t capacity, size_t *output_frames)
 {
   static const uint8_t cmap[8][8] = {{0}, {0, 1}, {0, 2, 1}, {0, 1, 2, 3}, {0, 2, 1, 3, 4}, {0, 2, 1, 4, 5, 3}, {0, 2, 1, 5, 6, 4, 3}, {0, 2, 1, 6, 7, 4, 5, 3}};
   cats_vorbis__reader r;
@@ -2510,7 +2513,7 @@ static inline int cats_vorbis_decode_packet(cats_vorbis_decoder *d, const uint8_
       double v = 0;
       if (j < d->prev_n / 2)v = d->prev[(size_t)c * (d->prev_n / 2) + j];
       if (ix >= 0 && ix < (int)n)v += d->time[(size_t)c * n + (unsigned)ix];
-      out[(size_t)j * ch + cmap[ch - 1][c]] = (float)v;
+      out[(size_t)j * ch + cmap[ch - 1][c]] = (double)v;
     }
   for (c = 0; c < ch; c++)memcpy(d->prev + (size_t)c * bins, d->time + (size_t)c * n + bins, (size_t)bins * sizeof(double));
   d->prev_n = n;
@@ -2563,13 +2566,13 @@ static int cats_vorbis__valid_comment(const uint8_t *p, size_t n)
 }
 /* max_frames bounds per-channel returned PCM, zero means 16M frames.
  * Outputs untouched on error. PCM ownership passes to caller on success. */
-static inline int cats_vorbis_decode_ogg(const uint8_t *data, size_t bytes, size_t max_frames,
-    float **out, size_t *scalar_samples, cats_vorbis_decode_info *info)
+static inline int cats_vorbis_decode_ogg_f64(const uint8_t *data, size_t bytes, size_t max_frames,
+    double **out, size_t *scalar_samples, cats_vorbis_decode_info *info)
 {
   cats_vorbis__buffer pkt = {NULL, 0, 0, 0}, pcm = {NULL, 0, 0, 0};
   cats_vorbis_decoder *d = NULL;
   uint8_t id[30];
-  float *tmp = NULL;
+  double *tmp = NULL;
   size_t at = 0, headers = 0, pages = 0, frames = 0, limit = 0;
   uint32_t serial = 0, seq = 0;
   unsigned pending = 0, eos = 0, have_granule = 0, ch = 0;
@@ -2615,20 +2618,20 @@ static inline int cats_vorbis_decode_ogg(const uint8_t *data, size_t bytes, size
         } else {
           if (cats_vorbis_decoder_init(id, 30, pkt.p, pkt.n, &d))goto done;
           ch = d->info.channels;
-          if (max_frames > SIZE_MAX / (ch * sizeof(float)))goto done;
-          limit = max_frames * ch * sizeof(float);
-          tmp = (float*)malloc((size_t)d->info.long_block / 2 * ch * sizeof(float));
+          if (max_frames > SIZE_MAX / (ch * sizeof(double)))goto done;
+          limit = max_frames * ch * sizeof(double);
+          tmp = (double*)malloc((size_t)d->info.long_block / 2 * ch * sizeof(double));
           if (!tmp)goto done;
         }
         headers++;
       } else {
         size_t got = 0, add;
         if (cats_vorbis_decode_packet(d, pkt.p, pkt.n, tmp, (size_t)d->info.long_block / 2 * ch, &got))goto done;
-        add = got * ch * sizeof(float);
+        add = got * ch * sizeof(double);
         /* permit one page of padding above the requested output cap,
          * but never unbounded allocation. Trim before commit below. */
         if (pcm.n > limit || add > limit - pcm.n) {
-          size_t slack = (size_t)d->info.long_block / 2 * ch * sizeof(float);
+          size_t slack = (size_t)d->info.long_block / 2 * ch * sizeof(double);
           if (!(flags & 4) || limit > SIZE_MAX - slack || pcm.n > limit + slack || add > limit + slack - pcm.n)goto done;
         }
         cats_vorbis__append(&pcm, tmp, add);
@@ -2644,10 +2647,10 @@ static inline int cats_vorbis_decode_ogg(const uint8_t *data, size_t bytes, size
         size_t trim = frames - (size_t)gran;
         if (flags & 4) {
           if (gran < old_frames)goto done;
-          pcm.n = (size_t)gran * ch * sizeof(float);
+          pcm.n = (size_t)gran * ch * sizeof(double);
         } else if (!have_granule) {
-          memmove(pcm.p, pcm.p + trim * ch * sizeof(float), (size_t)gran * ch * sizeof(float));
-          pcm.n = (size_t)gran * ch * sizeof(float);
+          memmove(pcm.p, pcm.p + trim * ch * sizeof(double), (size_t)gran * ch * sizeof(double));
+          pcm.n = (size_t)gran * ch * sizeof(double);
         } else goto done;
         frames = (size_t)gran;
       }
@@ -2663,12 +2666,12 @@ static inline int cats_vorbis_decode_ogg(const uint8_t *data, size_t bytes, size
   }
   if (!eos || headers != 3 || pending || !d)goto done;
   if (!pcm.p) {
-    pcm.p = (uint8_t*)malloc(sizeof(float));
+    pcm.p = (uint8_t*)malloc(sizeof(double));
     if (!pcm.p)goto done;
   }
   d->info.frames = frames;
   d->info.pages = pages;
-  *out = (float*)pcm.p;
+  *out = (double*)pcm.p;
   *scalar_samples = frames * ch;
   if (info) * info = d->info;
   pcm.p = NULL;
@@ -2862,6 +2865,26 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 #ifndef CATS_VORBIS_API_V1
 #define CATS_VORBIS_API_V1
 
+/* float32 flavour: rounded from the double result */
+static inline int cats_vorbis_decode_ogg(const uint8_t *data, size_t bytes, size_t max_frames,
+    float **out, size_t *scalar_samples, cats_vorbis_decode_info *info)
+{
+  double *d = NULL;
+  size_t n = 0;
+  if (!out || !scalar_samples)return -1;
+  if (cats_vorbis_decode_ogg_f64(data, bytes, max_frames, &d, &n, info))return -1;
+  float *f = (float*)malloc(n * sizeof(float) + sizeof(float));
+  if (!f) {
+    free(d);
+    return -1;
+  }
+  for (size_t i = 0; i < n; i++)f[i] = (float)d[i];
+  free(d);
+  *out = f;
+  *scalar_samples = n;
+  return 0;
+}
+
 static inline int cats_vorbis_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
   cats_vorbis_decode_info info;
@@ -2876,24 +2899,391 @@ static inline int cats_vorbis_audio_decode(const uint8_t *src, size_t n, cats_au
       !cats_vorbis__sig(src + 27 + src[26], n - 27 - src[26], 1)) {
     return CATS_ERR_FORMAT;
   }
-  if (cats_vorbis_decode_ogg(src, n, 0, &pcm, &count, &info)) {
+  /* default cap is 16M frames (~6 min): allow long files (limit ~ 1G frames) */
+  if (cats_vorbis_decode_ogg(src, n, (size_t)1 << 30, &pcm, &count, &info)) {
     return CATS_ERR_DECODE;
   }
-  out->pcm = (int32_t *)malloc((count ? count : 1) * sizeof *out->pcm);
-  if (!out->pcm) {
-    free(pcm);
-    return CATS_ERR_NOMEM;
+  /* double and int32 are the same size: convert in place, no second buffer */
+  out->pcm = (int32_t *)pcm;
+  if (!count) {
+    out->pcm = (int32_t *)realloc(pcm, sizeof(int32_t));
+    if (!out->pcm) {
+      free(pcm);
+      return CATS_ERR_NOMEM;
+    }
   }
   for (i = 0; i < count; i++) {
     double v = pcm[i] * 32768.0;
     out->pcm[i] = (int32_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : floor(v + 0.5));
   }
-  free(pcm);
   out->frames = count / info.channels;
   out->channels = info.channels;
   out->sample_rate = info.sample_rate;
   out->bits = 16;
   return CATS_OK;
+}
+
+/* ---- Streaming decode of Ogg Vorbis: read what you need, seek anywhere ----
+ *   cats_vorbis_stream *s = cats_vorbis_stream_open(data, size, &info);   // borrows data; bits = 24
+ *   n = cats_vorbis_stream_read(s, 4096, buf);  cats_vorbis_stream_seek(s, frame);  cats_vorbis_stream_close(s);
+ * Output equals cats_vorbis_decode_ogg (double) scaled to 24 bit.  The pages are indexed once at open
+ * (granule positions, no decoding); a seek re-primes the overlap from the page before the target. */
+typedef struct cats_vorbis_stream {
+  const uint8_t *src;
+  size_t n, npages, pcap, hdr_page, hdr_skip, next_page, prime_page;
+  size_t *poff;                 /* page start */
+  uint64_t *geff;               /* granule position at the end of the page (carried over -1) */
+  uint8_t *pflag;               /* page header flags */
+  cats_vorbis_decoder *d;
+  cats_vorbis__buffer pkt;
+  unsigned ch, rate;
+  uint64_t total, pos, wpos, next_pos, goff;   /* goff: granule leads the decoded frame count by this much */
+  double *tmp, *win;
+  size_t winframes, wincap, tmpcap;
+  int first_out;                /* next page decoded is the first one that yields audio */
+} cats_vorbis_stream;
+static inline void cats_vorbis_stream_close(cats_vorbis_stream *s)
+{
+  if (s) {
+    free(s->poff);
+    free(s->geff);
+    free(s->pflag);
+    free(s->tmp);
+    free(s->win);
+    free(s->pkt.p);
+    cats_vorbis_decoder_free(s->d);
+    free(s);
+  }
+}
+/* decode the audio packets of page k (continuing s->pkt); appends raw double frames to *out (grown), returns frames */
+static inline int cats_vorbis__stream_page(cats_vorbis_stream *s, size_t k, double **out, size_t *cap, size_t *frames)
+{
+  const uint8_t *p = s->src + s->poff[k];
+  unsigned seg = p[26], i, skip = k == s->hdr_page ? (unsigned)s->hdr_skip : 0, done = 0;
+  size_t cur = 27 + seg, got_total = 0;
+  if (k == s->hdr_page)
+    s->pkt.n = 0;
+  for (i = 0; i < seg; i++) {
+    unsigned lace = p[27 + i];
+    cats_vorbis__append(&s->pkt, p + cur, lace);
+    cur += lace;
+    if (s->pkt.bad || s->pkt.n > 16u * 1024 * 1024)
+      return -1;
+    if (lace == 255)
+      continue;
+    if (done++ < skip) {
+      s->pkt.n = 0;
+      continue;
+    }
+    {
+      size_t got = 0;
+      if (s->pkt.n && cats_vorbis_decode_packet(s->d, s->pkt.p, s->pkt.n, s->tmp, s->tmpcap, &got))
+        return -1;
+      if ((got_total + got) * s->ch > *cap) {
+        size_t nc = (got_total + got) * s->ch * 2 + 8192;
+        double *t = (double *)realloc(*out, nc * sizeof(double));
+        if (!t)
+          return -1;
+        *out = t;
+        *cap = nc;
+      }
+      memcpy(*out + got_total * s->ch, s->tmp, got * s->ch * sizeof(double));
+      got_total += got;
+    }
+    s->pkt.n = 0;
+  }
+  *frames = got_total;
+  return 0;
+}
+static inline cats_vorbis_stream *cats_vorbis_stream_open(const uint8_t *data, size_t bytes, cats_audio *info)
+{
+  cats_vorbis_stream *s;
+  cats_vorbis__buffer pkt = {NULL, 0, 0, 0};
+  uint8_t id[30];
+  size_t at = 0, headers = 0, np = 0;
+  unsigned pending = 0;
+  uint64_t lastg = 0;
+  if (!data || bytes < 64 || memcmp(data, "OggS", 4))
+    return NULL;
+  s = (cats_vorbis_stream *)calloc(1, sizeof *s);
+  if (!s)
+    return NULL;
+  s->src = data;
+  s->n = bytes;
+  while (at + 27 <= bytes) {
+    const uint8_t *p = data + at;
+    unsigned seg, i, cplt = 0;
+    size_t body = 0, head, cur;
+    uint64_t gran;
+    if (memcmp(p, "OggS", 4) || p[4])
+      break;
+    seg = p[26];
+    head = 27 + seg;
+    if (head > bytes - at)
+      break;
+    for (i = 0; i < seg; i++)
+      body += p[27 + i];
+    if (body > bytes - at - head)
+      break;
+    if (np == s->pcap) {
+      size_t nc = s->pcap ? s->pcap * 2 : 1024;
+      size_t *a = (size_t *)realloc(s->poff, nc * sizeof *a);
+      uint64_t *b;
+      uint8_t *c;
+      if (!a)
+        goto fail;
+      s->poff = a;
+      b = (uint64_t *)realloc(s->geff, nc * sizeof *b);
+      if (!b)
+        goto fail;
+      s->geff = b;
+      c = (uint8_t *)realloc(s->pflag, nc);
+      if (!c)
+        goto fail;
+      s->pflag = c;
+      s->pcap = nc;
+    }
+    gran = cats_vorbis__le(p + 6, 8);
+    if (gran != UINT64_MAX)
+      lastg = gran;
+    s->poff[np] = at;
+    s->geff[np] = lastg;
+    s->pflag[np] = p[5];
+    cur = head;
+    for (i = 0; i < seg; i++) {
+      unsigned lace = p[27 + i];
+      if (headers < 3) {
+        cats_vorbis__append(&pkt, p + cur, lace);
+        if (pkt.bad || pkt.n > 16u * 1024 * 1024)
+          goto fail;
+      }
+      cur += lace;
+      pending = lace == 255;
+      if (pending)
+        continue;
+      cplt++;
+      if (headers < 3) {
+        if (headers == 0) {
+          if (pkt.n < 30 || !cats_vorbis__sig(pkt.p, pkt.n, 1))
+            goto fail;
+          memcpy(id, pkt.p, 30);
+        } else if (headers == 2) {
+          if (cats_vorbis_decoder_init(id, 30, pkt.p, pkt.n, &s->d))
+            goto fail;
+          s->hdr_page = np;
+          s->hdr_skip = cplt;      /* packets of that page that are still headers */
+        }
+        headers++;
+        pkt.n = 0;
+      }
+    }
+    np++;
+    at += head + body;
+    (void)pending;
+  }
+  free(pkt.p);
+  pkt.p = NULL;
+  if (headers < 3 || !s->d || np < 2)
+    goto fail;
+  s->npages = np;
+  s->ch = s->d->info.channels;
+  s->rate = s->d->info.sample_rate;
+  s->total = s->geff[np - 1];
+  s->tmpcap = (size_t)s->d->info.long_block / 2 * s->ch;
+  s->tmp = (double *)malloc(s->tmpcap * sizeof(double));
+  if (!s->tmp || !s->total || s->ch < 1 || s->ch > 8)
+    goto fail;
+  s->next_page = s->hdr_page;
+  s->first_out = 1;
+  /* some encoders' granules lead the decoded frame count: measure it on the first audio page */
+  s->goff = 0;
+  {
+    size_t k, r = 0;
+    double *raw = NULL, cap0 = 0;
+    size_t cap = 0;
+    (void)cap0;
+    for (k = s->hdr_page; k + 1 < s->npages && !r; k++)
+      if (cats_vorbis__stream_page(s, k, &raw, &cap, &r)) {
+        free(raw);
+        goto fail;
+      }
+    free(raw);
+    if (r && k - 1 + 1 < s->npages && s->geff[k - 1] > r)
+      s->goff = s->geff[k - 1] - r;
+    cats_vorbis_decoder_reset(s->d);
+    s->pkt.n = 0;
+  }
+  if (s->total <= s->goff)
+    goto fail;
+  if (info) {
+    memset(info, 0, sizeof *info);
+    info->frames = (size_t)s->total;
+    info->channels = s->ch;
+    info->sample_rate = s->rate;
+    info->bits = CATS_VORBIS_PCM_BITS;
+  }
+  return s;
+fail:
+  free(pkt.p);
+  cats_vorbis_stream_close(s);
+  return NULL;
+}
+/* stream position at the end of page k (the last page ends at the stream's total) */
+static inline uint64_t cats_vorbis__stream_end(const cats_vorbis_stream *s, size_t k)
+{
+  if (k + 1 >= s->npages)
+    return s->total;
+  return s->geff[k] > s->goff ? s->geff[k] - s->goff : 0;
+}
+/* decode page s->next_page into the window; place it on the stream timeline */
+static inline int cats_vorbis__stream_fill(cats_vorbis_stream *s)
+{
+  double *raw = NULL;
+  size_t cap = 0, r = 0, k = s->next_page, lo = 0, keep;
+  uint64_t end, start = s->next_pos;
+  if (k >= s->npages)
+    return -1;
+  if (cats_vorbis__stream_page(s, k, &raw, &cap, &r)) {
+    free(raw);
+    return -1;
+  }
+  end = cats_vorbis__stream_end(s, k);
+  if (s->first_out && r) {
+    /* first audio: the granule counts from the first sample, extra priming output is dropped */
+    start = 0;
+    lo = r > end ? (size_t)(r - end) : 0;
+    s->first_out = 0;
+  }
+  keep = end > start ? (size_t)(end - start) : 0;
+  if (keep > s->wincap) {
+    double *t = (double *)realloc(s->win, keep * s->ch * sizeof(double));
+    if (!t) {
+      free(raw);
+      return -1;
+    }
+    s->win = t;
+    s->wincap = keep;
+  }
+  {
+    size_t have = r > lo ? r - lo : 0;
+    if (have > keep)
+      have = keep;
+    if (keep)
+      memcpy(s->win, raw + lo * s->ch, have * s->ch * sizeof(double));
+    if (have < keep)
+      memset(s->win + have * s->ch, 0, (keep - have) * s->ch * sizeof(double));
+  }
+  s->wpos = start;
+  s->winframes = keep;
+  s->next_pos = start + keep;
+  s->next_page = k + 1;
+  free(raw);
+  return 0;
+}
+static inline int cats_vorbis_stream_seek(cats_vorbis_stream *s, uint64_t frame)
+{
+  size_t lo, hi, j, st;
+  if (!s)
+    return CATS_ERR_ARG;
+  s->pos = frame > s->total ? s->total : frame;
+  if (s->pos >= s->wpos && s->pos < s->wpos + s->winframes)
+    return CATS_OK;
+  if (s->pos == s->next_pos && s->next_page < s->npages)
+    return CATS_OK;              /* sequential */
+  /* first page whose end position is beyond the target */
+  lo = s->hdr_page;
+  hi = s->npages - 1;
+  while (lo < hi) {
+    size_t m = lo + (hi - lo) / 2;
+    if (cats_vorbis__stream_end(s, m) > s->pos)
+      hi = m;
+    else
+      lo = m + 1;
+  }
+  j = lo;
+  st = j > s->hdr_page ? j - 1 : s->hdr_page;   /* one page of priming */
+  while (st > s->hdr_page && (s->pflag[st] & 1))
+    st--;                                       /* start on a page that begins a packet */
+  cats_vorbis_decoder_reset(s->d);
+  s->pkt.n = 0;
+  s->winframes = 0;
+  s->next_page = st;
+  s->first_out = st == s->hdr_page;
+  s->next_pos = s->first_out ? 0 : cats_vorbis__stream_end(s, st - 1);
+  while (s->next_page < j) {                    /* priming pages: decoded, then discarded */
+    if (cats_vorbis__stream_fill(s))
+      return CATS_ERR_DECODE;
+    if (s->next_page == st + 1 && j > st)
+      s->next_pos = cats_vorbis__stream_end(s, st);   /* output of the priming page is not on the timeline */
+  }
+  s->winframes = 0;
+  s->next_pos = j > s->hdr_page ? cats_vorbis__stream_end(s, j - 1) : 0;
+  return CATS_OK;
+}
+static inline uint64_t cats_vorbis_stream_tell(const cats_vorbis_stream *s) { return s ? s->pos : 0; }
+/* Returns frames written (< `frames` only at the end or on damaged data); out is interleaved int32, 24 bit. */
+/* Read `frames` interleaved double frames (nominal +-1.0, the decoder's own precision); fewer at the end. */
+static inline size_t cats_vorbis_stream_read_f64(cats_vorbis_stream *s, size_t frames, double *out)
+{
+  size_t done = 0;
+  const unsigned ch = s ? s->ch : 0;
+  while (s && done < frames && s->pos < s->total) {
+    if (!(s->pos >= s->wpos && s->pos < s->wpos + s->winframes)) {
+      if (s->pos != s->next_pos && cats_vorbis_stream_seek(s, s->pos))
+        break;
+      while (!(s->pos >= s->wpos && s->pos < s->wpos + s->winframes)) {
+        if (s->next_page >= s->npages || cats_vorbis__stream_fill(s))
+          return done;
+        if (s->wpos > s->pos)
+          return done;
+      }
+    }
+    {
+      size_t off = (size_t)(s->pos - s->wpos), take = s->winframes - off, i;
+      if (take > frames - done)
+        take = frames - done;
+      for (i = 0; i < take * ch; i++)
+        out[done * ch + i] = s->win[off * ch + i];
+      done += take;
+      s->pos += take;
+    }
+  }
+  return done;
+}
+/* int32 flavour: CATS_VORBIS_PCM_BITS significant bits (24, or 32 = full-scale int32), rounded and clipped */
+static inline size_t cats_vorbis_stream_read(cats_vorbis_stream *s, size_t frames, int32_t *out)
+{
+  double t[4096];
+  const unsigned ch = s ? s->ch : 0;
+  const double sc = ldexp(1.0, CATS_VORBIS_PCM_BITS - 1);
+  size_t done = 0, per = ch ? sizeof t / sizeof *t / ch : 0;
+  while (ch && done < frames) {
+    size_t n = frames - done < per ? frames - done : per, g = cats_vorbis_stream_read_f64(s, n, t);
+    for (size_t i = 0; i < g * ch; i++) {
+      double v = floor(t[i] * sc + 0.5);
+      out[done * ch + i] = (int32_t)(v >= sc - 1.0 ? sc - 1.0 : v < -sc ? -sc : v);
+    }
+    done += g;
+    if (g < n) break;
+  }
+  return done;
+}
+/* int64 flavour: full-scale int64 */
+static inline size_t cats_vorbis_stream_read_i64(cats_vorbis_stream *s, size_t frames, int64_t *out)
+{
+  double t[4096];
+  const unsigned ch = s ? s->ch : 0;
+  size_t done = 0, per = ch ? sizeof t / sizeof *t / ch : 0;
+  while (ch && done < frames) {
+    size_t n = frames - done < per ? frames - done : per, g = cats_vorbis_stream_read_f64(s, n, t);
+    for (size_t i = 0; i < g * ch; i++) {
+      double v = t[i] * 9223372036854775808.0;
+      out[done * ch + i] = v >= 9223372036854775807.0 ? INT64_MAX : v <= -9223372036854775808.0 ? INT64_MIN : (int64_t)floor(v + 0.5);
+    }
+    done += g;
+    if (g < n) break;
+  }
+  return done;
 }
 
 /* Ogg Vorbis. opt->quality 0-10 (default 5). */
@@ -2938,7 +3328,7 @@ typedef struct {
   cats_vorbis_decoder *d;
   cats_mkva__pkt *pk;
   size_t count, cap, next;
-  float *buf;                   /* decoded output of the current packet */
+  double *buf;                  /* decoded output of the current packet */
   size_t bn, bo, skip;
   /* open-time state */
   int64_t track, cur_num;
@@ -3049,7 +3439,7 @@ static inline int cats_mkva__finish(cats_mkva *a, const uint8_t *id, size_t nid,
     }
     a->length = total;
   }
-  a->buf = (float *)malloc((size_t)a->d->info.long_block / 2 * a->ch * sizeof(float));
+  a->buf = (double *)malloc((size_t)a->d->info.long_block / 2 * a->ch * sizeof(double));
   return !a->buf || !a->length ? -1 : 0;
 }
 
@@ -3099,12 +3489,10 @@ static inline int cats_mkva__ogg_add(cats_mkva *a, const uint8_t *p, size_t n, i
   return 0;
 }
 
-static inline cats_mkva *cats_mkva_open_ogg(const uint8_t *src, size_t n)
+/* the Vorbis logical stream with the given serial number inside a (multiplexed) Ogg file */
+static inline cats_mkva *cats_mkva_open_ogg_serial(const uint8_t *src, size_t n, uint32_t serial)
 {
-  if (!src || n < 64 || memcmp(src, "OggS", 4) || src[26] < 1 || 27 + (size_t)src[26] + 7 > n) return NULL;
-  const uint8_t *first = src + 27 + src[26];
-  if (first[0] != 1 || memcmp(first + 1, "vorbis", 6)) return NULL;
-  uint32_t serial = (uint32_t)src[14] | (uint32_t)src[15] << 8 | (uint32_t)src[16] << 16 | (uint32_t)src[17] << 24;
+  if (!src || n < 64 || memcmp(src, "OggS", 4)) return NULL;
   cats_mkva *a = (cats_mkva *)calloc(1, sizeof *a);
   if (!a) return NULL;
   size_t at = 0;
@@ -3173,6 +3561,15 @@ fail:
   return NULL;
 }
 
+static inline cats_mkva *cats_mkva_open_ogg(const uint8_t *src, size_t n)
+{
+  if (!src || n < 64 || memcmp(src, "OggS", 4) || src[26] < 1 || 27 + (size_t)src[26] + 7 > n) return NULL;
+  const uint8_t *first = src + 27 + src[26];
+  if (first[0] != 1 || memcmp(first + 1, "vorbis", 6)) return NULL;
+  uint32_t serial = (uint32_t)src[14] | (uint32_t)src[15] << 8 | (uint32_t)src[16] << 16 | (uint32_t)src[17] << 24;
+  return cats_mkva_open_ogg_serial(src, n, serial);
+}
+
 static inline void cats_mkva_seek(cats_mkva *a, uint64_t frame)
 {
   size_t lo = 0, hi = a->count;
@@ -3189,7 +3586,8 @@ static inline void cats_mkva_seek(cats_mkva *a, uint64_t frame)
   a->skip = (size_t)(frame - a->pk[lo].start);
 }
 
-static inline size_t cats_mkva_read(cats_mkva *a, float *out, size_t frames)
+/* double output (nominal +-1.0, the decoder's own precision) */
+static inline size_t cats_mkva_read_f64(cats_mkva *a, double *out, size_t frames)
 {
   size_t done = 0, cap = (size_t)a->d->info.long_block / 2 * a->ch;
   while (done < frames) {
@@ -3204,9 +3602,22 @@ static inline size_t cats_mkva_read(cats_mkva *a, float *out, size_t frames)
       continue;
     }
     size_t c = a->bn - a->bo < frames - done ? a->bn - a->bo : frames - done;
-    memcpy(out + done * a->ch, a->buf + a->bo * a->ch, c * a->ch * sizeof(float));
+    memcpy(out + done * a->ch, a->buf + a->bo * a->ch, c * a->ch * sizeof(double));
     a->bo += c;
     done += c;
+  }
+  return done;
+}
+/* float32 flavour: rounded from the double result */
+static inline size_t cats_mkva_read(cats_mkva *a, float *out, size_t frames)
+{
+  double t[4096];
+  size_t done = 0, per = sizeof t / sizeof *t / (a->ch ? a->ch : 1u);
+  while (done < frames) {
+    size_t n = frames - done < per ? frames - done : per, g = cats_mkva_read_f64(a, t, n);
+    for (size_t i = 0; i < g * a->ch; i++)out[done * a->ch + i] = (float)t[i];
+    done += g;
+    if (g < n) break;
   }
   return done;
 }

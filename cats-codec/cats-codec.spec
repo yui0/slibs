@@ -111,6 +111,12 @@ Obsoletes:      libaom < 3.13.3-100
 Provides:       lame-libs = 3.100-100
 Provides:       lame-libs%{?_isa} = 3.100-100
 Obsoletes:      lame-libs < 3.100-100
+Provides:       libvisual = 0.4.2-100
+Provides:       libvisual%{?_isa} = 0.4.2-100
+Obsoletes:      libvisual < 0.4.2-100
+Provides:       libtheora = 1.1.1-100
+Provides:       libtheora%{?_isa} = 1.1.1-100
+Obsoletes:      libtheora < 1.1.1-100
 Provides:       mpg123-libs = 1.32.10-100
 Provides:       mpg123-libs%{?_isa} = 1.32.10-100
 Obsoletes:      mpg123-libs < 1.32.10-100
@@ -191,6 +197,10 @@ Provides:       libaom-devel = 3.13.3-100
 Obsoletes:      libaom-devel < 3.13.3-100
 Provides:       lame-devel = 3.100-100
 Obsoletes:      lame-devel < 3.100-100
+Provides:       libvisual-devel = 0.4.2-100
+Obsoletes:      libvisual-devel < 0.4.2-100
+Provides:       libtheora-devel = 1.1.1-100
+Obsoletes:      libtheora-devel < 1.1.1-100
 Provides:       mpg123-devel = 1.32.10-100
 Obsoletes:      mpg123-devel < 1.32.10-100
 Provides:       libpng12-devel = 1.2.57-100
@@ -272,7 +282,7 @@ install -pm0644 include/*.h %{buildroot}%{_includedir}/%{name}/
 %{__make} -C libs install %{libs_flags} BINDIR="%{_bindir}" DESTDIR="%{buildroot}" \
   FLAC_INSTALL_LIBDIR="%{_libdir}" OGG_INSTALL_LIBDIR="%{_libdir}" LAME_INSTALL_LIBDIR="%{_libdir}" \
   OPENH264_INSTALL_LIBDIR="%{_libdir}" \
-  OPUS_INSTALL_LIBDIR="%{_libdir}" MPG123_INSTALL_LIBDIR="%{_libdir}" GIFLIB_INSTALL_LIBDIR="%{_libdir}" WEBP_INSTALL_LIBDIR="%{_libdir}" VPX_INSTALL_LIBDIR="%{_libdir}" DAV1D_INSTALL_LIBDIR="%{_libdir}" AOM_INSTALL_LIBDIR="%{_libdir}" JXL_INSTALL_LIBDIR="%{_libdir}" \
+  OPUS_INSTALL_LIBDIR="%{_libdir}" THEORADEC_INSTALL_LIBDIR="%{_libdir}" MPG123_INSTALL_LIBDIR="%{_libdir}" GIFLIB_INSTALL_LIBDIR="%{_libdir}" WEBP_INSTALL_LIBDIR="%{_libdir}" VPX_INSTALL_LIBDIR="%{_libdir}" DAV1D_INSTALL_LIBDIR="%{_libdir}" AOM_INSTALL_LIBDIR="%{_libdir}" JXL_INSTALL_LIBDIR="%{_libdir}" \
   PNG12_INSTALL_LIBDIR="%{_libdir}" SNDFILE_INSTALL_LIBDIR="%{_libdir}" FDK_INSTALL_LIBDIR="%{_libdir}"
 
 cd %{buildroot}%{_libdir}
@@ -297,7 +307,7 @@ install -pm0644 libs/gir/GdkPixbuf-2.0.gir %{buildroot}%{_datadir}/gir-1.0/
 # Headers of the replaced libraries in their conventional locations.
 cd libs/include
 install -d %{buildroot}%{_includedir}/gdk-pixbuf-2.0
-cp -a FLAC FLAC++ ogg opus lame fdk-aac libpng12 %{buildroot}%{_includedir}/
+cp -a libvisual-0.4 FLAC FLAC++ ogg theora opus lame fdk-aac libpng12 %{buildroot}%{_includedir}/
 install -pm0644 mpg123.h sndfile.h gif_lib.h %{buildroot}%{_includedir}/
 cp -a gdk-pixbuf %{buildroot}%{_includedir}/gdk-pixbuf-2.0/
 cp -a webp vpx %{buildroot}%{_includedir}/
@@ -308,7 +318,7 @@ cd ../..
 %if %{with openh264}
 sed -e 's|@PREFIX@|%{_prefix}|; s|@LIBDIR@|%{_libdir}|; s|@INCLUDEDIR@|%{_includedir}|' libs/pkgconfig/openh264.pc.in > %{buildroot}%{_libdir}/pkgconfig/openh264.pc
 %endif
-for n in flac flac++ ogg opus libmpg123 sndfile fdk-aac libpng12 gdk-pixbuf-2.0 libwebp libwebpdecoder libwebpdemux libwebpmux libsharpyuv vpx; do
+for n in flac flac++ ogg opus libvisual-0.4 theora theoradec theoraenc libmpg123 sndfile fdk-aac libpng12 gdk-pixbuf-2.0 libwebp libwebpdecoder libwebpdemux libwebpmux libsharpyuv vpx; do
   sed -e 's|@PREFIX@|%{_prefix}|; s|@LIBDIR@|%{_libdir}|; s|@INCLUDEDIR@|%{_includedir}|' libs/pkgconfig/$n.pc.in > %{buildroot}%{_libdir}/pkgconfig/$n.pc
 done
 
@@ -382,6 +392,10 @@ install -pm0644 libs/openjph-config-version.cmake %{buildroot}%{_libdir}/cmake/o
 %{_libdir}/libjxl_cms.so.0.11
 %{_libdir}/libmp3lame.so.0
 %{_libdir}/libmpg123.so.0
+%{_libdir}/libtheora.so.0
+%{_libdir}/libvisual-0.4.so.0
+%{_libdir}/libtheoradec.so.1
+%{_libdir}/libtheoraenc.so.1
 %{_libdir}/libopus.so.0
 %{_libdir}/libpng12.so.0
 %{_libdir}/libsndfile.so.1
@@ -415,6 +429,8 @@ install -pm0644 libs/openjph-config-version.cmake %{buildroot}%{_libdir}/cmake/o
 %{_includedir}/FLAC/
 %{_includedir}/FLAC++/
 %{_includedir}/ogg/
+%{_includedir}/theora/
+%{_includedir}/libvisual-0.4/
 %{_includedir}/opus/
 %{_includedir}/lame/
 %{_includedir}/fdk-aac/
@@ -454,6 +470,10 @@ install -pm0644 libs/openjph-config-version.cmake %{buildroot}%{_libdir}/cmake/o
 %{_libdir}/libjxl_threads.so
 %{_libdir}/libmp3lame.so
 %{_libdir}/libmpg123.so
+%{_libdir}/libtheora.so
+%{_libdir}/libvisual-0.4.so
+%{_libdir}/libtheoradec.so
+%{_libdir}/libtheoraenc.so
 %{_libdir}/libopus.so
 %{_libdir}/libpng12.so
 %{_libdir}/libsndfile.so
@@ -470,6 +490,13 @@ install -pm0644 libs/openjph-config-version.cmake %{buildroot}%{_libdir}/cmake/o
 %{_libdir}/cats-gstreamer/libgstreamer-1.0.so
 
 %changelog
+* Sun Dec 13 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261213-b1
+- Add cats_theoradec.h (bit-exact Theora I decoder) and cats_theoraenc.h (keyframe and motion compensated encoder).
+- Add an independent libvisual-0.4 compatible library (all 633 public visual_* entry points: VisBin/VisMorph/VisInput/VisTransform/VisUI/VisParam/VisConfig/containers/video ops, dlopen plugin registry for actor/input/morph/transform, built-in cats_* plugins) replacing libvisual.
+- Replace the distribution package libtheora (libtheoradec.so.1, libtheoraenc.so.1, libtheora.so.0 and their -devel files) inside this single package.
+- Add cats_dsd.h (DSF/DFF) and cats_visual.h (audio visualiser).
+- Faster FLAC encode/decode, new psychoacoustic MP3 encoder (higher quality at the same bitrate, about twice as fast), faster WMA encode.
+
 * Sat Dec 12 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261212-b1
 - Add HEVC P/B picture decoding and streaming (cats_hevcs.h: mp4, Matroska, MPEG-TS, Annex B) and use it in lmplayer.
 - Add libdav1d.so.7 (dav1d 1.5.3 API, output identical to dav1d) and libaom.so.3 (libaom 3.13 decoder API; encoder entry points report unsupported) replacements, built by default (`--without dav1d`, `--without aom` to skip).

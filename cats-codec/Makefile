@@ -73,13 +73,15 @@ build/%: examples/%.c $(wildcard include/*.h)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $< -lm -o $@
 
-test: build/api_test build/video_test build/avc_test build/avif_test build/heic_test build/raw_test build/all_headers build/cats-ffmpeg build/cats-ffprobe
+test: build/api_test build/video_test build/avc_test build/avif_test build/heic_test build/raw_test build/dsd_test build/visual_test build/all_headers build/cats-ffmpeg build/cats-ffprobe
 	./build/api_test
 	./build/video_test
 	./build/avc_test
 	./build/avif_test tests/fixtures
 	./build/heic_test
 	./build/raw_test
+	./build/dsd_test
+	./build/visual_test
 	./build/cats-ffmpeg -y -i tests/fixtures/hevc-intra.hevc build/hevc.ppm
 	./build/cats-ffmpeg -y -i tests/fixtures/heic-still.heic build/heic.ppm
 	cmp build/hevc.ppm build/heic.ppm

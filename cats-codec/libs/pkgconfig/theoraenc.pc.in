@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: theoraenc
+Description: theoraenc compatibility library (CATS)
+Version: 1.1.1
+Requires.private: ogg
+Libs: -L${libdir} -ltheoraenc
+Cflags: -I${includedir}

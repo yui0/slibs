@@ -40,6 +40,8 @@
 #include "libcats/codec.h"
 #include "cats_aac.h"  /* cats_m4s_audio: streaming m4a/mp4 AAC */
 #include "cats_avc.h"  /* cats_m4s_video: streaming mp4 AVC */
+#include "cats_ogm.h"
+#include "cats_m4vs.h" /* cats_m4vs: streaming mp4 MPEG-4 Part 2 */
 #include "cats_vorbis.h" /* cats_mkva: streaming Vorbis in webm/mkv */
 #include "cats_vpx.h"  /* cats_vpxs: streaming webm/ivf VP8/VP9 */
 #include "cats_av1s.h" /* cats_av1s: streaming mp4/webm/ivf AV1 */
@@ -47,6 +49,9 @@
 #include "cats_mkv.h"  /* Matroska + FLV demux (H.264 + AAC) */
 #include "cats_ts.h"   /* MPEG-2 transport stream demux (H.264 + ADTS AAC) */
 #include "cats_gif.h"  /* animated GIF -> video frames */
+#include "cats_asf.h"
+#include "cats_wmvs.h"
+#include "cats_wmapa.h" /* WMA Professional audio in asf */ /* asf/wmv: WMV3 (Windows Media Video 9) video */
 #include "cats_avi.h"  /* cats_avis: AVI demux + MS-MPEG4 v3 (DivX 3) video, mp3 / ac3 / pcm audio */
 #define XA_WITH_OPUS   /* native CELT/SILK decoder: Ogg Opus streams packet by packet */
 #include "lmstream.h" /* xa_*: incremental wav / flac / mp3 / adts / ogg opus */
@@ -225,6 +230,9 @@ typedef struct {
   cats_av1s *av;                   /* mp4/webm/ivf AV1, alternative to sv */
   cats_hevcs *hv;                  /* HEVC (mp4/mkv/ts/annexb), alternative to sv */
   cats_avis *iv;                   /* avi (MS-MPEG4 v3), alternative to sv */
+  cats_wmvs *wm;                   /* asf/wmv (WMV3), alternative to sv */
+  cats_wmapa *wp;                  /* asf/wma/wmv WMA Pro audio, alternative to sa */
+  cats_m4vs *mv;                   /* mp4 MPEG-4 Part 2 (mp4v), alternative to sv */
   XA *xa;                          /* wav/flac/mp3/adts audio, alternative to sa/wa */
   uint8_t *abuf;                   /* avi: concatenated audio stream that xa reads from */
   const uint8_t *map;
@@ -241,6 +249,7 @@ typedef struct {
   int64_t vidx[VB_N];               /* frame held by each slot, -1 empty */
   int v_have;
   int64_t vreq, vnext;
+  int vjump;                        /* vnext is a keyframe ahead of the UI (decoder was too slow) */
 
   /* ui */
   int e_ctx, ctx_shown, ctx_act[24], ctx_n;
@@ -361,7 +370,7 @@ static void *adec_thread(void *arg)
     pthread_mutex_lock(&p->lock);
     if (dgen != p->sgen) {            /* seek / resync requested */
       dgen = p->sgen;
-      if (p->xa) xa_seek(p->xa, p->ring_w); else if (p->wa) cats_mkva_seek(p->wa, p->ring_w); else cats_m4s_audio_seek(p->sa, p->ring_w);
+      if (p->xa) xa_seek(p->xa, p->ring_w); else if (p->wp) cats_wmapa_seek(p->wp, p->ring_w); else if (p->wa) cats_mkva_seek(p->wa, p->ring_w); else cats_m4s_audio_seek(p->sa, p->ring_w);
       eof = 0;
     }
     uint64_t rpos = p->wpos < 0 ? 0 : (uint64_t)p->wpos;
@@ -373,7 +382,7 @@ static void *adec_thread(void *arg)
       nanosleep(&ts, NULL);
       continue;
     }
-    size_t got = p->xa ? xa_read(p->xa, tmp, 1024) : p->wa ? cats_mkva_read(p->wa, tmp, 1024) : cats_m4s_audio_read(p->sa, tmp, 1024);
+    size_t got = p->xa ? xa_read(p->xa, tmp, 1024) : p->wp ? cats_wmapa_read(p->wp, tmp, 1024) : p->wa ? cats_mkva_read(p->wa, tmp, 1024) : cats_m4s_audio_read(p->sa, tmp, 1024);
     pthread_mutex_lock(&p->lock);
     if (dgen == p->sgen) {
       if (!got) eof = 1;
@@ -395,7 +404,15 @@ static void *vdec_thread(void *arg)
   pthread_mutex_lock(&p->vlock);
   while (p->srun) {
     int64_t req = p->vreq;
-    if (req >= 0 && (p->vnext < req || p->vnext > req + VB_N)) p->vnext = req;   /* late, or seeked back */
+    if (p->vjump && p->vnext <= req + VB_N) p->vjump = 0;
+    if (req >= 0 && p->vnext > req + VB_N && p->vjump && p->vnext <= req + 150) { /* holding at a keyframe we jumped to */ }
+    else if (req >= 0 && (p->vnext < req || p->vnext > req + VB_N)) {                 /* late, or seeked back */
+      int64_t k = -1;
+      p->vjump = 0;
+      if (p->sv && p->vnext < req - VB_N / 2) k = cats_m4s_video_next_key(p->sv, (uint64_t)req + 3);   /* too slow to catch up: resume at the next keyframe */
+      if (k >= 0 && k <= req + 150) { p->vnext = k; p->vjump = 1; }
+      else p->vnext = req;
+    }
     if (req < 0 || p->vnext >= req + VB_N) {                      /* ring full: wait for the UI to advance */
       struct timespec ts;
       clock_gettime(CLOCK_REALTIME, &ts);
@@ -410,7 +427,7 @@ static void *vdec_thread(void *arg)
     uint8_t *dst = p->vb[slot];
     p->vidx[slot] = -1;
     pthread_mutex_unlock(&p->vlock);
-    int rc = p->iv ? cats_avis_get(p->iv, (uint64_t)t, dst) : p->hv ? cats_hevcs_get(p->hv, (uint64_t)t, dst) : p->av ? cats_av1s_get(p->av, (uint64_t)t, dst) : p->wv ? cats_vpxs_get(p->wv, (uint64_t)t, dst) : cats_m4s_video_get(p->sv, (uint64_t)t, dst);
+    int rc = p->wm ? cats_wmvs_get(p->wm, (uint64_t)t, dst) : p->mv ? cats_m4vs_get(p->mv, (uint64_t)t, dst) : p->iv ? cats_avis_get(p->iv, (uint64_t)t, dst) : p->hv ? cats_hevcs_get(p->hv, (uint64_t)t, dst) : p->av ? cats_av1s_get(p->av, (uint64_t)t, dst) : p->wv ? cats_vpxs_get(p->wv, (uint64_t)t, dst) : cats_m4s_video_get(p->sv, (uint64_t)t, dst);
     pthread_mutex_lock(&p->vlock);
     if (!rc) p->vidx[slot] = t;
     p->vnext = t + 1;
@@ -422,7 +439,7 @@ static void *vdec_thread(void *arg)
 static void stream_stop(void)
 {
   Player *p = &P;
-  if (!p->sa && !p->wa && !p->sv && !p->wv && !p->av && !p->hv && !p->iv && !p->xa) return;
+  if (!p->sa && !p->wa && !p->sv && !p->wv && !p->av && !p->hv && !p->iv && !p->wm && !p->wp && !p->mv && !p->xa) return;
   p->srun = 0;
   pthread_cond_broadcast(&p->vcond);
   if (p->athr_on) pthread_join(p->athr, NULL);
@@ -435,9 +452,12 @@ static void stream_stop(void)
   cats_av1s_close(p->av);
   cats_hevcs_close(p->hv);
   cats_avis_close(p->iv);
+  cats_wmvs_close(p->wm);
+  cats_wmapa_close(p->wp);
+  cats_m4vs_close(p->mv);
   xa_close(p->xa);
   free(p->abuf);
-  p->sa = NULL; p->wa = NULL; p->sv = NULL; p->wv = NULL; p->av = NULL; p->hv = NULL; p->iv = NULL; p->xa = NULL; p->abuf = NULL;
+  p->sa = NULL; p->wa = NULL; p->sv = NULL; p->wv = NULL; p->av = NULL; p->hv = NULL; p->iv = NULL; p->wm = NULL; p->wp = NULL; p->mv = NULL; p->xa = NULL; p->abuf = NULL;
   free(p->ring); p->ring = NULL;
   for (int i = 0; i < VB_N; ++i) { free(p->vb[i]); p->vb[i] = NULL; }
   if (p->map) munmap((void *)p->map, p->map_n);
@@ -581,6 +601,9 @@ typedef struct {
   cats_av1s *av;
   cats_hevcs *hs;
   cats_avis *iv;
+  cats_wmvs *wm;
+  cats_wmapa *wp;
+  cats_m4vs *mv;
   uint8_t *abuf;
   XA *xa;
   const uint8_t *map;
@@ -688,6 +711,38 @@ static int stream_probe(Loader *l)
       int af = 0;
       l->abuf = cats_avis_audio(l->iv, &an, &af);   /* (af: 'm' mp3, 'a' ac3, 'w' pcm) */
       if (l->abuf) { l->xa = xa_open(l->abuf, an); if (!l->xa) { free(l->abuf); l->abuf = NULL; } }
+      if (l->iv->ver == 264) {                   /* H.264 in avi: the access units go to the AVC streaming decoder */
+        cats_ts *t = cats_avis_h264(l->iv);
+        l->sv = t ? cats_m4s_video_open_ts(t) : NULL;
+        if (l->sv && l->iv->fps_num && l->iv->fps_den) { l->sv->fps_num = l->iv->fps_num; l->sv->fps_den = l->iv->fps_den; }   /* container rate (VFR as repeated empty chunks) */
+        cats_ts_free(t);
+        cats_avis_close(l->iv);
+        l->iv = NULL;
+        if (!l->sv) { xa_close(l->xa); l->xa = NULL; free(l->abuf); l->abuf = NULL; munmap(m, (size_t)st.st_size); return 0; }
+      }
+      if (l->iv && l->iv->ver == 4) {            /* MPEG-4 Part 2 (DivX / Xvid) in avi */
+        size_t k = l->iv->count;
+        uint32_t *off = (uint32_t *)malloc(k * sizeof *off), *sz = (uint32_t *)malloc(k * sizeof *sz);
+        if (off && sz) {
+          for (size_t i = 0; i < k; i++) { off[i] = l->iv->pk[i].off; sz[i] = l->iv->pk[i].size; }
+          l->mv = cats_m4vs_open_chunks(m, off, sz, k, l->iv->fps_num, l->iv->fps_den);
+        }
+        free(off); free(sz);
+        cats_avis_close(l->iv);
+        l->iv = NULL;
+        if (!l->mv) { xa_close(l->xa); l->xa = NULL; free(l->abuf); l->abuf = NULL; munmap(m, (size_t)st.st_size); return 0; }
+      }
+      madvise(m, (size_t)st.st_size, MADV_NORMAL);
+      l->map = m;
+      l->map_n = (size_t)st.st_size;
+      l->stream = 1;
+      return 1;
+    }
+  }
+  if (st.st_size > 16 && !memcmp(m, cats_asf__g_header, 16)) {      /* asf / wmv */
+    l->wm = cats_wmvs_open(m, (size_t)st.st_size);
+    l->wp = cats_wmapa_open(m, (size_t)st.st_size);
+    if (l->wm || l->wp) {
       madvise(m, (size_t)st.st_size, MADV_NORMAL);
       l->map = m;
       l->map_n = (size_t)st.st_size;
@@ -712,19 +767,30 @@ static int stream_probe(Loader *l)
     if (mk) {                                   /* mkv: AVC video / AAC audio here; VP8/9 and Vorbis below */
       l->sa = cats_m4s_audio_open_mkv(mk);
       l->sv = cats_m4s_video_open_mkv(mk);
+      if (!l->sa && mk->ac3) {                  /* A_AC3: raw stream indexed by xa */
+        size_t an = 0;
+        l->abuf = cats_mkv_ac3(mk, &an);
+        if (l->abuf) { l->xa = xa_open(l->abuf, an); if (!l->xa) { free(l->abuf); l->abuf = NULL; } }
+      }
       cats_mkv_free(mk);
     } else {
       l->sa = cats_m4s_audio_open(m, (size_t)st.st_size);
       l->sv = cats_m4s_video_open(m, (size_t)st.st_size);
+      if (!l->sv) l->mv = cats_m4vs_open(m, (size_t)st.st_size);
     }
   }
-  l->wv = l->sv ? NULL : cats_vpxs_open(m, (size_t)st.st_size);
-  l->av = l->sv || l->wv ? NULL : cats_av1s_open(m, (size_t)st.st_size);
-  l->hs = l->sv || l->wv || l->av ? NULL : cats_hevcs_open(m, (size_t)st.st_size);
-  l->wa = l->sa ? NULL : cats_mkva_open(m, (size_t)st.st_size);
-  if (!l->sa && !l->sv && !l->wv && !l->av && !l->hs && !l->wa) l->wa = cats_mkva_open_ogg(m, (size_t)st.st_size);   /* .ogg Vorbis */
-  l->xa = l->sa || l->sv || l->wv || l->av || l->hs || l->wa ? NULL : xa_open(m, (size_t)st.st_size);
-  if (!l->sa && !l->sv && !l->wv && !l->av && !l->hs && !l->wa && !l->xa) { munmap(m, (size_t)st.st_size); return 0; }
+  l->wv = l->sv || l->mv ? NULL : cats_vpxs_open(m, (size_t)st.st_size);
+  l->av = l->sv || l->mv || l->wv ? NULL : cats_av1s_open(m, (size_t)st.st_size);
+  l->hs = l->sv || l->mv || l->wv || l->av ? NULL : cats_hevcs_open(m, (size_t)st.st_size);
+  l->wa = l->sa || l->xa ? NULL : cats_mkva_open(m, (size_t)st.st_size);
+  if (!l->sa && !l->sv && !l->mv && !l->wv && !l->av && !l->hs && !l->wa) {
+    uint32_t vs;
+    if (st.st_size > 64 && !memcmp(m, "OggS", 4) && !cats_ogm_vorbis_serial(m, (size_t)st.st_size, 0, &vs)) l->wa = cats_mkva_open_ogg_serial(m, (size_t)st.st_size, vs);   /* .ogg / .ogm Vorbis */
+    if (!l->wa) l->wa = cats_mkva_open_ogg(m, (size_t)st.st_size);
+    if (st.st_size > 64 && !memcmp(m, "OggS", 4)) l->mv = cats_m4vs_open_ogm(m, (size_t)st.st_size);   /* .ogm: MPEG-4 ASP video (DIVX/XVID) */
+  }
+  l->xa = l->xa ? l->xa : l->sa || l->sv || l->mv || l->wv || l->av || l->hs || l->wa ? NULL : xa_open(m, (size_t)st.st_size);
+  if (!l->sa && !l->sv && !l->mv && !l->wv && !l->av && !l->hs && !l->wa && !l->xa) { munmap(m, (size_t)st.st_size); return 0; }
   madvise(m, (size_t)st.st_size, MADV_NORMAL);
   l->map = m;
   l->map_n = (size_t)st.st_size;
@@ -742,10 +808,13 @@ static void stream_discard(Loader *l)
   cats_av1s_close(l->av);
   cats_hevcs_close(l->hs);
   cats_avis_close(l->iv);
+  cats_wmvs_close(l->wm);
+  cats_wmapa_close(l->wp);
+  cats_m4vs_close(l->mv);
   xa_close(l->xa);
   free(l->abuf);
   munmap((void *)l->map, l->map_n);
-  l->sa = NULL; l->sv = NULL; l->wa = NULL; l->wv = NULL; l->av = NULL; l->hs = NULL; l->iv = NULL; l->xa = NULL; l->abuf = NULL; l->map = NULL;
+  l->sa = NULL; l->sv = NULL; l->wa = NULL; l->wv = NULL; l->av = NULL; l->hs = NULL; l->iv = NULL; l->wm = NULL; l->wp = NULL; l->mv = NULL; l->xa = NULL; l->abuf = NULL; l->map = NULL;
   l->stream = 0;
 }
 
@@ -760,11 +829,14 @@ static void stream_install(Loader *l)
   cats_av1s *av = l->av;
   cats_hevcs *hv = l->hs;
   cats_avis *iv = l->iv;
+  cats_wmvs *wm = l->wm;
+  cats_wmapa *wp = l->wp;
+  cats_m4vs *mv = l->mv;
   uint8_t *abuf = l->abuf;
   XA *xa = l->xa;
   p->map = l->map;
   p->map_n = l->map_n;
-  l->sa = NULL; l->sv = NULL; l->wa = NULL; l->wv = NULL; l->av = NULL; l->hs = NULL; l->iv = NULL; l->xa = NULL; l->abuf = NULL; l->map = NULL;
+  l->sa = NULL; l->sv = NULL; l->wa = NULL; l->wv = NULL; l->av = NULL; l->hs = NULL; l->iv = NULL; l->wm = NULL; l->wp = NULL; l->mv = NULL; l->xa = NULL; l->abuf = NULL; l->map = NULL;
   l->stream = 0;
   p->abuf = abuf;
   p->srun = 1;
@@ -776,6 +848,17 @@ static void stream_install(Loader *l)
     p->audio.frames = (size_t)xa->frames;
     p->ring_R = (size_t)xa->rate * 3;
     p->ring = malloc(p->ring_R * xa->ch * sizeof(float));
+    p->ring_w = 0; p->sgen = 0; p->wpos = 0;
+    if (p->ring) { p->has_audio = p->astream = 1; pthread_create(&p->athr, NULL, adec_thread, p); p->athr_on = 1; }
+  }
+  if (wp) {
+    p->wp = wp;
+    p->audio.sample_rate = wp->rate;
+    p->audio.channels = wp->ch;
+    p->audio.bits = 16;
+    p->audio.frames = (size_t)cats_wmapa_frames(wp);
+    p->ring_R = (size_t)wp->rate * 3;
+    p->ring = malloc(p->ring_R * wp->ch * sizeof(float));
     p->ring_w = 0; p->sgen = 0; p->wpos = 0;
     if (p->ring) { p->has_audio = p->astream = 1; pthread_create(&p->athr, NULL, adec_thread, p); p->athr_on = 1; }
   }
@@ -801,23 +884,25 @@ static void stream_install(Loader *l)
     p->ring_w = 0; p->sgen = 0; p->wpos = 0;
     if (p->ring) { p->has_audio = p->astream = 1; pthread_create(&p->athr, NULL, adec_thread, p); p->athr_on = 1; }
   }
-  if (sv || wv || av || hv || iv) {
-    unsigned vw = sv ? sv->width : wv ? wv->width : av ? av->width : hv ? hv->width : iv->width, vh = sv ? sv->height : wv ? wv->height : av ? av->height : hv ? hv->height : iv->height;
+  if (sv || wv || av || hv || iv || mv || wm) {
+    unsigned vw = wm ? wm->width : mv ? mv->width : sv ? sv->width : wv ? wv->width : av ? av->width : hv ? hv->width : iv->width, vh = wm ? wm->height : mv ? mv->height : sv ? sv->height : wv ? wv->height : av ? av->height : hv ? hv->height : iv->height;
     p->sv = sv;
     p->wv = wv;
     p->av = av;
     p->hv = hv;
     p->iv = iv;
+    p->wm = wm;
+    p->mv = mv;
     p->video.width = vw;
     p->video.height = vh;
-    p->video.fps_num = sv ? sv->fps_num : wv ? wv->fps_num : av ? av->fps_num : hv ? hv->fps_num : iv->fps_num;
-    p->video.fps_den = sv ? sv->fps_den : wv ? wv->fps_den : av ? av->fps_den : hv ? hv->fps_den : iv->fps_den;
-    p->video.frames = (size_t)(sv ? cats_m4s_video_frames(sv) : wv ? cats_vpxs_frames(wv) : av ? cats_av1s_frames(av) : hv ? cats_hevcs_frames(hv) : cats_avis_frames(iv));
+    p->video.fps_num = wm ? wm->fps_num : mv ? mv->fps_num : sv ? sv->fps_num : wv ? wv->fps_num : av ? av->fps_num : hv ? hv->fps_num : iv->fps_num;
+    p->video.fps_den = wm ? wm->fps_den : mv ? mv->fps_den : sv ? sv->fps_den : wv ? wv->fps_den : av ? av->fps_den : hv ? hv->fps_den : iv->fps_den;
+    p->video.frames = (size_t)(wm ? cats_wmvs_frames(wm) : mv ? cats_m4vs_frames(mv) : sv ? cats_m4s_video_frames(sv) : wv ? cats_vpxs_frames(wv) : av ? cats_av1s_frames(av) : hv ? cats_hevcs_frames(hv) : cats_avis_frames(iv));
     size_t fb = (size_t)vw * vh * 4;
     int vok = 1;
     for (int i = 0; i < VB_N; ++i) { p->vb[i] = malloc(fb); p->vidx[i] = -1; if (!p->vb[i]) vok = 0; }
     p->v_have = 0;
-    p->vreq = p->vnext = -1;
+    p->vreq = p->vnext = -1; p->vjump = 0;
     if (vok) { p->has_video = p->vstream = 1; pthread_create(&p->vthr, NULL, vdec_thread, p); p->vthr_on = 1; }
   }
 }
@@ -885,7 +970,7 @@ static const char *html =
   "      <span id=\"time\">0:00 / 0:00</span>"
   "      <span class=\"sp\"></span>"
   "      <button id=\"loop\" onclick=\"lm_loop\">Loop</button>"
-  "      <button id=\"lst\" class=\"on\" onclick=\"lm_list\">List</button>"
+  "      <button id=\"lst\" onclick=\"lm_list\">List</button>"
   "      <button id=\"full\" onclick=\"lm_full\">Full</button>"
   "      <button id=\"snd\" onclick=\"lm_sound\">Sound</button>"
   "      <button id=\"mute\" onclick=\"lm_mute\">Vol</button>"
@@ -893,7 +978,7 @@ static const char *html =
   "    </div>"
   "  </div>"
   "  <div id=\"statusbar\"><span id=\"title\">LMPlayer</span><span id=\"status\"></span></div>"
-  "  <div id=\"side\"><div id=\"sidehead\">Playlist</div><div id=\"list\"></div></div>"
+  "  <div id=\"side\" class=\"hidden\"><div id=\"sidehead\">Playlist</div><div id=\"list\"></div></div>"
   "  <div id=\"ctx\" class=\"hidden\"></div>"
   "</body>";
 
@@ -1302,6 +1387,11 @@ static void ui_frame(double pos)
       p->v_have = 1;
       break;
     }
+    if (!p->v_have) {                /* nothing in the window yet: show the newest decoded frame that is not in the future */
+      int64_t best = -1;
+      for (int d = 0; d < VB_N; ++d) if (p->vidx[d] >= 0 && p->vidx[d] <= (int64_t)fi && p->vidx[d] > best) best = p->vidx[d];
+      if (best >= 0) { upload(p->vb[best % VB_N], w, h); p->shown_frame = (int)best; p->v_have = 1; }
+    }
     pthread_mutex_unlock(&p->vlock);
     if (!p->v_have) w = h = 0;       /* nothing decoded yet */
   } else if (p->has_video && p->video.frames) {
@@ -1470,7 +1560,7 @@ static void on_init(void *ud)
   luna_register_js_handler("lm_dev", lm_dev);
   luna_register_js_handler("lm_volup", lm_volup);
   luna_register_js_handler("lm_voldn", lm_voldn);
-  p->list_shown = 1;
+  p->list_shown = 0; /* file list is hidden by default */
   p->e_mute = luna_get_element_by_id("mute");
   p->e_lst = luna_get_element_by_id("lst");
   p->e_stage = luna_get_element_by_id("stage");
@@ -1533,7 +1623,7 @@ int main(int argc, char **argv)
   pthread_create(&p->thread, NULL, audio_thread, p);
 
   LunaAppConfig cfg = {0};
-  cfg.title = "lmplayer";
+  cfg.title = "LMPlayer☆";
   cfg.width = 960;
   cfg.height = 640;
   cfg.resizable = 1;
