@@ -13,6 +13,7 @@
 #include "cats_avc.h"        /* mp4 box helpers (cats_h264.h) */
 #include "cats_mpeg4v.h"
 #include "cats_ogm.h"
+#include "cats_mpgs.h"
 
 typedef struct {
   const uint8_t **sp;
@@ -30,6 +31,7 @@ typedef struct {
   uint32_t *avail;
   uint8_t *which;
   uint8_t *ptype;
+  cats_mpgs *mpg;               /* MPEG-1 video (program stream / elementary stream) */
 } cats_m4vs;
 
 static inline uint64_t cats_m4vs_frames(const cats_m4vs *v) { return v->shown; }
@@ -38,6 +40,7 @@ static inline void cats_m4vs_close(cats_m4vs *v)
 {
   if (!v) return;
   cats_m4v_free(v->d);
+  cats_mpgs_close(v->mpg);
   free(v->sp); free(v->sn); free(v->key); free(v->extra);
   free(v->avail); free(v->which); free(v->ptype);
   if (v->ogm) { cats_ogm_video_free(v->ogm); free(v->ogm); }
@@ -52,7 +55,7 @@ static inline cats_m4vs *cats_m4vs_open(const uint8_t *src, size_t n)
   while (position < n) {
     cats_h264__mp4_span1474 box;
     const uint8_t *tag;
-    if (cats_h264__mp4_box_next(file, &position, &box, &tag)) return NULL;
+    if (cats_h264__mp4_box_next(file, &position, &box, &tag)) { if (movie.p && dc) break; return NULL; }
     if (!memcmp(tag, "moov", 4)) { if (movie.p) return NULL; movie = box; }
     else if (!memcmp(tag, "mdat", 4)) {
       if (dc && data[dc-1].p + data[dc-1].n < box.p && box.p - (data[dc-1].p + data[dc-1].n) <= 16) data[dc-1].n = (size_t)(box.p - data[dc-1].p) + box.n;
@@ -202,7 +205,7 @@ static inline cats_m4vs *cats_m4vs__from_pk(cats_m4vs *v)
     v->sp[i] = p; v->sn[i] = len;
     v->ptype[i] = 255;
     for (uint32_t k = 0; k + 5 <= len; k++)
-      if (!p[k] && !p[k + 1] && p[k + 2] == 1 && p[k + 3] == 0xB6) { v->ptype[i] = (uint8_t)(p[k + 4] >> 6); break; }
+      if (!p[k] && !p[k + 1] && p[k + 2] == 1 && p[k + 3] == 0xB6) { v->ptype[i] = (uint8_t)(p[k + 4] >> 6); if (v->ptype[i] == 3) v->ptype[i] = 1; break; }
     v->key[i] = v->ptype[i] == 0;
   }
   /* decoder from the first intra packet (the VOL header travels in-band) */
@@ -273,9 +276,21 @@ static inline int cats_m4vs__get_b(cats_m4vs *v, uint64_t frame, uint8_t *rgba)
   return 0;
 }
 
+/* MPEG-1 video in an MPEG program stream: *audio receives the malloc'd MPEG audio elementary stream (or NULL) */
+static inline cats_m4vs *cats_m4vs_open_mpg(const uint8_t *src, size_t n, uint8_t **audio, size_t *an)
+{
+  cats_mpgs *g = cats_mpgs_open(src, n, audio, an);
+  if (!g) return NULL;
+  cats_m4vs *v = (cats_m4vs *)calloc(1, sizeof *v);
+  if (!v) { cats_mpgs_close(g); if (audio) { free(*audio); *audio = NULL; } return NULL; }
+  v->mpg = g; v->width = g->width; v->height = g->height; v->fps_num = g->fps_num; v->fps_den = g->fps_den; v->shown = g->shown;
+  return v;
+}
+
 /* display frame `frame` (0-based, within the edit window) as RGBA; 0 on success */
 static inline int cats_m4vs_get(cats_m4vs *v, uint64_t frame, uint8_t *rgba)
 {
+  if (v->mpg) return cats_mpgs_get(v->mpg, frame, rgba);
   if (frame >= v->shown) return -1;
   if (v->ogm) return cats_m4vs__get_b(v, frame, rgba);
   uint64_t want = frame + v->first;

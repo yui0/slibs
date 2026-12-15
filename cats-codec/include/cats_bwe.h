@@ -9,8 +9,8 @@
  *
  * cats_bwe.h - bandwidth extension: pseudo high frequencies for a band limited (lossy) source.
  *
- * The cutoff is found from a running average of the spectrum (the highest bin still within 50 dB of the
- * 1-4 kHz level).  When it lies between 3 and 15.5 kHz, the band just under it (up to 2 kHz wide) is copied
+ * The cutoff uses both the current and running average spectra (the highest bin still within 50 dB of the
+ * 1-4 kHz level).  When it lies above 4 kHz and at most 15.5 kHz, the band just under it (up to 2 kHz wide) is copied
  * above it with a falling level (-6 dB at the cutoff, then 8 dB per kHz, up to 20 kHz), frame by frame
  * (sine window, 2048 samples, hop 1024: a smooth overlap-add).  The original signal is passed on exactly;
  * only the synthetic high band is added to it.  A source without a cutoff in that range gets nothing, and
@@ -31,7 +31,8 @@
  *
  *   cats_bwe_process(sample_rate, channels, in, frames, out);    // out[frames * channels], in != out
  *
- * For a source with the stereo image of its own, each channel is treated on its own.
+ * Stereo uses a shared cutoff but keeps each channel's complex spectrum.
+ * A full-band frame on either side suppresses synthesis on both sides.
  */
 #ifndef CATS_BWE_H
 #define CATS_BWE_H
@@ -56,7 +57,9 @@ typedef struct cats_bwe {
   uint64_t base, nextf;         /* absolute index of x[0]; start of the next frame to analyse */
   double P[CATS_BWE_MAXCH][CATS_BWE_N / 2 + 1];   /* running power spectrum */
   unsigned pn[CATS_BWE_MAXCH];
-  double win[CATS_BWE_N], cs[CATS_BWE_N / 2], sn[CATS_BWE_N / 2], re[CATS_BWE_N], im[CATS_BWE_N];
+  double win[CATS_BWE_N], cs[CATS_BWE_N], sn[CATS_BWE_N], re[CATS_BWE_N], im[CATS_BWE_N];
+  double *left; /* positive-frequency stereo spectrum while analysing right */
+  double gain[CATS_BWE_N / 2 + 1];
   int flushed;
 } cats_bwe;
 
@@ -72,10 +75,10 @@ static inline void cats_bwe__fft(cats_bwe *b, int inv)
     if (i < j) { double t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
   }
   for (len = 2; len <= n; len <<= 1) {
-    int half = len >> 1, step = n / len;
+    int half = len >> 1;
     for (i = 0; i < n; i += len)
       for (m = 0; m < half; m++) {
-        double wr = b->cs[m * step], wi = inv ? b->sn[m * step] : -b->sn[m * step];
+        double wr = b->cs[half + m], wi = inv ? b->sn[half + m] : -b->sn[half + m];
         double ur = re[i + m], ui = im[i + m];
         double vr = re[i + m + half] * wr - im[i + m + half] * wi;
         double vi = re[i + m + half] * wi + im[i + m + half] * wr;
@@ -90,19 +93,33 @@ static inline cats_bwe *cats_bwe_new(unsigned sample_rate, unsigned channels)
   if (!sample_rate || !channels || channels > CATS_BWE_MAXCH) return NULL;
   cats_bwe *b = (cats_bwe *)calloc(1, sizeof *b);
   if (!b) return NULL;
+  if (channels == 2) {
+    b->left = (double *)malloc(CATS_BWE_N * sizeof(double));
+    if (!b->left) { free(b); return NULL; }
+  }
   b->rate = sample_rate;
+  for (int k = 0; k <= CATS_BWE_N / 2; k++)
+    b->gain[k] = 0.5 * pow(10.0, -k * ((double)sample_rate / CATS_BWE_N) * CATS_BWE_DB_PER_KHZ / 20000.0);
   b->channels = channels;
   for (int i = 0; i < CATS_BWE_N; i++) b->win[i] = sin(3.14159265358979323846 * (i + 0.5) / CATS_BWE_N);
   for (int i = 0; i < CATS_BWE_N / 2; i++) {
-    b->cs[i] = cos(2.0 * 3.14159265358979323846 * i / CATS_BWE_N);
-    b->sn[i] = sin(2.0 * 3.14159265358979323846 * i / CATS_BWE_N);
+    b->cs[CATS_BWE_N / 2 + i] = cos(2.0 * 3.14159265358979323846 * i / CATS_BWE_N);
+    b->sn[CATS_BWE_N / 2 + i] = sin(2.0 * 3.14159265358979323846 * i / CATS_BWE_N);
   }
+  /* Store each FFT stage contiguously for SIMD loads. */
+  for (int h = CATS_BWE_N / 4; h; h >>= 1)
+    for (int i = 0; i < h; i++) {
+      int j = CATS_BWE_N / 2 + i * (CATS_BWE_N / 2 / h);
+      b->cs[h + i] = b->cs[j];
+      b->sn[h + i] = b->sn[j];
+    }
   return b;
 }
 
 static inline void cats_bwe_free(cats_bwe *b)
 {
   if (!b) return;
+  free(b->left);
   free(b->x);
   free(b->acc);
   free(b);
@@ -126,51 +143,107 @@ static inline void cats_bwe_restart(cats_bwe *b)
   cats_bwe_reset(b);
 }
 
-/* one frame of one channel: x / acc point at the frame start (interleaved) */
-static inline void cats_bwe__frame(cats_bwe *b, const double *x, double *acc, unsigned c)
+/* Return zero for silence or no usable donor band. A negative result
+ * vetoes extension, including on the other side of a stereo pair. */
+static inline int cats_bwe__analyse(cats_bwe *b, const double *x, unsigned c, int kmax)
 {
   const int N = CATS_BWE_N, K = N / 2;
-  const unsigned ch = b->channels;
-  double *re = b->re, *im = b->im, *P = b->P[c];
   const double hz = (double)b->rate / N;
-  int i, k, kc, kmax, lo = (int)(1000.0 / hz) + 1, hi = (int)(4000.0 / hz);
-  double a, ref = 0;
-  for (i = 0; i < N; i++) { re[i] = x[(size_t)i * ch + c] * b->win[i]; im[i] = 0; }
-  cats_bwe__fft(b, 0);
-  a = 1.0 / (b->pn[c] + 1.0);
-  if (a < 1.0 / 48.0) a = 1.0 / 48.0;   /* about one second of memory */
-  if (b->pn[c] < 1000000) b->pn[c]++;
-  for (k = 0; k <= K; k++) P[k] += a * (re[k] * re[k] + im[k] * im[k] - P[k]);
-  if (hi <= lo) return;
-  for (k = lo; k <= hi; k++) ref += P[k];
-  ref /= (hi - lo + 1);
-  kmax = (int)(20000.0 / hz);
-  if (kmax > K - 2) kmax = K - 2;
-  if (ref < 1e-9 * N * N || kmax < 8) return;   /* silence */
-  for (kc = kmax; kc > hi; kc--) if (P[kc] + P[kc + 1] + P[kc + 2] + P[kc + 3] > 4.0e-5 * ref) break;
-  if (kc * hz < 3000.0 || kc * hz > 15500.0 || kc >= kmax - 8) return;   /* no cutoff in the range */
-  {
-    const int W = (int)(2000.0 / hz) < kc / 2 ? (int)(2000.0 / hz) : kc / 2, k0 = kc + 4;
-    double sr[CATS_BWE_N / 2 + 1], si[CATS_BWE_N / 2 + 1];
-    if (W < 1) return;
-    for (k = k0; k <= kmax; k++) {
-      int s = kc - W + (k - k0) % W;
-      double g = 0.5 * pow(10.0, -(k - kc) * hz * CATS_BWE_DB_PER_KHZ / 20000.0);
-      sr[k] = re[s] * g; si[k] = im[s] * g;
-    }
-    for (k = 0; k < N; k++) re[k] = im[k] = 0;
-    for (k = k0; k <= kmax; k++) { re[k] = sr[k]; im[k] = si[k]; re[N - k] = sr[k]; im[N - k] = -si[k]; }
-    cats_bwe__fft(b, 1);
-    for (i = 0; i < N; i++) acc[(size_t)i * ch + c] += re[i] / N * b->win[i];
+  int lo = (int)(1000.0 / hz) + 1, hi = (int)(4000.0 / hz);
+  double *re = b->re, *im = b->im, *P = b->P[c];
+  double ref = 0, current = 0;
+  for (int i = 0; i < N; i++) {
+    re[i] = x[(size_t)i * b->channels + c] * b->win[i];
+    im[i] = 0;
   }
+  cats_bwe__fft(b, 0);
+  double a = 1.0 / (b->pn[c] + 1.0);
+  if (a < 1.0 / 48.0) a = 1.0 / 48.0;
+  if (b->pn[c] < 1000000) b->pn[c]++;
+  for (int k = 0; k <= K; k++) {
+    double power = re[k]*re[k] + im[k]*im[k];
+    P[k] += a * (power - P[k]);
+    if (k >= lo && k <= hi) { ref += P[k]; current += power; }
+  }
+  ref /= hi - lo + 1;
+  current /= hi - lo + 1;
+  /* Also check the current frame: a cymbal appearing after a quiet
+   * passage must not be buried under a synthetic copy of the lower band. */
+  double threshold = 4e-5 * fmax(current, 1e-9 * N * N);
+  int kc = kmax;
+  double sum = 0;
+  for (int k = kmax + 3; k > hi; --k) {
+    sum += re[k]*re[k] + im[k]*im[k];
+    if (k > kmax) continue;
+    if (sum > threshold || P[k]+P[k+1]+P[k+2]+P[k+3] > 4e-5 * ref) {
+      kc = k;
+      break;
+    }
+    int t = k + 3;
+    sum -= re[t]*re[t] + im[t]*im[t];
+    kc = hi;
+  }
+  if (kc <= hi) return 0;
+  if (kc * hz > 15500.0 || kc >= kmax - 8) return -1;
+  return ref < 1e-9 * N * N ? 0 : kc;
+}
+
+static inline void cats_bwe__synth(cats_bwe *b, double *acc, unsigned c, int kc, int kmax)
+{
+  const int N = CATS_BWE_N, k0 = kc + 4;
+  double *re = b->re, *im = b->im;
+  int width = (int)(2000.0 * N / b->rate);
+  if (width > kc / 2) width = kc / 2;
+  /* With hop N/2 the phase advance of a translated bin is pi*(k-s).
+   * An even shift keeps overlapping copies in phase for every tile. */
+  width &= ~1;
+  if (width < 2) return;
+  for (int k = k0; k <= kmax; k++) {
+    int source = kc - width + (k - k0) % width;
+    double g = b->gain[k-kc];
+    re[k] = re[source] * g;
+    im[k] = im[source] * g;
+    re[N-k] = re[k];
+    im[N-k] = -im[k];
+  }
+  memset(re, 0, k0 * sizeof(double));
+  memset(im, 0, k0 * sizeof(double));
+  memset(re + kmax + 1, 0, (N - 2*kmax - 1) * sizeof(double));
+  memset(im + kmax + 1, 0, (N - 2*kmax - 1) * sizeof(double));
+  memset(re + N-k0+1, 0, (k0-1) * sizeof(double));
+  memset(im + N-k0+1, 0, (k0-1) * sizeof(double));
+  cats_bwe__fft(b, 1);
+  for (int i = 0; i < N; i++) acc[(size_t)i * b->channels + c] += re[i] / N * b->win[i];
 }
 
 static inline void cats_bwe__run(cats_bwe *b)
 {
+  const int K = CATS_BWE_N / 2;
+  double hz = (double)b->rate / CATS_BWE_N;
+  int kmax = (int)(20000.0 / hz);
+  if (kmax > K - 3) kmax = K - 3; /* four-bin cutoff test */
+  int hi = (int)(4000.0 / hz);
   while (b->nextf + CATS_BWE_N <= b->base + b->cnt) {
     size_t o = (size_t)(b->nextf - b->base) * b->channels;
-    for (unsigned c = 0; c < b->channels; c++) cats_bwe__frame(b, b->x + o, b->acc + o, c);
     b->nextf += CATS_BWE_HOP;
+    if (hi <= (int)(1000.0 / hz) + 1 || hi + 8 >= kmax) continue;
+    if (b->channels == 2) {
+      int l = cats_bwe__analyse(b, b->x + o, 0, kmax);
+      memcpy(b->left, b->re, K * sizeof(double));
+      memcpy(b->left + K, b->im, K * sizeof(double));
+      int r = cats_bwe__analyse(b, b->x + o, 1, kmax);
+      if (l < 0 || r < 0 || (!l && !r)) continue;
+      int kc = l > r ? l : r;
+      if (r) cats_bwe__synth(b, b->acc + o, 1, kc, kmax);
+      if (l) {
+        memcpy(b->re, b->left, K * sizeof(double));
+        memcpy(b->im, b->left + K, K * sizeof(double));
+        cats_bwe__synth(b, b->acc + o, 0, kc, kmax);
+      }
+    } else for (unsigned c = 0; c < b->channels; c++) {
+      int kc = cats_bwe__analyse(b, b->x + o, c, kmax);
+      if (kc > 0) cats_bwe__synth(b, b->acc + o, c, kc, kmax);
+    }
   }
 }
 

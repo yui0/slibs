@@ -24,9 +24,9 @@
  *	cats_audio_free(&au);
  *
  * Same API in every cats_*.h audio codec (CATS_OK = 0, errors are CATS_ERR_* < 0):
- *	int cats_caf_audio_decode(const uint8_t *src, size_t n, cats_audio *out);
+ *	int cats_caf__decode_all(const uint8_t *src, size_t n, cats_audio *out);
  *	int cats_caf_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n);
- * Note: LPCM 16-bit.
+ * LPCM preserves integer precision up to 32 bits. Floating PCM is converted to S32.
  */
 #ifndef CATS_CAF_IMPLEMENTATION
 #define CATS_CAF_IMPLEMENTATION
@@ -537,7 +537,7 @@ static inline int cats_native_caf_open(const uint8_t *file, size_t bytes, cats_n
             ((flags & 1u) != 0 && sample_bits != 32 && sample_bits != 64) || ((flags & 1u) == 0 && sample_bits == 64))return CATS_NATIVE_CAF_UNSUPPORTED;
       } else if (out->format == CATS_NATIVE_CAF_FORMAT_IMA4) {
         if (out->bytes_per_packet != 34 * out->channels || out->frames_per_packet != 64 || (out->bits != 0 && out->bits != 4))return CATS_NATIVE_CAF_UNSUPPORTED;
-      } else if (flags || out->bits != 8 || out->frames_per_packet != 1 ||
+      } else if (flags || (out->bits != 0 && out->bits != 8) || out->frames_per_packet != 1 ||
                  out->bytes_per_packet != out->channels)return CATS_NATIVE_CAF_UNSUPPORTED;
       seen_desc = 1;
     } else if (!memcmp(file + at - 12, "data", 4)) {
@@ -1142,7 +1142,46 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 #ifndef CATS_CAF_API_V1
 #define CATS_CAF_API_V1
 
-static inline int cats_caf_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
+/* Preserve packed and padded LPCM without passing through the s16 API. */
+static inline int cats_caf__audio_lpcm(const uint8_t *data, size_t frames, unsigned channels,
+    unsigned rate, unsigned bits, unsigned width, int little, int floating, cats_audio *out)
+{
+  if (!frames || frames > SIZE_MAX / channels / sizeof(int32_t)) return CATS_ERR_DECODE;
+  size_t count = frames * channels;
+  int32_t *pcm = (int32_t *)malloc(count * sizeof *pcm);
+  if (!pcm) return CATS_ERR_NOMEM;
+  for (size_t i = 0; i < count; i++, data += width) {
+    if (floating) {
+      double v;
+      if (bits == 32) {
+        uint32_t u = cats_native_caf__u32(data, little);
+        float f;
+        memcpy(&f, &u, sizeof f);
+        v = f;
+      } else {
+        uint64_t u = cats_native_caf__u64(data, little);
+        memcpy(&v, &u, sizeof v);
+      }
+      double q = floor(v * 2147483648.0 + 0.5);
+      pcm[i] = (int32_t)(q >= 2147483648.0 ? INT32_MAX : q < -2147483648.0 ? INT32_MIN : q == q ? q : 0);
+    } else {
+      uint32_t u = 0;
+      for (unsigned j = 0; j < width; j++)
+        u = (u << 8) | data[little ? width - 1 - j : j];
+      u >>= width * 8 - bits;
+      uint32_t sign = UINT32_C(1) << (bits - 1);
+      pcm[i] = (int32_t)((int64_t)(u ^ sign) - sign);
+    }
+  }
+  out->pcm = pcm;
+  out->frames = frames;
+  out->channels = channels;
+  out->sample_rate = rate;
+  out->bits = floating ? 32 : bits;
+  return CATS_OK;
+}
+
+static inline int cats_caf__decode_all(const uint8_t *src, size_t n, cats_audio *out)
 {
   cats_caf_info ci;
   size_t frames = 0, cap;
@@ -1152,9 +1191,20 @@ static inline int cats_caf_audio_decode(const uint8_t *src, size_t n, cats_audio
     return CATS_ERR_ARG;
   }
   memset(out, 0, sizeof *out);
-  if (n < 4 || memcmp(src, "caff", 4) || cats_caf_probe(src, n, &ci)) {
-    return CATS_ERR_FORMAT;
+  if (n < 4 || memcmp(src, "caff", 4)) return CATS_ERR_FORMAT;
+  if (cats_caf_probe(src, n, &ci)) {
+    /* Extended LPCM (including 24-in-32 and multichannel). */
+    cats_caf_pcm_view_v1755 v;
+    size_t packed;
+    if (cats_caf_pcm_open_v1755(src, n, &v) || v.config.rate > 384000 ||
+        v.config.rate != (unsigned)v.config.rate ||
+        cats_caf_pcm_decode_v1755(&v, 0, (size_t)v.frames, NULL, 0, &packed)) return CATS_ERR_FORMAT;
+    return cats_caf__audio_lpcm(v.data, (size_t)v.frames, v.config.channels, (unsigned)v.config.rate,
+        v.config.bits, v.config.storage_bytes, !v.config.big_endian, v.config.is_float, out);
   }
+  if (ci.format == CATS_CAF_LPCM && ci.bits > 8)
+    return cats_caf__audio_lpcm(ci.audio, ci.audio_bytes / ci.bytes_per_packet, ci.channels,
+        ci.sample_rate, ci.bits, ci.bits / 8, ci.format_flags & 2u, ci.format_flags & 1u, out);
   cap = (ci.audio_bytes / (ci.bytes_per_packet ? ci.bytes_per_packet : 1) + 1) *
         (ci.frames_per_packet ? ci.frames_per_packet : 1) * ci.channels + 65536;
   p16 = (int16_t *)malloc(cap * sizeof *p16);
@@ -1169,6 +1219,43 @@ static inline int cats_caf_audio_decode(const uint8_t *src, size_t n, cats_audio
   free(p16);
   return rc;
 }
+/* Fixed-size CAF packets can include encoder priming and trailing padding.
+ * Decode all packets first so IMA4 keeps its predictor across the cut. */
+static inline int cats_caf_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
+{
+  int rc = cats_caf__decode_all(src, n, out);
+  if (rc != CATS_OK) return rc;
+  const uint8_t *pakt = NULL;
+  unsigned fpp = 0;
+  size_t at = 8;
+  while (n - at >= 12) {
+    const uint8_t *chunk = src + at;
+    uint64_t size = cats_native_caf__be64(chunk + 4);
+    at += 12;
+    if (size > n - at) break; /* includes open-ended data */
+    if (!memcmp(chunk, "desc", 4) && size == 32)
+      fpp = cats_native_caf__be32(src + at + 20);
+    if (!memcmp(chunk, "pakt", 4)) {
+      if (pakt || size < 24) return CATS_OK;
+      pakt = src + at;
+    }
+    at += (size_t)size;
+  }
+  if (pakt && fpp && out->frames % fpp == 0 &&
+      cats_native_caf__be64(pakt) == out->frames / fpp) {
+    uint64_t valid = cats_native_caf__be64(pakt + 8);
+    uint32_t skip = cats_native_caf__be32(pakt + 16);
+    uint32_t tail = cats_native_caf__be32(pakt + 20);
+    if (valid && valid <= out->frames && skip <= INT32_MAX && tail <= INT32_MAX &&
+        out->frames - valid == (uint64_t)skip + tail) {
+      if (skip) memmove(out->pcm, out->pcm + (size_t)skip * out->channels,
+                        (size_t)valid * out->channels * sizeof *out->pcm);
+      out->frames = (size_t)valid;
+    }
+  }
+  return CATS_OK;
+}
+
 static inline int cats_caf_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
   int16_t *s16;

@@ -12,9 +12,8 @@
  * Arithmetic and parameters checked against the public GSM 06.10 description
  * and the TU Berlin libgsm reference.
  *
- * Basic usage:
- *	// cats_gsm.h has no encoder/decoder behind the common API yet;
- *	// cats_gsm_audio_decode/encode return CATS_ERR_UNSUPPORTED. Use the native API below.
+ * Common decoder: raw GSM 06.10 or RIFF/WAVE with WAV49 packing.
+ * The common encoder remains unsupported.
  *
  * Same API in every cats_*.h audio codec (CATS_OK = 0, errors are CATS_ERR_* < 0):
  *	int cats_gsm_audio_decode(const uint8_t *src, size_t n, cats_audio *out);
@@ -686,12 +685,18 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 
 static inline int cats_gsm_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
-  (void)src;
-  (void)n;
-  if (out) {
-    memset(out, 0, sizeof *out);
-  }
-  return CATS_ERR_UNSUPPORTED;
+  if (!src || !out) return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  int wave = n >= 12 && !memcmp(src, "RIFF", 4) && !memcmp(src + 8, "WAVE", 4);
+  if (!wave && (!n || n % 33 || (src[0] >> 4) != 13)) return CATS_ERR_FORMAT;
+  int16_t *samples = NULL;
+  size_t count = 0;
+  int rc = wave ? cats_gsm_decode_wav(src, n, CATS_GSM_LIMIT / 2, &samples, &count)
+                : cats_gsm_decode(src, n, 0, CATS_GSM_LIMIT / 2, &samples, &count);
+  if (rc) return rc == -2 ? CATS_ERR_NOMEM : CATS_ERR_DECODE;
+  rc = cats__audio_from_s16(out, samples, count, 1, 8000);
+  free(samples);
+  return rc;
 }
 
 static inline int cats_gsm_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)

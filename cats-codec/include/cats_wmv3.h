@@ -155,6 +155,7 @@ typedef struct {
   int maxb, quantmode, finterp, res_rtm, ttmbf, ttfrm, tt_index, last_mb;
   long end_pos;
   /* picture header */
+  int dquantfrm, dqprofile, dqsbedge, dqbilevel, altpq, fpq, fhalfpq;   /* DQUANT: per-macroblock quantizer */
   int ptype, pqindex, pq, halfpq, pquantizer, mvmode, mvmode2, mvrange, k_x, k_y, range_x, range_y;
   int lumscale, lumshift, rnd, mv_table, cbpcy_table, c_ac, y_ac, dc_table, quarter, mspel_bilin, esc3_len, esc3_run;
   int codingset[3];
@@ -972,8 +973,29 @@ static void cats_wmv3__mc_mb(cats_wmv3 *d, int mx, int my, int fourmv, const uin
     cats_wmv3__mc_chroma(d->pl[0][1 + c] + (size_t)(my * 8) * d->cs + (unsigned)(mx * 8), (int)d->cs, ref[1 + c], cw, cw, ch, mx * 8, my * 8, 8, 8, ux, uy, d->rnd);
 }
 
+/* macroblock quantizer of a DQUANT frame (GET_MQUANT): sets d->pq / d->halfpq for the blocks of this macroblock */
+static void cats_wmv3__getmq(cats_wmv3 *d, cats_wmv3__br *b, int mx, int my)
+{
+  int mq = d->fpq, edges = 0;
+  if (!d->dquantfrm) return;
+  if (d->dqprofile == 3) {
+    if (d->dqbilevel) mq = cats_wmv3__get1(b) ? d->altpq : d->fpq;
+    else {
+      int diff = (int)cats_wmv3__get(b, 3);
+      mq = diff != 7 ? d->fpq + diff : (int)cats_wmv3__get(b, 5);
+    }
+  } else if (d->dqprofile == 2) edges = 1 << d->dqsbedge;
+  else if (d->dqprofile == 1) edges = (3 << d->dqsbedge) % 15;
+  else edges = 15;
+  if (((edges & 1) && !mx) || ((edges & 2) && !my) || ((edges & 4) && mx == (int)d->mbw - 1) || ((edges & 8) && my == (int)d->mbh - 1)) mq = d->altpq;
+  if (mq < 1 || mq > 31) mq = 1;
+  d->pq = mq;
+  d->halfpq = mq == d->fpq ? d->fhalfpq : 0;
+}
+
 static int cats_wmv3__p_picture(cats_wmv3 *d, cats_wmv3__br *b)
 {
+  d->fpq = d->pq; d->fhalfpq = d->halfpq;
   const uint8_t *ref[3];
   for (int i = 0; i < 3; ++i) ref[i] = d->use_ic ? d->ic[i] : d->pl[1][i];
   int mixed_mode = d->mvmode == CATS_WMV3_MV_MIXED;
@@ -983,6 +1005,7 @@ static int cats_wmv3__p_picture(cats_wmv3 *d, cats_wmv3__br *b)
       fprintf(stderr, "mb %d,%d pos=%zu\n", mx, my, b->pos);
 #endif
       int mb = my * (int)d->mbw + mx, fourmv = 0, skipped;
+      d->pq = d->fpq; d->halfpq = d->fhalfpq;
       d->last_mb = mb;
       int16_t blk[64];
       if (mixed_mode) fourmv = d->mixed[mb] == 2 ? (int)cats_wmv3__get1(b) : d->mixed[mb];
@@ -993,11 +1016,12 @@ static int cats_wmv3__p_picture(cats_wmv3 *d, cats_wmv3__br *b)
         if (!skipped) {
           if (cats_wmv3__mvdata(d, b, &dmx, &dmy, &intra, &coef)) return -1;
           if (!intra) cats_wmv3__predmv(d, b, 0, mx, my, dmx, dmy, 1);
-          if (intra && !coef) ac_pred = (int)cats_wmv3__get1(b);
+          if (intra && !coef) { cats_wmv3__getmq(d, b, mx, my); ac_pred = (int)cats_wmv3__get1(b); }
           else if (coef) {
             if (intra) ac_pred = (int)cats_wmv3__get1(b);
             cbp = cats_wmv3__vlc_get(&d->t_cbp[d->cbpcy_table], b);
             if (cbp < 0) return -1;
+            cats_wmv3__getmq(d, b, mx, my);
           }
         } else cats_wmv3__predmv(d, b, 0, mx, my, 0, 0, 1);
         if (intra) {
@@ -1049,6 +1073,7 @@ static int cats_wmv3__p_picture(cats_wmv3 *d, cats_wmv3__br *b)
         int coded_inter = 0;
         for (int i = 0; i < 6; ++i) if (!is_intra[i] && coded[i]) coded_inter = 1;
         if (!intra_count && !coded_inter) continue;
+        cats_wmv3__getmq(d, b, mx, my);
         {
           int ip = 0;
           size_t mbi = (size_t)my * d->mbw + mx;
@@ -1085,6 +1110,7 @@ static int cats_wmv3__p_picture(cats_wmv3 *d, cats_wmv3__br *b)
         }
       }
     }
+  d->pq = d->fpq; d->halfpq = d->fhalfpq;
   return 0;
 }
 
@@ -1113,6 +1139,18 @@ static void cats_wmv3__set_ic(cats_wmv3 *d)
   size_t ysz = (size_t)d->ys * d->mbh * 16, csz = (size_t)d->cs * d->mbh * 8;
   for (size_t i = 0; i < ysz; ++i) d->ic[0][i] = d->lutY[d->pl[1][0][i]];
   for (size_t i = 0; i < csz; ++i) { d->ic[1][i] = d->lutUV[d->pl[1][1][i]]; d->ic[2][i] = d->lutUV[d->pl[1][2][i]]; }
+}
+
+/* 1 when the packet holds an I picture (WMV3 simple / main profile) */
+static inline int cats_wmv3_key(const cats_wmv3 *d, const uint8_t *pkt, size_t n)
+{
+  if (!d || !pkt || n < 2) return 0;
+  cats_wmv3__br b = {pkt, 0, n * 8};
+  if (d->finterp) cats_wmv3__get1(&b);
+  cats_wmv3__get(&b, 2);
+  if (d->rangered) cats_wmv3__get1(&b);
+  if (d->maxb) return !cats_wmv3__get1(&b) && cats_wmv3__get1(&b);
+  return !cats_wmv3__get1(&b);
 }
 
 /* decode one picture; 0 = new picture available through cats_wmv3_rgba, <0 = error */
@@ -1146,7 +1184,7 @@ static inline int cats_wmv3_decode(cats_wmv3 *d, const uint8_t *pkt, size_t n)
   d->pquantizer = d->quantmode == 0 ? d->pqindex < 9 : d->quantmode == 1 ? (int)cats_wmv3__get1(&b) : d->quantmode == 3;
   if (d->extended_mv) return -3;
   if (d->multires) return -3;
-  if (d->dquant) return -3;
+  d->dquantfrm = 0;
   d->tt_index = d->pq < 5 ? 0 : d->pq < 13 ? 1 : 2;
   d->ttmbf = 0; d->ttfrm = 0;
   d->mvrange = 0;
@@ -1175,6 +1213,26 @@ static inline int cats_wmv3_decode(cats_wmv3 *d, const uint8_t *pkt, size_t n)
     if (raw) memset(d->skip, 2, (size_t)d->mbw * d->mbh);
     d->mv_table = (int)cats_wmv3__get(&b, 2);
     d->cbpcy_table = (int)cats_wmv3__get(&b, 2);
+    if (d->dquant == 2) {                                      /* header carries only ALTPQ; per-MB quantizers are not used */
+      int pqdiff = (int)cats_wmv3__get(&b, 3);
+      if (pqdiff == 7) cats_wmv3__get(&b, 5);
+    } else if (d->dquant) {                                    /* VOP DQuant */
+      d->dquantfrm = (int)cats_wmv3__get1(&b);
+      if (d->dquantfrm) {
+        int more = 1;
+        d->dqprofile = (int)cats_wmv3__get(&b, 2);
+        d->dqbilevel = 0;
+        if (d->dqprofile == 1 || d->dqprofile == 2) d->dqsbedge = (int)cats_wmv3__get(&b, 2);   /* profile: 0 four edges, 1 double edges, 2 single edge, 3 all MBs */
+        else if (d->dqprofile == 3) {
+          d->dqbilevel = (int)cats_wmv3__get1(&b);
+          if (!d->dqbilevel) { d->halfpq = 0; more = 0; }
+        }
+        if (more) {
+          int pqdiff = (int)cats_wmv3__get(&b, 3);
+          d->altpq = pqdiff == 7 ? (int)cats_wmv3__get(&b, 5) : d->pq + pqdiff + 1;
+        }
+      }
+    }
     if (d->vstransform) {
       static const uint8_t ttfrm_tt[4] = {0, 3, 6, 7};
       d->ttmbf = (int)cats_wmv3__get1(&b);

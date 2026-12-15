@@ -26,6 +26,11 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <math.h>
+#if !defined(CATS_PCM_SCALAR) && defined(__SSE2__)
+#include <emmintrin.h>
+#elif !defined(CATS_PCM_SCALAR) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -44,6 +49,127 @@ typedef struct cats_audio_f64 {
 } cats_audio_f64;
 
 static inline unsigned cats_pcm__bits(unsigned bits) { return bits < 1 ? 16u : bits > 32 ? 32u : bits; }
+
+/* Strip low padding from MSB-aligned PCM and right-align the container.
+ * Input is sign-extended to int32 with 'width' occupied bits. */
+static inline void cats_pcm_align_valid(int32_t *v, size_t n, unsigned width,
+                                        unsigned container, unsigned valid)
+{
+  if (!valid || valid > container || container > width || width > 32 || valid == width) return;
+  size_t i = 0;
+  unsigned drop = width - valid, pad = container - valid;
+#if !defined(CATS_PCM_SCALAR) && defined(__SSE2__)
+  __m128i r = _mm_cvtsi32_si128((int)drop), l = _mm_cvtsi32_si128((int)pad);
+  for (; n - i >= 4; i += 4) {
+    __m128i x = _mm_loadu_si128((const __m128i *)(v+i));
+    _mm_storeu_si128((__m128i *)(v+i), _mm_sll_epi32(_mm_sra_epi32(x, r), l));
+  }
+#elif !defined(CATS_PCM_SCALAR) && defined(__ARM_NEON)
+  int32x4_t r = vdupq_n_s32(-(int)drop), l = vdupq_n_s32((int)pad);
+  for (; n - i >= 4; i += 4)
+    vst1q_s32(v+i, vshlq_s32(vshlq_s32(vld1q_s32(v+i), r), l));
+#endif
+  for (; i < n; ++i) v[i] = (int32_t)((uint32_t)(v[i] >> drop) << pad);
+}
+
+/* Saturating pack for right-aligned PCM16. */
+static inline void cats_pcm_pack_s16(const int32_t *in, size_t n, int16_t *out)
+{
+  size_t i = 0;
+#if !defined(CATS_PCM_SCALAR) && defined(__SSE2__)
+  for (; n - i >= 8; i += 8) {
+    __m128i a = _mm_loadu_si128((const __m128i *)(in + i));
+    __m128i b = _mm_loadu_si128((const __m128i *)(in + i + 4));
+    _mm_storeu_si128((__m128i *)(out + i), _mm_packs_epi32(a, b));
+  }
+#elif !defined(CATS_PCM_SCALAR) && defined(__ARM_NEON)
+  for (; n - i >= 8; i += 8)
+    vst1q_s16(out + i, vcombine_s16(vqmovn_s32(vld1q_s32(in + i)),
+                                    vqmovn_s32(vld1q_s32(in + i + 4))));
+#endif
+  for (; i < n; i++)
+    out[i] = (int16_t)(in[i] > 32767 ? 32767 : in[i] < -32768 ? -32768 : in[i]);
+}
+
+static inline void cats_pcm_to_f32(const int32_t *in, size_t n, unsigned bits, float *out)
+{
+  float k = ldexpf(1.0f, 1 - (int)cats_pcm__bits(bits));
+  for (size_t i = 0; i < n; i++) out[i] = (float)in[i] * k;
+}
+
+/* 8x peak estimation only. Never resample the playback signal.
+ * The caller supplies 31 preceding and 32 following samples per channel. */
+enum { CATS_PCM_TAPS = 64, CATS_PCM_PHASES = 8 };
+typedef struct cats_pcm_peak_filter {
+  double fir[CATS_PCM_PHASES - 1][CATS_PCM_TAPS];
+} cats_pcm_peak_filter;
+
+static inline void cats_pcm_peak_init(cats_pcm_peak_filter *f)
+{
+  const double pi = 3.14159265358979323846;
+  for (int p = 1; p < CATS_PCM_PHASES; ++p) {
+    double sum = 0;
+    for (int k = 0; k < CATS_PCM_TAPS; ++k) {
+      double x = k - (CATS_PCM_TAPS / 2 - 1) - (double)p / CATS_PCM_PHASES;
+      double a = pi * x / (CATS_PCM_TAPS / 2);
+      double w = 0.42 + 0.5 * cos(a) + 0.08 * cos(2 * a);
+      f->fir[p-1][k] = w * sin(pi*x) / (pi*x);
+      sum += f->fir[p-1][k];
+    }
+    for (int k = 0; k < CATS_PCM_TAPS; ++k) f->fir[p-1][k] /= sum;
+  }
+}
+
+static inline double cats_pcm_peak_at(const cats_pcm_peak_filter *f, const double *window, unsigned channels)
+{
+  double peak = 0;
+  for (unsigned c = 0; c < channels; ++c) {
+    double a = fabs(window[(CATS_PCM_TAPS / 2 - 1) * channels + c]);
+    if (a > peak) peak = a;
+    for (int p = 0; p < CATS_PCM_PHASES - 1; ++p) {
+      double v = 0;
+      for (unsigned k = 0; k < CATS_PCM_TAPS; ++k)
+        v += window[k * channels + c] * f->fir[p][k];
+      if (fabs(v) > peak) peak = fabs(v);
+    }
+  }
+  return peak;
+}
+
+/* Per-channel triangular dither with first-order error feedback.
+ * Call only when reducing precision. Zero-initialize on start and seek. */
+typedef struct cats_pcm_dither {
+  uint32_t seed;
+  double error;
+} cats_pcm_dither;
+
+static inline int32_t cats_pcm_quantize(double x, unsigned bits, cats_pcm_dither *state, unsigned channel)
+{
+  double scale = (double)(UINT32_C(1) << (cats_pcm__bits(bits) - 1));
+  if (!isfinite(x)) x = 0;
+  double v = x * scale;
+  if (state && x != 0.0) {
+    uint32_t r = state->seed ? state->seed : (channel + 1u) * 0x9e3779b9u;
+    r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+    int a = (int)(r & 65535);
+    r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+    state->seed = r;
+    v += (a - (int)(r & 65535)) / 65536.0 - state->error;
+  }
+  double q = floor(v + 0.5);
+  if (state) state->error = q >= scale || q < -scale ? 0.0 : q - v;
+  return (int32_t)(q >= scale ? scale - 1 : q < -scale ? -scale : q);
+}
+
+/* ALSA S24_LE uses the low 24 bits of a four-byte slot. */
+static inline void cats_pcm_store_le(uint8_t *p, int32_t sample, unsigned bytes)
+{
+  uint32_t u = (uint32_t)sample;
+  p[0] = (uint8_t)u;
+  p[1] = (uint8_t)(u >> 8);
+  if (bytes > 2) p[2] = (uint8_t)(u >> 16);
+  if (bytes > 3) p[3] = (uint8_t)(u >> 24);
+}
 
 /* in place: `bits` significant bits -> 32 (full scale int32) */
 static inline void cats_pcm_widen32(int32_t *pcm, size_t n, unsigned bits)

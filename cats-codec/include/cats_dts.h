@@ -13,9 +13,8 @@
  * Core: 512 samples/frame, one subframe, two subsubframes, scalar coding.
  * XLL: independent EXSS asset, adaptive LPC, hybrid Rice, joint channels (v1440).
  *
- * Basic usage:
- *	// cats_dts.h has no encoder/decoder behind the common API yet;
- *	// cats_dts_audio_decode/encode return CATS_ERR_UNSUPPORTED. Use the native API below.
+ * Common decoder: independent XLL assets, standalone or following a compatible Core.
+ * The common encoder remains unsupported.
  *
  * Same API in every cats_*.h audio codec (CATS_OK = 0, errors are CATS_ERR_* < 0):
  *	int cats_dts_audio_decode(const uint8_t *src, size_t n, cats_audio *out);
@@ -2069,7 +2068,9 @@ static inline int cats_dts__xll_decode_frame(const uint8_t *p, size_t bytes, int
  * Rate/channel/depth must be uniform; segment and EXSS frame duration may
  * change between independent frames (v1732).
  * malloc ownership on success; unchanged output arguments on failure. */
-static inline int cats_dts_xll_decode(const uint8_t *data, size_t bytes, size_t max_values, int32_t **out, size_t *values, cats_dts_xll_config *info)
+static inline int cats_dts_core_xll_decode_frame_v1674(const uint8_t *, size_t, int32_t *, size_t,
+    size_t *, size_t *, cats_dts_xll_config *);
+static inline int cats_dts__xll_decode_file(const uint8_t *data, size_t bytes, size_t max_values, int32_t **out, size_t *values, cats_dts_xll_config *info, int core)
 {
   if (!data || !bytes || !max_values || max_values > SIZE_MAX / sizeof(int32_t) || !out || !values)return -1;
   int32_t tmp[16384],*dst = NULL;
@@ -2078,7 +2079,9 @@ static inline int cats_dts_xll_decode(const uint8_t *data, size_t bytes, size_t 
   while (pos < bytes) {
     size_t n = 0, consumed = 0;
     cats_dts_xll_config c = {0, 0, 0, 0};
-    if (cats_dts__xll_decode_duration_v1673(data + pos, bytes - pos, tmp, 16384, &consumed, &n, &c, 0, UINT32_MAX) || n > max_values - used || !consumed || consumed > bytes - pos)goto fail;
+    int rc = core ? cats_dts_core_xll_decode_frame_v1674(data + pos, bytes - pos, tmp, 16384, &consumed, &n, &c)
+                  : cats_dts__xll_decode_duration_v1673(data + pos, bytes - pos, tmp, 16384, &consumed, &n, &c, 0, UINT32_MAX);
+    if (rc || !c.channels || !n || n > max_values - used || !consumed || consumed > bytes - pos)goto fail;
     if (!pos)cfg = c;
     else if (c.sample_rate != cfg.sample_rate || c.channels != cfg.channels || c.bits != cfg.bits)goto fail;
     else if (cfg.segment_samples != c.segment_samples)cfg.segment_samples = 0;
@@ -2100,6 +2103,10 @@ static inline int cats_dts_xll_decode(const uint8_t *data, size_t bytes, size_t 
   return 0;
 fail: free(dst);
   return -1;
+}
+static inline int cats_dts_xll_decode(const uint8_t *data, size_t bytes, size_t max_values, int32_t **out, size_t *values, cats_dts_xll_config *info)
+{
+  return cats_dts__xll_decode_file(data, bytes, max_values, out, values, info, 0);
 }
 /* v1654 native XLL bounded streaming encoder with measured segment search.
  * flags: 1 shared entropy parameters, 2 variable segment length. Legacy
@@ -19882,12 +19889,21 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 
 static inline int cats_dts_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
-  (void)src;
-  (void)n;
-  if (out) {
-    memset(out, 0, sizeof *out);
-  }
-  return CATS_ERR_UNSUPPORTED;
+  if (!src || !out) return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  if (n < 4) return CATS_ERR_FORMAT;
+  int core = !memcmp(src, "\x7f\xfe\x80\x01", 4);
+  if (!core && memcmp(src, "\x64\x58\x20\x25", 4)) return CATS_ERR_FORMAT;
+  cats_dts_xll_config cfg;
+  size_t values;
+  /* Only independently coded XLL contains complete lossless samples here. */
+  if (cats_dts__xll_decode_file(src, n, (size_t)1 << 28, &out->pcm, &values, &cfg, core))
+    return core ? CATS_ERR_UNSUPPORTED : CATS_ERR_DECODE;
+  out->frames = values / cfg.channels;
+  out->channels = cfg.channels;
+  out->sample_rate = cfg.sample_rate;
+  out->bits = cfg.bits;
+  return CATS_OK;
 }
 
 static inline int cats_dts_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)

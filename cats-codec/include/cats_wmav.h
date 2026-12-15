@@ -3,6 +3,7 @@
  *
  *   cats_wmav *d = cats_wmav_new(extra, extra_n, channels, rate, bit_rate, block_align);   // NULL if unsupported
  *   int n = cats_wmav_packet(d, packet, packet_bytes, &pcm);   // interleaved float in [-1,1]; n frames (may be 0)
+ *   // cats_wmav_packet_f64 accepts const double ** for full precision.
  *   cats_wmav_reset(d);                                         // after a seek
  *   cats_wmav_free(d);
  *
@@ -55,21 +56,24 @@ typedef struct {
   /* state */
   int reset_block_lengths, block_len_bits, next_block_len_bits, prev_block_len_bits, block_len, block_num, block_pos;
   int ms_stereo, channel_coded[2], exp_bsize[2];
-  float max_exp[2];
-  float exponents[2][CATS_WMAV_MAXN];
-  float coefs1[2][CATS_WMAV_MAXN], coefs[2][CATS_WMAV_MAXN];
-  float output[CATS_WMAV_MAXN * 2];
-  float frame_out[2][CATS_WMAV_MAXN * 2];
+  double max_exp[2];
+  double exponents[2][CATS_WMAV_MAXN];
+  float coefs1[2][CATS_WMAV_MAXN];
+  double coefs[2][CATS_WMAV_MAXN];
+  double output[CATS_WMAV_MAXN * 2];
+  double frame_out[2][CATS_WMAV_MAXN * 2];
   int high_coded[2][CATS_WMAV_MAXHIGH], high_val[2][CATS_WMAV_MAXHIGH];
-  float *window[CATS_WMAV_NSIZES];
+  double *window[CATS_WMAV_NSIZES];
+  double *fft_work; /* real and imaginary buffers shared by successive blocks */
   double *pre[CATS_WMAV_NSIZES], *post[CATS_WMAV_NSIZES];   /* IMDCT twiddles: cos, sin pairs */
-  float noise_tab[CATS_WMAV_NOISE];
+  double noise_tab[CATS_WMAV_NOISE];
   int noise_index;
-  float noise_mult;
+  double noise_mult;
   uint8_t *last;     /* reservoir: end of the previous packet */
   size_t last_len, last_cap;
   int last_bitoffset;
   float *pcm;
+  double *pcm64;
   size_t pcm_cap;
 } cats_wmav;
 
@@ -77,6 +81,10 @@ static inline void cats_wmav_reset(cats_wmav *d)
 {
   d->last_len = 0;
   d->last_bitoffset = 0;
+  d->noise_index = 0;
+  memset(d->exp_bsize, 0, sizeof d->exp_bsize);
+  memset(d->exponents, 0, sizeof d->exponents);
+  memset(d->max_exp, 0, sizeof d->max_exp);
   d->reset_block_lengths = 1;
   memset(d->frame_out, 0, sizeof d->frame_out);
   d->block_len_bits = d->next_block_len_bits = d->prev_block_len_bits = d->frame_len_bits;
@@ -99,6 +107,8 @@ static inline void cats_wmav_free(cats_wmav *d)
   }
   free(d->last);
   free(d->pcm);
+  free(d->pcm64);
+  free(d->fft_work);
   free(d);
 }
 
@@ -141,6 +151,8 @@ static inline cats_wmav *cats_wmav_new(const uint8_t *extra, size_t extra_n, uns
   if (extra_n >= 8 && flags2 == 0xd && d->use_var) d->use_var = 0;
   d->frame_len_bits = rate <= 16000 ? 9 : rate <= 22050 ? 10 : 11;
   d->frame_len = 1 << d->frame_len_bits;
+  d->fft_work = (double *)malloc((size_t)4 * d->frame_len * sizeof(double));
+  if (!d->fft_work) goto fail;
   if (d->use_var) {
     int nb = (int)((flags2 >> 3) & 3) + 1;
     if (bit_rate / ch >= 32000) nb += 2;
@@ -197,13 +209,13 @@ static inline cats_wmav *cats_wmav_new(const uint8_t *extra, size_t extra_n, uns
     }
     d->exp_high_sizes[k] = j;
     /* sine window of block_len taps, IMDCT twiddles of order block_len */
-    d->window[k] = (float *)malloc((size_t)block_len * sizeof(float));
+    d->window[k] = (double *)malloc((size_t)block_len * sizeof(double));
     d->pre[k] = (double *)malloc((size_t)block_len * 2 * sizeof(double));
     d->post[k] = (double *)malloc((size_t)block_len * 2 * sizeof(double));
     if (!d->window[k] || !d->pre[k] || !d->post[k]) goto fail;
     const double pi = 3.14159265358979323846264338327950288, aa = block_len / 2.0 + 0.5;
     for (int i = 0; i < block_len; i++) {
-      d->window[k][i] = (float)sin(pi * (i + 0.5) / (2.0 * block_len));
+      d->window[k][i] = sin(pi * (i + 0.5) / (2.0 * block_len));
       double ph = pi * aa * i / block_len;
       d->pre[k][2 * i] = cos(ph); d->pre[k][2 * i + 1] = sin(ph);
       unsigned t = (unsigned)block_len / 2 + (unsigned)i;
@@ -212,12 +224,12 @@ static inline cats_wmav *cats_wmav_new(const uint8_t *extra, size_t extra_n, uns
     }
   }
   if (d->noise_coding) {
-    d->noise_mult = 0.02f;
+    d->noise_mult = 0.02;
     unsigned seed = 1;
-    float norm = (float)((1.0 / (double)(1ll << 31)) * sqrt(3.0) * d->noise_mult);
+    double norm = (double)((1.0 / (double)(1ll << 31)) * sqrt(3.0) * d->noise_mult);
     for (int i = 0; i < CATS_WMAV_NOISE; i++) {
       seed = seed * 314159u + 1;
-      d->noise_tab[i] = (float)(int)seed * norm;
+      d->noise_tab[i] = (double)(int)seed * norm;
     }
   }
   int tbl = 2;
@@ -232,8 +244,8 @@ static inline cats_wmav *cats_wmav_new(const uint8_t *extra, size_t extra_n, uns
   d->last_cap = 32768 + 16;
   d->last = (uint8_t *)malloc(d->last_cap);
   d->pcm_cap = (size_t)16 * d->frame_len * ch;
-  d->pcm = (float *)malloc(d->pcm_cap * sizeof(float));
-  if (!d->last || !d->pcm) goto fail;
+  d->pcm64 = (double *)malloc(d->pcm_cap * sizeof(double));
+  if (!d->last || !d->pcm64) goto fail;
   cats_wmav_reset(d);
   return d;
 fail:
@@ -243,19 +255,19 @@ fail:
 
 /* ---- block decoding ---- */
 static const double cats_wmav__pow16[] = {0};
-static inline float cats_wmav__exp16(int i) { return (float)pow(10.0, i / 16.0); }
+static inline double cats_wmav__exp16(int i) { return pow(10.0, i / 16.0); }
 
 static inline int cats_wmav__decode_exp(cats_wmav *d, cats_wma__br *b, int ch)
 {
   const uint16_t *ptr = d->exp_bands[d->frame_len_bits - d->block_len_bits];
-  float *q = d->exponents[ch], *q_end = q + d->block_len, max_scale = 0;
+  double *q = d->exponents[ch], *q_end = q + d->block_len, max_scale = 0;
   int last_exp = 36;
   while (q < q_end) {
     int code = cats_wma__vget(b, &d->exp_trie);
     if (code < 0) return -1;
     last_exp += code - 60;
     if ((unsigned)last_exp + 60 >= 156) return -1;
-    float v = cats_wmav__exp16(last_exp);
+    double v = cats_wmav__exp16(last_exp);
     if (v > max_scale) max_scale = v;
     int n = *ptr++;
     while (n-- > 0 && q < q_end) *q++ = v;
@@ -290,26 +302,24 @@ static inline int cats_wmav__runlevel_decode(cats_wmav *d, cats_wma__br *b, int 
 }
 
 /* y[0..2N): sum_k X[k] cos(pi/N (j + 1/2 + N/2)(k + 1/2)), scaled */
-static inline void cats_wmav__imdct(cats_wmav *d, int sz, const float *X, float *y, float scale)
+static inline void cats_wmav__imdct(cats_wmav *d, int sz, const double *X, double *y, double scale)
 {
   unsigned n = (unsigned)d->frame_len >> sz, len = 2 * n;
-  double *re = (double *)malloc((size_t)len * 2 * sizeof(double)), *im = re + len;
-  if (!re) { memset(y, 0, (size_t)len * sizeof(float)); return; }
+  double *re = d->fft_work, *im = re + len;
   const double *pre = d->pre[sz], *post = d->post[sz];
   for (unsigned k = 0; k < n; k++) { re[k] = X[k] * pre[2 * k]; im[k] = X[k] * pre[2 * k + 1]; }
   for (unsigned k = n; k < len; k++) re[k] = im[k] = 0;
   cats_wma__ifft(re, im, len);
   for (unsigned j = 0; j < n; j++) {
     unsigned t = n / 2 + j;
-    y[n / 2 + j] = (float)((re[t] * post[2 * j] - im[t] * post[2 * j + 1]) * scale);
+    y[n / 2 + j] = (re[t] * post[2 * j] - im[t] * post[2 * j + 1]) * scale;
   }
   for (unsigned i = 0; i < n / 2; i++) { y[i] = -y[n - 1 - i]; y[3 * n / 2 + i] = y[3 * n / 2 - 1 - i]; }
-  free(re);
 }
 
-static inline void cats_wmav__window(cats_wmav *d, float *out)
+static inline void cats_wmav__window(cats_wmav *d, double *out)
 {
-  float *in = d->output;
+  double *in = d->output;
   int block_len, bsize, n;
   if (d->block_len_bits <= d->prev_block_len_bits) {
     block_len = d->block_len;
@@ -320,7 +330,7 @@ static inline void cats_wmav__window(cats_wmav *d, float *out)
     n = (d->block_len - block_len) / 2;
     bsize = d->frame_len_bits - d->prev_block_len_bits;
     for (int i = 0; i < block_len; i++) out[n + i] += in[n + i] * d->window[bsize][i];
-    memcpy(out + n + block_len, in + n + block_len, (size_t)n * sizeof(float));
+    memcpy(out + n + block_len, in + n + block_len, (size_t)n * sizeof(double));
   }
   out += d->block_len;
   in += d->block_len;
@@ -332,9 +342,9 @@ static inline void cats_wmav__window(cats_wmav *d, float *out)
     block_len = 1 << d->next_block_len_bits;
     n = (d->block_len - block_len) / 2;
     bsize = d->frame_len_bits - d->next_block_len_bits;
-    memcpy(out, in, (size_t)n * sizeof(float));
+    memcpy(out, in, (size_t)n * sizeof(double));
     for (int i = 0; i < block_len; i++) out[n + i] = in[n + i] * d->window[bsize][block_len - 1 - i];
-    memset(out + n + block_len, 0, (size_t)n * sizeof(float));
+    memset(out + n + block_len, 0, (size_t)n * sizeof(double));
   }
 }
 
@@ -424,24 +434,25 @@ static inline int cats_wmav__block(cats_wmav *d, cats_wma__br *b)
         memset(d->coefs1[ch], 0, (size_t)d->block_len * sizeof(float));
         cats_wmav__runlevel_decode(d, b, tix, d->coefs1[ch], nb_coefs[ch], d->block_len, coef_nb_bits);
       }
-    float mdct_norm = 1.0f / (float)(d->block_len / 2);
+    double mdct_norm = 2.0 / d->block_len;
     for (unsigned ch = 0; ch < d->ch; ch++) {
       if (!d->channel_coded[ch]) continue;
       const float *coefs1 = d->coefs1[ch];
-      float *exponents = d->exponents[ch], *coefs = d->coefs[ch];
+      double *exponents = d->exponents[ch], *coefs = d->coefs[ch];
       int esize = d->exp_bsize[ch];
-      float mult = (float)pow(10.0, total_gain * 0.05) / d->max_exp[ch] * mdct_norm;
+      if (!(d->max_exp[ch] > 0)) return -1; /* no reusable exponent data after a reset */
+      double mult = pow(10.0, total_gain * 0.05) / d->max_exp[ch] * mdct_norm;
       if (d->noise_coding) {
-        float mult1 = mult;
+        double mult1 = mult;
         int n1 = d->exp_high_sizes[bsize];
-        float exp_power[CATS_WMAV_MAXHIGH];
+        double exp_power[CATS_WMAV_MAXHIGH];
         int last_high = 0;
-        const float *ex = d->exponents[ch] + (d->high_start[bsize] << bsize >> esize);
+        const double *ex = d->exponents[ch] + (d->high_start[bsize] << bsize >> esize);
         for (int j = 0; j < n1; j++) {
           int nn = d->exp_high_bands[bsize][j];
           if (d->high_coded[ch][j]) {
-            float e2 = 0;
-            for (int i = 0; i < nn; i++) { float v = ex[i << bsize >> esize]; e2 += v * v; }
+            double e2 = 0;
+            for (int i = 0; i < nn; i++) { double v = ex[i << bsize >> esize]; e2 += v * v; }
             exp_power[j] = e2 / nn;
             last_high = j;
           }
@@ -451,18 +462,18 @@ static inline int cats_wmav__block(cats_wmav *d, cats_wma__br *b)
         for (int j = -1; j < n1; j++) {
           int nn = j < 0 ? d->high_start[bsize] : d->exp_high_bands[bsize][j];
           if (j >= 0 && d->high_coded[ch][j]) {
-            mult1 = sqrtf(exp_power[j] / exp_power[last_high]);
-            mult1 = mult1 * (float)pow(10.0, d->high_val[ch][j] * 0.05);
+            mult1 = sqrt(exp_power[j] / exp_power[last_high]);
+            mult1 = mult1 * pow(10.0, d->high_val[ch][j] * 0.05);
             mult1 = mult1 / (d->max_exp[ch] * d->noise_mult);
             mult1 *= mdct_norm;
             for (int i = 0; i < nn; i++) {
-              float noise = d->noise_tab[d->noise_index];
+              double noise = d->noise_tab[d->noise_index];
               d->noise_index = (d->noise_index + 1) & (CATS_WMAV_NOISE - 1);
               *coefs++ = noise * ex[i << bsize >> esize] * mult1;
             }
           } else {
             for (int i = 0; i < nn; i++) {
-              float noise = d->noise_tab[d->noise_index];
+              double noise = d->noise_tab[d->noise_index];
               d->noise_index = (d->noise_index + 1) & (CATS_WMAV_NOISE - 1);
               *coefs++ = (*coefs1++ + noise) * ex[i << bsize >> esize] * mult;
             }
@@ -484,11 +495,11 @@ static inline int cats_wmav__block(cats_wmav *d, cats_wma__br *b)
     }
     if (d->ms_stereo && d->channel_coded[1]) {
       if (!d->channel_coded[0]) {
-        memset(d->coefs[0], 0, (size_t)d->block_len * sizeof(float));
+        memset(d->coefs[0], 0, (size_t)d->block_len * sizeof(double));
         d->channel_coded[0] = 1;
       }
       for (int i = 0; i < d->block_len; i++) {
-        float a = d->coefs[0][i], c = d->coefs[1][i];
+        double a = d->coefs[0][i], c = d->coefs[1][i];
         d->coefs[0][i] = a + c;
         d->coefs[1][i] = a - c;
       }
@@ -496,7 +507,7 @@ static inline int cats_wmav__block(cats_wmav *d, cats_wma__br *b)
   }
   for (unsigned ch = 0; ch < d->ch; ch++) {
     int n4 = d->block_len / 2;
-    if (d->channel_coded[ch]) cats_wmav__imdct(d, bsize, d->coefs[ch], d->output, 1.0f / 32768.0f);
+    if (d->channel_coded[ch]) cats_wmav__imdct(d, bsize, d->coefs[ch], d->output, 1.0 / 32768.0);
     else if (!(d->ms_stereo && ch == 1)) memset(d->output, 0, sizeof d->output);
     int index = d->frame_len / 2 + d->block_pos - n4;
     cats_wmav__window(d, &d->frame_out[ch][index]);
@@ -506,7 +517,7 @@ static inline int cats_wmav__block(cats_wmav *d, cats_wma__br *b)
   return d->block_pos >= d->frame_len ? 1 : 0;
 }
 
-static inline int cats_wmav__frame(cats_wmav *d, cats_wma__br *b, float *out)
+static inline int cats_wmav__frame(cats_wmav *d, cats_wma__br *b, double *out)
 {
   d->block_num = 0;
   d->block_pos = 0;
@@ -517,7 +528,7 @@ static inline int cats_wmav__frame(cats_wmav *d, cats_wma__br *b, float *out)
   }
   for (unsigned ch = 0; ch < d->ch; ch++) {
     for (int i = 0; i < d->frame_len; i++) out[(size_t)i * d->ch + ch] = d->frame_out[ch][i];
-    memmove(&d->frame_out[ch][0], &d->frame_out[ch][d->frame_len], (size_t)d->frame_len * sizeof(float));
+    memmove(&d->frame_out[ch][0], &d->frame_out[ch][d->frame_len], (size_t)d->frame_len * sizeof(double));
   }
   return 0;
 }
@@ -530,11 +541,11 @@ static inline unsigned cats_wmav__bits(const uint8_t *s, size_t pos, unsigned n)
   return v;
 }
 
-static inline int cats_wmav_packet(cats_wmav *d, const uint8_t *buf, size_t n, const float **pcm)
+static inline int cats_wmav_packet_f64(cats_wmav *d, const uint8_t *buf, size_t n, const double **pcm)
 {
   size_t buf_size = n;
   int nb_frames, frames_out = 0;
-  *pcm = d->pcm;
+  *pcm = d->pcm64;
   if (!n) { d->last_len = 0; return 0; }
   if (buf_size < d->block_align) return -1;
   buf_size = d->block_align;
@@ -562,7 +573,7 @@ static inline int cats_wmav_packet(cats_wmav *d, const uint8_t *buf, size_t n, c
       memset(q, 0, 16);
       cats_wma__br lb = {d->last, 0, d->last_len * 8 + bit_offset};
       if (d->last_bitoffset > 0) cats_wma__get(&lb, (unsigned)d->last_bitoffset);
-      if (cats_wmav__frame(d, &lb, d->pcm + (size_t)frames_out * d->ch)) goto fail;
+      if (cats_wmav__frame(d, &lb, d->pcm64 + (size_t)frames_out * d->ch)) goto fail;
       frames_out += d->frame_len;
       nb_frames--;
     }
@@ -571,7 +582,7 @@ static inline int cats_wmav_packet(cats_wmav *d, const uint8_t *buf, size_t n, c
     cats_wma__br nb = {buf + (pos >> 3), pos & 7, (buf_size - (pos >> 3)) * 8};
     d->reset_block_lengths = 1;
     for (int i = 0; i < nb_frames; i++) {
-      if (cats_wmav__frame(d, &nb, d->pcm + (size_t)frames_out * d->ch)) goto fail;
+      if (cats_wmav__frame(d, &nb, d->pcm64 + (size_t)frames_out * d->ch)) goto fail;
       frames_out += d->frame_len;
     }
     size_t p2 = nb.pos + ((bit_offset + 4 + 4 + (unsigned)d->byte_offset_bits + 3) & ~7u);
@@ -582,13 +593,26 @@ static inline int cats_wmav_packet(cats_wmav *d, const uint8_t *buf, size_t n, c
     memcpy(d->last, buf + p2, len);
     d->last_len = len;
   } else {
-    if (cats_wmav__frame(d, &b, d->pcm)) goto fail;
+    if (cats_wmav__frame(d, &b, d->pcm64)) goto fail;
     frames_out += d->frame_len;
   }
   return frames_out;
 fail:
   d->last_len = 0;
   return -1;
+}
+
+/* Legacy float output is allocated only when requested. */
+static inline int cats_wmav_packet(cats_wmav *d, const uint8_t *buf, size_t n, const float **pcm)
+{
+  if (!d->pcm) d->pcm = (float *)malloc(d->pcm_cap * sizeof *d->pcm);
+  *pcm = d->pcm;
+  if (!d->pcm) return -1;
+  const double *src;
+  int frames = cats_wmav_packet_f64(d, buf, n, &src);
+  if (frames > 0)
+    for (size_t i = 0; i < (size_t)frames * d->ch; i++) d->pcm[i] = (float)src[i];
+  return frames;
 }
 
 #endif /* CATS_WMAV_H */

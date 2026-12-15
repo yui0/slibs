@@ -31,7 +31,7 @@ RPM_DIST     := $(CURDIR)/.rpm-dist
 PREFIX       ?= /usr/local
 DESTDIR      ?=
 
-.PHONY: all test clean install libs dist-src rpm srpm
+.PHONY: all test clean install libs dist-src rpm srpm lpdf
 all: build/cats-ffmpeg build/cats-ffprobe
 
 WITH_FFPLAY ?= $(shell pkg-config --exists sdl2 && echo 1 || echo 0)
@@ -72,6 +72,12 @@ build/cats-ffprobe: build/cats-ffmpeg
 build/%: examples/%.c $(wildcard include/*.h)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $< -lm -o $@
+
+# Optional (not in `all`, `test` or the RPM): luna-ui PDF viewer/annotator reference build using the cairo-based include/cats_pdf.h.
+lpdf: build/lpdf
+build/lpdf: lpdf.c include/cats_pdf.h
+	@mkdir -p build
+	$(CC) -O2 -std=gnu11 -Iinclude -Ithird_party/luna-ui $< -o $@ $$(pkg-config --cflags --libs glfw3 gio-2.0 cairo cairo-ft freetype2) -lGL -lm
 
 test: build/api_test build/video_test build/avc_test build/avif_test build/heic_test build/raw_test build/dsd_test build/visual_test build/all_headers build/cats-ffmpeg build/cats-ffprobe
 	./build/api_test

@@ -316,6 +316,24 @@ static inline void cats_ape__pred_advance(cats_ape_pred *p)
 	}
 }
 
+/* Seek offsets are relative to the MAC header, after any ID3v2 prefix. */
+static inline int cats_ape__skip_id3(const uint8_t **file, size_t *bytes)
+{
+	const uint8_t *p = *file;
+	if (!p) return -1;
+	if (*bytes < 10 || memcmp(p, "ID3", 3)) return 0;
+	if (p[3] < 2 || p[3] > 4 || p[4] == 255 || ((p[6] | p[7] | p[8] | p[9]) & 128)) return -1;
+	size_t n = 10 + ((size_t)p[6] << 21) + ((size_t)p[7] << 14) + ((size_t)p[8] << 7) + p[9];
+	if (n > *bytes) return -1;
+	if (p[3] == 4 && (p[5] & 16)) {
+		if (*bytes - n < 10 || memcmp(p + n, "3DI", 3) || memcmp(p + n + 3, p + 3, 7)) return -1;
+		n += 10;
+	}
+	*file += n;
+	*bytes -= n;
+	return 0;
+}
+
 static inline uint32_t cats_ape__le32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 static inline unsigned cats_ape__le16(const uint8_t *p) { return p[0] | (p[1] << 8); }
 
@@ -355,6 +373,7 @@ static inline int cats_ape__parse_old(const uint8_t *d, size_t n, cats_ape_info 
 	}
 	if (!a->total_frames || a->total_frames > (1u << 24) || a->channels < 1 || a->channels > 2 ||
 	    a->level < 1000 || a->level > 5000 || a->level % 1000) return -3;
+	if (!a->final_blocks || a->final_blocks > a->blocks_per_frame) return -3;
 	if (a->bps != 16 && a->bps != 24 && a->bps != 8) return -3;
 	if (nseek < a->total_frames || nseek > (1u << 24)) return -1;
 	wavhdr = (a->flags & 32) ? 0 : a->wav_header_bytes;
@@ -403,6 +422,7 @@ static inline int cats_ape__parse(const uint8_t *d, size_t n, cats_ape_info *a)
 	a->rate = cats_ape__le32(d + 20);
 	if (!a->total_frames || a->total_frames > (1u << 24) || !a->blocks_per_frame || a->channels < 1 || a->channels > 2 ||
 	    a->level < 1000 || a->level > 5000 || a->level % 1000) return -3;
+	if (!a->final_blocks || a->final_blocks > a->blocks_per_frame) return -3;
 	if (a->bps != 16 && a->bps != 24 && a->bps != 8) return -3;
 	if ((size_t)seekbytes / 4 < a->total_frames) return -1;
 	a->seek_off = (size_t)desc_off + hdr;
@@ -601,6 +621,7 @@ static inline int cats_ape_decode(const uint8_t *file, size_t n, int32_t **pcm_o
 	size_t fcap = 0, fi;
 	int rc;
 	memset(&J, 0, sizeof J);
+	if (cats_ape__skip_id3(&file, &n)) return -1;
 	rc = cats_ape__parse(file, n, &J.a);
 	if (rc) return rc;
 	J.file = file;
@@ -827,7 +848,7 @@ static inline int cats_ape_audio_decode(const uint8_t *src, size_t n, cats_audio
 		return CATS_ERR_ARG;
 	}
 	memset(out, 0, sizeof *out);
-	if (n < 4 || memcmp(src, "MAC ", 4)) {
+	if (cats_ape__skip_id3(&src, &n) || n < 4 || memcmp(src, "MAC ", 4)) {
 		return CATS_ERR_FORMAT;
 	}
 	rc = cats_ape_decode(src, n, &p, &frames, &ch, &rate, &bits);
@@ -881,7 +902,7 @@ static inline cats_ape_stream *cats_ape_stream_open(const uint8_t *file, size_t 
 {
 	cats_ape_stream *s;
 	unsigned i;
-	if (!file || !info || n < 76 || memcmp(file, "MAC ", 4)) return NULL;
+	if (!info || cats_ape__skip_id3(&file, &n) || n < 76 || memcmp(file, "MAC ", 4)) return NULL;
 	s = (cats_ape_stream *)calloc(1, sizeof *s);
 	if (!s) return NULL;
 	if (cats_ape__parse(file, n, &s->J.a) || s->J.a.bps == 8) goto fail;

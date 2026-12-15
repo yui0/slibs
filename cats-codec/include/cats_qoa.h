@@ -246,26 +246,15 @@ static inline int cats_qoa_probe(const uint8_t *src, size_t bytes, cats_qoa_info
   info->channels = channels;
   return 0;
 }
-static inline int cats_qoa_decode(const uint8_t *src, size_t bytes,
-                                  int16_t *dst, size_t sample_capacity, cats_qoa_info *info)
+/* All frame sizes and channel counts have already been checked by probe. */
+static inline void cats_qoa__unpack(const uint8_t *src, size_t bytes, const cats_qoa_info *info,
+                                   int16_t *stage, int32_t *wide)
 {
-  cats_qoa_info hdr;
-  int16_t *stage = NULL;
   size_t pos = 8u;
   unsigned done = 0u;
-  if (!info || cats_qoa_probe(src, bytes, &hdr))return -1;
-  if (!dst) {
-    *info = hdr;
-    return 0;
-  }
-  if ((size_t)hdr.samples > SIZE_MAX / hdr.channels)return -1;
-  if (sample_capacity < (size_t)hdr.samples * hdr.channels)return -2;
-  if ((size_t)hdr.samples * hdr.channels > SIZE_MAX / sizeof(int16_t))return -1;
-  stage = (int16_t*)malloc((size_t)hdr.samples * hdr.channels * sizeof(int16_t));
-  if (!stage)return -1;
   while (pos < bytes) {
     uint64_t h = cats_qoa_rd64(src + pos);
-    unsigned ch = hdr.channels;
+    unsigned ch = info->channels;
     unsigned n = (unsigned)((h >> 16u) & 0xffffu), slice, ns = (n + 19u) / 20u, c;
     cats_qoa_lms lms[8];
     pos += 8u;
@@ -287,12 +276,32 @@ static inline int cats_qoa_decode(const uint8_t *src, size_t bytes,
           unsigned code = (unsigned)((bits >> (57u-s * 3u)) & 7u);
           int pred = cats_qoa_predict(&lms[c]), deq = cats_qoa_dequant[sf][code];
           int v = cats_qoa_s16(pred + deq);
-          stage[((size_t)done + slice * 20u+s)*ch + c] = (int16_t)v;
+          size_t at = ((size_t)done + slice * 20u+s)*ch + c;
+          if (wide) wide[at] = v;
+          else stage[at] = (int16_t)v;
           cats_qoa_update(&lms[c], v, deq);
         }
       }
     done += n;
   }
+}
+
+static inline int cats_qoa_decode(const uint8_t *src, size_t bytes,
+                                  int16_t *dst, size_t sample_capacity, cats_qoa_info *info)
+{
+  cats_qoa_info hdr;
+  int16_t *stage = NULL;
+  if (!info || cats_qoa_probe(src, bytes, &hdr))return -1;
+  if (!dst) {
+    *info = hdr;
+    return 0;
+  }
+  if ((size_t)hdr.samples > SIZE_MAX / hdr.channels)return -1;
+  if (sample_capacity < (size_t)hdr.samples * hdr.channels)return -2;
+  if ((size_t)hdr.samples * hdr.channels > SIZE_MAX / sizeof(int16_t))return -1;
+  stage = (int16_t*)malloc((size_t)hdr.samples * hdr.channels * sizeof(int16_t));
+  if (!stage)return -1;
+  cats_qoa__unpack(src, bytes, &hdr, stage, NULL);
   memcpy(dst, stage, (size_t)hdr.samples * hdr.channels * sizeof(int16_t));
   *info = hdr;
   free(stage);
@@ -483,29 +492,19 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 static inline int cats_qoa_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
   cats_qoa_info qi;
-  int16_t *p16;
-  int rc;
-  if (!src || !out) {
-    return CATS_ERR_ARG;
-  }
+  if (!src || !out) return CATS_ERR_ARG;
   memset(out, 0, sizeof *out);
-  if (n < 8 || memcmp(src, "qoaf", 4)) {
-    return CATS_ERR_FORMAT;
-  }
-  if (cats_qoa_decode(src, n, NULL, 0, &qi)) {
+  if (n < 8 || memcmp(src, "qoaf", 4)) return CATS_ERR_FORMAT;
+  if (cats_qoa_probe(src, n, &qi) || qi.samples > SIZE_MAX / qi.channels / sizeof(int32_t))
     return CATS_ERR_DECODE;
-  }
-  p16 = (int16_t *)malloc((size_t)qi.samples * qi.channels * sizeof *p16 + 2);
-  if (!p16) {
-    return CATS_ERR_NOMEM;
-  }
-  if (cats_qoa_decode(src, n, p16, (size_t)qi.samples * qi.channels, &qi)) {
-    free(p16);
-    return CATS_ERR_DECODE;
-  }
-  rc = cats__audio_from_s16(out, p16, qi.samples, qi.channels, qi.sample_rate);
-  free(p16);
-  return rc;
+  out->pcm = (int32_t *)malloc((size_t)qi.samples * qi.channels * sizeof *out->pcm);
+  if (!out->pcm) return CATS_ERR_NOMEM;
+  cats_qoa__unpack(src, n, &qi, NULL, out->pcm);
+  out->frames = qi.samples;
+  out->channels = qi.channels;
+  out->sample_rate = qi.sample_rate;
+  out->bits = 16;
+  return CATS_OK;
 }
 static inline int cats_qoa_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {

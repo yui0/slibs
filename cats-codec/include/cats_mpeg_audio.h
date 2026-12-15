@@ -2637,6 +2637,7 @@ typedef struct {
 } cats_mpeg_audio_mp3_info;
 typedef struct {
   cats_mpeg_audio_l12_decoder synth;
+  double pow43[256];
   double overlap[2][32][18], long_imdct[4][36][18], short_imdct[12][6], cs[8], ca[8];
   int16_t tree[32][256][2];
   uint8_t reservoir[511];
@@ -2674,6 +2675,7 @@ static inline void cats_mpeg_audio_mp3_decoder_init(cats_mpeg_audio_mp3_decoder 
   if (!s)return;
   memset(s, 0, sizeof *s);
   cats_mpeg_audio_l12_decoder_init(&s->synth);
+  for (unsigned i = 0; i < 256; i++) s->pow43[i] = pow((double)i, 4.0 / 3);
   const double pi = 3.14159265358979323846;
   static const double ci[8] = {-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037};
   for (unsigned i = 0; i < 8; i++) {
@@ -2758,6 +2760,7 @@ static inline int cats_mpeg_audio__mp3_quad_get(cats_mpeg_audio__br *r, unsigned
 }
 typedef struct {
   unsigned bits, big, gain, compress, block, mixed, book[3], bound[2], sub[3], pre, scale, quad, scfsi, long_end, short_start, sf[40];
+  uint8_t no_intensity[40]; /* LSF all-ones codes still scale nonzero right samples. */
   double x[576];
 } cats_mpeg_audio__mp3_side;
 static inline int cats_mpeg_audio__mp3_side_read(cats_mpeg_audio__br *r, cats_mpeg_audio__mp3_side *g, const cats_mpeg_audio_mp3_info *h)
@@ -2852,9 +2855,17 @@ static inline int cats_mpeg_audio__mp3_scalefactors(cats_mpeg_audio__br *r, cats
       t = 2;
     }
     unsigned type = g->block == 2 ? (g->mixed ? 2 : 1) : 0;
-    for (unsigned k = 0; k < 4; k++)for (unsigned i = 0; i < nsf[t][type][k]; i++)g->sf[pos++] = cats_mpeg_audio__get(r, sl[k]);
+    for (unsigned k = 0; k < 4; k++)for (unsigned i = 0; i < nsf[t][type][k]; i++) {
+      unsigned v = cats_mpeg_audio__get(r, sl[k]);
+      g->sf[pos] = v;
+      g->no_intensity[pos++] = t >= 3 && sl[k] && v == (1u << sl[k]) - 1;
+    }
   }
   return r->bad ? -1 : 0;
+}
+static inline double cats_mpeg_audio__requant(const cats_mpeg_audio_mp3_decoder *s, unsigned magnitude)
+{
+  return magnitude < 256 ? s->pow43[magnitude] : pow((double)magnitude, 4.0 / 3);
 }
 static inline int cats_mpeg_audio__mp3_spectrum(const cats_mpeg_audio_mp3_decoder *s, cats_mpeg_audio__br *r, cats_mpeg_audio__mp3_side *g, const cats_mpeg_audio__mp3_side *prev, const cats_mpeg_audio_mp3_info *h, unsigned ch)
 {
@@ -2881,14 +2892,14 @@ static inline int cats_mpeg_audio__mp3_spectrum(const cats_mpeg_audio_mp3_decode
     double f = exp2(gain / 4.0 - step * (g->sf[sc++] + (g->pre ? pre[b] : 0)));
     for (unsigned k = 0; k < cats_mpeg_audio__sfb3[ri][b]; k++, pos++) {
       int a = q[pos];
-      g->x[pos] = (a < 0 ? -1 : 1) * pow((double)cats_mpeg_audio__abs(a), 4.0 / 3) * f;
+      g->x[pos] = (a < 0 ? -1 : 1) * cats_mpeg_audio__requant(s, cats_mpeg_audio__abs(a)) * f;
     }
   }
   for (unsigned b = g->short_start; b < 13; b++)for (unsigned w = 0; w < 3; w++) {
       double f = exp2(gain / 4.0 - 2.0 * g->sub[w] - step * g->sf[sc++]);
       for (unsigned k = 0; k < cats_mpeg_audio__sfbshort3[ri][b]; k++, pos++) {
         int a = q[pos];
-        g->x[pos] = (a < 0 ? -1 : 1) * pow((double)cats_mpeg_audio__abs(a), 4.0 / 3) * f;
+        g->x[pos] = (a < 0 ? -1 : 1) * cats_mpeg_audio__requant(s, cats_mpeg_audio__abs(a)) * f;
       }
     }
   return pos == 576 ? 0 : -1;
@@ -2927,6 +2938,15 @@ static inline void cats_mpeg_audio__mp3_stereo_band(double *l, double *r, unsign
       r[i] = (a - b) * 0.7071067811865475244;
     }
 }
+/* An uncoded top band inherits the previous intensity position only if
+ * that band contains no right-channel data. Short windows are independent. */
+static inline unsigned cats_mpeg_audio__mp3_position(const cats_mpeg_audio__mp3_side *r, unsigned index,
+    unsigned end, unsigned previous_width, unsigned version)
+{
+  for (unsigned i = 0; i < previous_width; i++)
+    if (r->x[end - 1 - i] != 0) return version == 3 ? 3 : 0;
+  return r->no_intensity[index] ? 16 : r->sf[index];
+}
 static inline int cats_mpeg_audio__mp3_stereo(cats_mpeg_audio__mp3_side *l, cats_mpeg_audio__mp3_side *r, const cats_mpeg_audio_mp3_info *h)
 {
   if (!(h->mode_ext & 1)) {
@@ -2940,15 +2960,20 @@ static inline int cats_mpeg_audio__mp3_stereo(cats_mpeg_audio__mp3_side *l, cats
   if (l->long_end != r->long_end || l->short_start != r->short_start)return -1;
   unsigned pos = 576, ri = h->rate_index, found[3] = {0, 0, 0};
   for (int b = 12; b >= (int)r->short_start; b--)for (int w = 2; w >= 0; w--) {
-      unsigned n = cats_mpeg_audio__sfbshort3[ri][b], sf = r->sf[r->long_end + 3 * ((b == 12 ? 11 : b) - r->short_start) + w];
+      unsigned n = cats_mpeg_audio__sfbshort3[ri][b];
+      unsigned index = r->long_end + 3 * ((b == 12 ? 11 : b) - r->short_start) + w;
       pos -= n;
+      unsigned prev = b == 12 ? cats_mpeg_audio__sfbshort3[ri][11] : 0;
+      unsigned sf = cats_mpeg_audio__mp3_position(r, index, pos - w * n - (2 - w) * prev, prev, h->version);
       cats_mpeg_audio__mp3_stereo_band(l->x + pos, r->x + pos, n, sf, found + w, h, r->compress);
     }
   unsigned nz = found[0] | found[1] | found[2];
   for (int b = (int)r->long_end - 1; b >= 0; b--) {
     unsigned n = cats_mpeg_audio__sfb3[ri][b];
     pos -= n;
-    cats_mpeg_audio__mp3_stereo_band(l->x + pos, r->x + pos, n, r->sf[b == 21 ? 20 : b], &nz, h, r->compress);
+    unsigned sf = cats_mpeg_audio__mp3_position(r, b == 21 ? 20 : b, pos,
+        b == 21 ? cats_mpeg_audio__sfb3[ri][20] : 0, h->version);
+    cats_mpeg_audio__mp3_stereo_band(l->x + pos, r->x + pos, n, sf, &nz, h, r->compress);
   }
   return pos ? -1 : 0;
 }
@@ -5224,7 +5249,7 @@ static inline cats_mp3_stream *cats_mp3_stream_open(const uint8_t *d, size_t n, 
     cats_mpeg_audio_mp3_gapless_info g;
     if (!cats_mpeg_audio_mp3_gapless_metadata(d, n, &g) && g.valid_delay && (!g.frames || g.frames == cnt) &&
         g.trim_start <= s->total && g.trim_end <= s->total - g.trim_start) {
-      s->trim = g.trim_start;
+      s->pos = s->trim = g.trim_start;
       s->end = s->total - g.trim_end;
     }
   }
@@ -5241,10 +5266,32 @@ static inline int cats_mp3_stream_seek(cats_mp3_stream *s, uint64_t frame)
 {
   if (!s)
     return CATS_ERR_ARG;
-  s->pos = frame + s->trim > s->end ? s->end : frame + s->trim;
+  s->pos = frame > s->end - s->trim ? s->end : frame + s->trim;
   return CATS_OK;
 }
 static inline uint64_t cats_mp3_stream_tell(const cats_mp3_stream *s) { return s ? s->pos - s->trim : 0; }
+/* Rebuild the reservoir directly from physical main-data bytes. Headers,
+ * CRC and side information never count towards main_data_begin. */
+static inline void cats_mp3_stream_prime(cats_mp3_stream *s, size_t first)
+{
+  cats_mpeg_audio_mp3_decoder *dec = s->dec;
+  size_t limit = s->spf == 1152 ? 511 : 255;
+  size_t at = limit;
+  while (first && at) {
+    cats_mpeg_audio_mp3_info h;
+    size_t end = s->foff[first];
+    size_t begin = s->foff[--first];
+    if (cats_mpeg_audio_mp3_header(s->src + begin, end - begin, &h) ||
+        h.frame_bytes != end - begin) break;
+    unsigned side = h.version == 3 ? (h.channels == 1 ? 17 : 32) : (h.channels == 1 ? 9 : 17);
+    size_t bytes = h.frame_bytes - 4 - 2 * h.crc - side;
+    if (bytes > at) bytes = at;
+    at -= bytes;
+    memcpy(dec->reservoir + at, s->src + end - bytes, bytes);
+  }
+  dec->reservoir_bytes = limit - at;
+  if (at) memmove(dec->reservoir, dec->reservoir + at, dec->reservoir_bytes);
+}
 /* Returns frames written (< `frames` only at the end or if the data is damaged). */
 /* Read `frames` interleaved double frames (nominal +-1.0, the decoder's own precision); fewer at the end. */
 static inline size_t cats_mp3_stream_read_f64(cats_mp3_stream *s, size_t frames, double *out)
@@ -5254,43 +5301,32 @@ static inline size_t cats_mp3_stream_read_f64(cats_mp3_stream *s, size_t frames,
   while (s && done < frames && s->pos < s->end) {
     if (!s->winframes || s->pos < s->wpos || s->pos >= s->wpos + s->winframes) {
       /* one frame at a time from a persistent decoder; after a seek it is re-primed from the frames before `a`:
-       * far enough back that a full bit reservoir (511 bytes) precedes it, plus two frames of filterbank warm-up */
+       * restore the reservoir first, then warm up the overlap and synthesis filters for two frames */
       const size_t spf = s->spf, a = (size_t)(s->pos / spf);
       cats_mpeg_audio_mp3_info h;
-      double *pcm;
-      size_t f0 = a, acc = 0, w = 0, tol = 0, i;
+      size_t f0 = a > 2 ? a - 2 : 0, w = 0, tol = 0;
       if (a >= s->nfr)
         break;
-      pcm = (double *)malloc(spf * ch * sizeof(double));
       if (!s->win)
         s->win = (double *)malloc(spf * ch * sizeof(double));
-      if (!pcm || !s->win) {
-        free(pcm);
-        break;
-      }
+      if (!s->win) break;
+      /* Priming and decoding overwrite the old window, even on failure. */
+      s->winframes = 0;
       if (!s->dec || s->dec_next != a) {
         if (!s->dec)
           s->dec = (cats_mpeg_audio_mp3_decoder *)malloc(sizeof *s->dec);
         if (!s->dec) {
-          free(pcm);
           break;
         }
         cats_mpeg_audio_mp3_decoder_init(s->dec);
-        s->dec->reservoir_bytes = sizeof s->dec->reservoir;
-        memset(s->dec->reservoir, 0, sizeof s->dec->reservoir);
-        while (f0 > 0 && acc < 511) {
-          f0--;
-          acc += s->foff[f0 + 1] - s->foff[f0];
-        }
-        f0 = f0 > 2 ? f0 - 2 : 0;
+        cats_mp3_stream_prime(s, f0);
         tol = a - f0;
         for (; f0 < a; f0++) {
           if (cats_mpeg_audio_mp3_header(s->src + s->foff[f0], s->foff[f0 + 1] - s->foff[f0], &h) ||
-              cats_mpeg_audio__mp3_step(s->dec, s->src + s->foff[f0], &h, pcm, spf * ch, &w, &tol))
+              cats_mpeg_audio__mp3_step(s->dec, s->src + s->foff[f0], &h, s->win, spf * ch, &w, &tol))
             break;
         }
         if (f0 != a) {
-          free(pcm);
           free(s->dec);
           s->dec = NULL;
           break;
@@ -5298,15 +5334,11 @@ static inline size_t cats_mp3_stream_read_f64(cats_mp3_stream *s, size_t frames,
       }
       tol = 1;
       if (cats_mpeg_audio_mp3_header(s->src + s->foff[a], s->foff[a + 1] - s->foff[a], &h) || h.channels != ch ||
-          cats_mpeg_audio__mp3_step(s->dec, s->src + s->foff[a], &h, pcm, spf * ch, &w, &tol)) {
-        free(pcm);
+          cats_mpeg_audio__mp3_step(s->dec, s->src + s->foff[a], &h, s->win, spf * ch, &w, &tol)) {
         break;
       }
-      for (i = 0; i < w; i++)
-        s->win[i] = pcm[i];
       if (w < spf * ch)
         memset(s->win + w, 0, (spf * ch - w) * sizeof(double));
-      free(pcm);
       s->dec_next = a + 1;
       s->wpos = (uint64_t)a * spf;
       s->winframes = spf;

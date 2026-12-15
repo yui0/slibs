@@ -32,6 +32,7 @@
 #ifndef CATS_WAVPACK_H
 #define CATS_WAVPACK_H
 #include <stdint.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -876,14 +877,14 @@ static inline int cats_wv_parse_mode(const uint8_t *p, size_t n, cats_wv_block *
     if (words > (b->bytes - q) / 2 || (!words && (raw & 64)))return CATS_WAVPACK_CORRUPT;
     sz = words * 2 - ((raw & 64) ? 1 : 0);
     if (id && id < 32 && id != 2 && id != 3 && id != 4 && id != 5 && id != 8 && id != 9 && id != 10 && id != 12 && id != 13 && !(dsd && (id == 14 || id == 1)) && !(hybrid && (id == 1 || id == 6 || id == 7 || id == 11)))return CATS_WAVPACK_UNSUPPORTED;
-    if (id && (id < 32 || id == 0x27 || ((dsd || hybrid) && id == 0x2f) || (hybrid && id == 0x2c))) {
+    if (id && (id < 32 || id == 0x27 || id == 0x2f || (hybrid && id == 0x2c))) {
       if (b->m[id].p)return CATS_WAVPACK_CORRUPT;
       b->m[id].p = p + q;
       b->m[id].n = sz;
     }
     q += words * 2;
   }
-  if ((dsd || hybrid) && (b->m[0x2f].p || (b->flags & UINT32_C(0x10000000)))) {
+  if (b->m[0x2f].p || (b->flags & UINT32_C(0x10000000))) {
     const cats_wv_chunk *c = &b->m[0x2f];
     uint32_t sum = UINT32_MAX;
     size_t end, i;
@@ -1084,7 +1085,7 @@ static inline int cats_wv_decode_block(const cats_wv_block *b, int32_t *dst, uns
   memset(&extra, 0, sizeof(extra));
   if (fmode) {
     const cats_wv_chunk *fl = &b->m[8];
-    if (b->bits != 32 || post || intinfo->p || (b->flags & 256) || !fl->p || fl->n != 4 || fl->p[3] != 127)return CATS_WAVPACK_UNSUPPORTED;
+    if (b->bits != 32 || post || intinfo->p || (b->flags & 256) || !fl->p || fl->n != 4)return CATS_WAVPACK_UNSUPPORTED;
     fflags = fl->p[0];
     fshift = fl->p[1];
     fmax = fl->p[2];
@@ -1190,7 +1191,7 @@ static inline int cats_wv_walk(const uint8_t *data, size_t bytes, size_t max_sam
     if (rc)return rc;
     at += b.bytes;
     if (!b.frames)continue;
-    if (((b.flags & 128) != 0) != float_mode)return CATS_WAVPACK_UNSUPPORTED;
+    if (((b.flags & 128) != 0) != !!float_mode)return CATS_WAVPACK_UNSUPPORTED;
     if (b.index != done)return CATS_WAVPACK_CORRUPT;
     if (b.flags & 0x800) {
       if (in_group)return CATS_WAVPACK_CORRUPT;
@@ -1206,8 +1207,21 @@ static inline int cats_wv_walk(const uint8_t *data, size_t bytes, size_t max_sam
     if (group_ch + b.ch > 8)return CATS_WAVPACK_UNSUPPORTED;
     if (dst) {
       if (group_ch + b.ch > f->channels || done > *frames || group_frames > *frames - done)return CATS_WAVPACK_CORRUPT;
-      rc = cats_wv_decode_block(&b, dst + done * f->channels, f->channels, group_ch);
+      int32_t *block = dst + done * f->channels;
+      rc = cats_wv_decode_block(&b, block, f->channels, group_ch);
       if (rc)return rc;
+      /* Mode 1 preserves raw IEEE bits. Mode 2 scales the verified block
+       * directly to S32 using its FLOAT_INFO normalization exponent. */
+      if (float_mode == 2) {
+        double scale = ldexp(1.0, 31 + 127 - (int)b.m[8].p[3]);
+        for (size_t i = 0; i < b.frames; ++i) for (unsigned j = 0; j < b.ch; ++j) {
+          int32_t *sample = block + i * f->channels + group_ch + j;
+          float v;
+          memcpy(&v, sample, sizeof v);
+          double q = floor((double)v * scale + 0.5);
+          *sample = (int32_t)(q >= 2147483648.0 ? INT32_MAX : q < -2147483648.0 ? INT32_MIN : q == q ? q : 0);
+        }
+      }
     }
     group_ch += b.ch;
     if (b.flags & 0x1000) {
@@ -3560,21 +3574,47 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 #ifndef CATS_WAVPACK_API_V1
 #define CATS_WAVPACK_API_V1
 
-static inline int cats_wavpack_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
+/* Inspect the first audio block, skipping tags and metadata-only blocks.
+ * The selected decoder still validates the full sequence and its CRCs. */
+static inline int cats_wavpack_audio_flags(const uint8_t *src, size_t n, uint32_t *flags)
+{
+  if (!src || !flags || !cats_wv_trim(&src, &n)) return CATS_ERR_FORMAT;
+  while (n >= 32 && !memcmp(src, "wvpk", 4)) {
+    uint32_t size = cats_wv_r32(src + 4);
+    if (size < 24 || size > n - 8) return CATS_ERR_DECODE;
+    if (cats_wv_r32(src + 20)) {
+      *flags = cats_wv_r32(src + 24);
+      return CATS_OK;
+    }
+    src += (size_t)size + 8;
+    n -= (size_t)size + 8;
+  }
+  return CATS_ERR_FORMAT;
+}
+
+/* Supplying WVC requests strict paired decoding. Never silently substitute
+ * the lossy main stream if the caller requested lossless reconstruction. */
+static inline int cats_wavpack_audio_decode_pair(const uint8_t *src, size_t n,
+    const uint8_t *wvc, size_t wvc_bytes, cats_audio *out)
 {
   cats_wavpack_format fm;
   int32_t *p = NULL;
-  size_t frames = 0;
-  if (!src || !out) {
-    return CATS_ERR_ARG;
-  }
+  size_t frames = 0, limit = SIZE_MAX / sizeof *p;
+  uint32_t flags;
+  if (!src || !out || (!wvc != !wvc_bytes)) return CATS_ERR_ARG;
   memset(out, 0, sizeof *out);
-  if (n < 4 || memcmp(src, "wvpk", 4)) {
-    return CATS_ERR_FORMAT;
-  }
-  if (cats_wavpack_decode(src, n, (size_t)1 << 30, &p, &frames, &fm)) {
-    return CATS_ERR_DECODE;
-  }
+  int rc = cats_wavpack_audio_flags(src, n, &flags);
+  if (rc) return rc;
+  if (limit > ((size_t)1 << 30)) limit = (size_t)1 << 30;
+  if (flags & 8u) {
+    rc = cats_wavpack_decode_hybrid(src, n, wvc, wvc_bytes, limit, &p, &frames, &fm);
+  } else if (wvc) return CATS_ERR_FORMAT;
+  else if (flags & 128u) {
+    rc = cats_wv_decode_file(src, n, limit, &p, &frames, &fm, 2);
+  } else rc = cats_wavpack_decode(src, n, limit, &p, &frames, &fm);
+  if (rc == CATS_WAVPACK_MEMORY) return CATS_ERR_NOMEM;
+  if (rc == CATS_WAVPACK_UNSUPPORTED) return CATS_ERR_UNSUPPORTED;
+  if (rc) return CATS_ERR_DECODE;
   out->pcm = p;
   out->frames = frames;
   out->channels = fm.channels;
@@ -3582,6 +3622,12 @@ static inline int cats_wavpack_audio_decode(const uint8_t *src, size_t n, cats_a
   out->bits = fm.bits;
   return CATS_OK;
 }
+
+static inline int cats_wavpack_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
+{
+  return cats_wavpack_audio_decode_pair(src, n, NULL, 0, out);
+}
+
 static inline int cats_wavpack_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
   cats_wavpack_format fm;

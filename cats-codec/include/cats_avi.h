@@ -28,6 +28,7 @@
 #include <string.h>
 #include "cats_msmpeg4.h"
 #include "cats_indeo5.h"
+#include "cats_wmv3.h"
 #include "cats_ts.h"
 
 typedef struct {
@@ -50,6 +51,9 @@ typedef struct {
   unsigned asc_n, asc[2];       /* AAC AudioSpecificConfig (first two bytes) from the wave format extra data */
   cats_msmp4 *dec;
   cats_ivi5 *ivi;
+  cats_wmv3 *w3;                /* WMV3 (Windows Media Video 9) in avi */
+  uint8_t w3x[8];
+  unsigned w3x_n;
   int64_t last;                 /* last decoded frame index, -1 if none */
 } cats_avis;
 
@@ -61,6 +65,7 @@ static inline void cats_avis_close(cats_avis *v)
   if (!v) return;
   cats_msmp4_free(v->dec);
   cats_ivi5_free(v->ivi);
+  cats_wmv3_free(v->w3);
   free(v->pk);
   free(v->ao);
   free(v);
@@ -75,7 +80,7 @@ static int cats_avis__is_v3(const uint8_t *cc)
     {"MPG4", 1}, {"mpg4", 1}, {"DIV1", 1}, {"div1", 1}, {"MP41", 1}, {"mp41", 1},
     {"MP42", 2}, {"mp42", 2}, {"DIV2", 2}, {"div2", 2},
     {"DIV3", 3}, {"DIV4", 3}, {"DIV5", 3}, {"DIV6", 3}, {"div3", 3}, {"div4", 3}, {"MP43", 3}, {"mp43", 3}, {"MPG3", 3}, {"COL1", 3}, {"COL0", 3}, {"AP41", 3}, {"IV50", 5}, {"iv50", 5},
-    {"DX50", 4}, {"XVID", 4}, {"xvid", 4}, {"DIVX", 4}, {"divx", 4}, {"FMP4", 4}, {"MP4V", 4}, {"mp4v", 4}, {"M4S2", 4}, {"3IV2", 4}, {"RMP4", 4}, {"H264", 264}, {"h264", 264}, {"X264", 264}, {"x264", 264}, {"AVC1", 264}, {"avc1", 264}, {"DAVC", 264}};
+    {"WMV3", 33}, {"wmv3", 33}, {"DX50", 4}, {"XVID", 4}, {"xvid", 4}, {"DIVX", 4}, {"divx", 4}, {"FMP4", 4}, {"MP4V", 4}, {"mp4v", 4}, {"M4S2", 4}, {"3IV2", 4}, {"RMP4", 4}, {"H264", 264}, {"h264", 264}, {"X264", 264}, {"x264", 264}, {"AVC1", 264}, {"avc1", 264}, {"DAVC", 264}};
   for (size_t i = 0; i < sizeof tags / sizeof *tags; ++i)
     if (!memcmp(cc, tags[i].t, 4)) return tags[i].v;
   return 0;
@@ -159,6 +164,7 @@ static int cats_avis__walk(cats_avis *v, size_t pos, size_t end, int *cur, cats_
       if (c->type == 1 && sz >= 20) {
         int32_t w = (int32_t)cats_avis__u32(s + body + 4), h = (int32_t)cats_avis__u32(s + body + 8);
         c->v3 = cats_avis__is_v3(s + body + 16);
+        if (c->v3 == 33 && sz >= 44 && !v->width) { memcpy(v->w3x, s + body + 40, 4); v->w3x_n = 4; }
         if (c->v3 && !v->width) { v->ver = c->v3; v->width = (unsigned)w; v->height = (unsigned)(h < 0 ? -h : h); }
       } else if (c->type == 2 && sz >= 16 && !v->atag) {
         v->atag = cats_avis__u16(s + body);
@@ -206,8 +212,13 @@ static inline cats_avis *cats_avis_open(const uint8_t *src, size_t n)
   if (v->ver == 264 || v->ver == 4) { /* H.264 / MPEG-4 ASP: see cats_avis_h264() / cats_avis_mpeg4() */ }
   else if (0) { /* H.264 (Annex B): see cats_avis_h264() */ }
   else if (v->ver == 5) v->ivi = cats_ivi5_new(v->width, v->height);
+  else if (v->ver == 33) {
+    v->w3 = v->w3x_n ? cats_wmv3_new(v->w3x, v->w3x_n, v->width, v->height) : NULL;
+    if (v->w3) for (size_t i = 0; i < v->count; ++i) v->pk[i].key = (uint8_t)cats_wmv3_key(v->w3, v->src + v->pk[i].off, v->pk[i].size);
+    if (v->w3 && v->count) v->pk[0].key = 1;
+  }
   else v->dec = cats_msmp4_new_ver(v->width, v->height, v->ver);
-  if (!v->dec && !v->ivi && v->ver != 264 && v->ver != 4) { cats_avis_close(v); return NULL; }
+  if (!v->dec && !v->ivi && !v->w3 && v->ver != 264 && v->ver != 4) { cats_avis_close(v); return NULL; }
   return v;
 }
 
@@ -361,6 +372,7 @@ static inline int cats_avis_get(cats_avis *v, uint64_t frame, uint8_t *rgba)
     const cats_avis__pkt *k = &v->pk[i];
     if (k->size >= 2) {                                                         /* size 0/1: dropped frame, repeat */
       if (v->ivi) cats_ivi5_decode(v->ivi, v->src + k->off, k->size);
+      else if (v->w3) cats_wmv3_decode(v->w3, v->src + k->off, k->size);
       else cats_msmp4_decode(v->dec, v->src + k->off, k->size);
     }
     v->last = i;
@@ -370,6 +382,7 @@ static inline int cats_avis_get(cats_avis *v, uint64_t frame, uint8_t *rgba)
     cats_ivi5_rgba(v->ivi, rgba);
     return 0;
   }
+  if (v->w3) return cats_wmv3_rgba(v->w3, rgba);
   if (!v->dec->have_ref) return -1;
   cats_msmp4_rgba(v->dec, rgba);
   return 0;

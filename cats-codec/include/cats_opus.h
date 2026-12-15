@@ -11,9 +11,8 @@
  *
  * include-only: implementation is enabled automatically
  *
- * Basic usage:
- *	// cats_opus.h has no encoder/decoder behind the common API yet;
- *	// cats_opus_audio_decode/encode return CATS_ERR_UNSUPPORTED. Use the native API below.
+ * Ogg Opus mono/stereo using the supported native SILK and CELT profiles.
+ * The common encoder remains unsupported.
  *
  * Same API in every cats_*.h audio codec (CATS_OK = 0, errors are CATS_ERR_* < 0):
  *	int cats_opus_audio_decode(const uint8_t *src, size_t n, cats_audio *out);
@@ -6326,7 +6325,7 @@ typedef struct {
   unsigned webm_8khz_phase_fix; /* opt-in; preserve legacy Ogg resampling */
 } cats_native_opus_audio;
 /* channels is the decoder OUTPUT channel count (OpusHead family 0: 1/2).
- * For a coded-mono stream in stereo output, duplicates the mono PCM.
+ * Stereo output retains independent synthesis histories across coding changes.
  */
 static inline int cats_native_opus_audio_init(cats_native_opus_audio *d, unsigned channels)
 {
@@ -6340,6 +6339,21 @@ static inline int cats_native_opus_audio_init(cats_native_opus_audio *d, unsigne
   cats_native_opus_celt_stereo_init(&d->celt_stereo);
   return 0;
 }
+static inline int cats_native_opus_audio_mono_frame(cats_native_opus_celt_mono_state *state,
+    unsigned cfg, unsigned flags, const uint8_t *p, size_t n, float *mono, size_t *actual)
+{
+  int rc;
+  if ((cfg & 3u) == 3u) {
+    if (!(flags & CATS_NATIVE_OPUS_AUDIO_CELT_MONO_20MS))return CATS_NATIVE_OPUS_AUDIO_UNSUPPORTED;
+    rc = cats_native_opus_celt_mono_decode_packet_20ms(state, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, actual);
+  } else if ((cfg & 3u) == 2u) {
+    if (!(flags & CATS_NATIVE_OPUS_AUDIO_CELT_MONO_10MS))return CATS_NATIVE_OPUS_AUDIO_UNSUPPORTED;
+    rc = cats_native_opus_celt_mono_decode_packet_10ms(state, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, actual);
+  } else if (cfg & 1u)rc = cats_native_opus_celt_mono_decode_packet_5ms(state, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, actual);
+  else rc = cats_native_opus_celt_mono_decode_packet(state, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, actual);
+  return rc;
+}
+
 /* Accept one COMPLETE Opus packet (including the TOC byte).
  * out capacity is per-channel sample frames, not interleaved float count.
  * Maximum is 5760 frames (120 ms). On failure, reset state with init().
@@ -6418,23 +6432,53 @@ static inline int cats_native_opus_audio_decode_packet(cats_native_opus_audio *d
       if (actual > cap_frames)return CATS_NATIVE_OPUS_AUDIO_CAPACITY;
       memcpy(out, stereo, 2u * actual * sizeof(float));
       d->celt_stereo = next;
+      d->coded_channels = 2;
       *frames = actual;
       d->mode = mode;
       return CATS_NATIVE_OPUS_AUDIO_OK;
     }
-    if ((cfg & 3u) == 3u) {
-      if (!(d->experimental_flags & CATS_NATIVE_OPUS_AUDIO_CELT_MONO_20MS))return CATS_NATIVE_OPUS_AUDIO_UNSUPPORTED;
-      rc = cats_native_opus_celt_mono_decode_packet_20ms(&d->celt, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, &actual);
-    } else if ((cfg & 3u) == 2u) {
-      if (!(d->experimental_flags & CATS_NATIVE_OPUS_AUDIO_CELT_MONO_10MS))return CATS_NATIVE_OPUS_AUDIO_UNSUPPORTED;
-      rc = cats_native_opus_celt_mono_decode_packet_10ms(&d->celt, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, &actual);
-    } else if (cfg & 1u)rc = cats_native_opus_celt_mono_decode_packet_5ms(&d->celt, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, &actual);
-    else rc = cats_native_opus_celt_mono_decode_packet(&d->celt, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, &actual);
-    if (rc)return rc;
-    if (actual > cap_frames)return CATS_NATIVE_OPUS_AUDIO_CAPACITY;
-    for (k = 0; k < actual; k++) {
-      unsigned ch;
-      for (ch = 0; ch < d->channels; ch++)out[k * d->channels + ch] = mono[k];
+    /* CELT may switch coding channels within a stereo stream. The mono
+     * predictor starts from the larger band energy, while the overlap,
+     * comb filter and de-emphasis histories remain channel-specific. */
+    if (d->channels == 2 && d->coded_channels == 2) {
+      cats_native_opus_celt_mono_state left = d->celt_stereo.ch[0];
+      cats_native_opus_celt_mono_state right = d->celt_stereo.ch[1];
+      float other[CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES];
+      size_t nr = 0;
+      for (k = 0; k < 21; ++k) {
+        float peak = fmaxf(d->celt_stereo.energy[k], d->celt_stereo.energy[21+k]);
+        left.energy[21+k] = right.energy[21+k] = left.energy[k] = right.energy[k] = peak;
+        right.prev_log_energy[k] = left.prev_log_energy[k];
+        right.prev2_log_energy[k] = left.prev2_log_energy[k];
+      }
+      rc = cats_native_opus_audio_mono_frame(&left, cfg, d->experimental_flags, p, n, mono, &actual);
+      if (rc)return rc;
+      if (actual > cap_frames)return CATS_NATIVE_OPUS_AUDIO_CAPACITY;
+      rc = cats_native_opus_audio_mono_frame(&right, cfg, d->experimental_flags, p, n, other, &nr);
+      if (rc || nr != actual)return rc ? rc : CATS_NATIVE_OPUS_AUDIO_INVALID;
+      for (k = 0; k < actual; ++k) {
+        out[2*k] = mono[k];
+        out[2*k+1] = other[k];
+      }
+      d->celt_stereo.ch[0] = left;
+      d->celt_stereo.ch[1] = right;
+    } else {
+      rc = cats_native_opus_audio_mono_frame(&d->celt, cfg, d->experimental_flags, p, n, mono, &actual);
+      if (rc)return rc;
+      if (actual > cap_frames)return CATS_NATIVE_OPUS_AUDIO_CAPACITY;
+      for (k = 0; k < actual; k++) {
+        unsigned ch;
+        for (ch = 0; ch < d->channels; ch++)out[k * d->channels + ch] = mono[k];
+      }
+      if (d->channels == 2) d->celt_stereo.ch[0] = d->celt_stereo.ch[1] = d->celt;
+    }
+    if (d->channels == 2) {
+      cats_native_opus_celt_mono_state *left = &d->celt_stereo.ch[0];
+      for (k = 0; k < 21; ++k) {
+        d->celt_stereo.energy[k] = d->celt_stereo.energy[21+k] = left->energy[k];
+        left->prev_log_energy[21+k] = left->prev_log_energy[k];
+        left->prev2_log_energy[21+k] = left->prev2_log_energy[k];
+      }
     }
     *frames = actual;
   }
@@ -20738,12 +20782,11 @@ static inline const int *cats_native_ima_qt_steps(void)
     88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544,
     598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499,
     2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
-    10442, 11487, 12635, 13899, 15289, 16778, 18455, 20300, 22330, 24563, 27086, 29794, 32767
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
   };
   return v;
 }
-/* Decode one nibble. QuickTime's predictor is intentionally not saturated here;
- * the 16-bit output is the low 16 bits, as in the reference decoder. */
+/* v1413: standard saturated QuickTime IMA4 predictor, legacy API retained. */
 static inline int16_t cats_native_ima_qt_nibble(cats_native_ima_qt_state *s, unsigned code)
 {
   static const int8_t adjust[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
@@ -20752,11 +20795,11 @@ static inline int16_t cats_native_ima_qt_nibble(cats_native_ima_qt_state *s, uns
   if (code & 1)diff += step >> 2;
   if (code & 2)diff += step >> 1;
   if (code & 4)diff += step;
-  /* Avoid signed overflow on pathological/corrupt but syntactically valid streams. */
+  /* Saturate reconstruction instead of wrapping the predictor. */
   {
     int64_t pred = (int64_t)s->predictor + ((code & 8) ? -diff : diff);
-    if (pred > INT32_MAX)pred -= 4294967296LL;
-    if (pred < INT32_MIN)pred += 4294967296LL;
+    if (pred > 32767)pred = 32767;
+    if (pred < -32768)pred = -32768;
     s->predictor = (int32_t)pred;
   }
   {
@@ -21082,7 +21125,7 @@ static inline int cats_native_caf_open(const uint8_t *file, size_t bytes, cats_n
             ((flags & 1u) != 0 && sample_bits != 32 && sample_bits != 64) || ((flags & 1u) == 0 && sample_bits == 64))return CATS_NATIVE_CAF_UNSUPPORTED;
       } else if (out->format == CATS_NATIVE_CAF_FORMAT_IMA4) {
         if (out->bytes_per_packet != 34 * out->channels || out->frames_per_packet != 64 || out->bits != 4)return CATS_NATIVE_CAF_UNSUPPORTED;
-      } else if (flags || out->bits != 8 || out->frames_per_packet != 1 ||
+      } else if (flags || (out->bits != 0 && out->bits != 8) || out->frames_per_packet != 1 ||
                  out->bytes_per_packet != out->channels)return CATS_NATIVE_CAF_UNSUPPORTED;
       seen_desc = 1;
     } else if (!memcmp(file + at - 12, "data", 4)) {
@@ -104021,12 +104064,51 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 
 static inline int cats_opus_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
-  (void)src;
-  (void)n;
-  if (out) {
-    memset(out, 0, sizeof *out);
+  cats_opus_ogg_info info;
+  size_t frames = 0;
+  if (!src || !out) return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  if (n < 4 || memcmp(src, "OggS", 4)) return CATS_ERR_FORMAT;
+  int rc = cats_opus_ogg_decode_f32(src, n, NULL, 0, &frames, &info);
+  if (rc) return rc == CATS_OPUS_FILE_UNSUPPORTED ? CATS_ERR_UNSUPPORTED : CATS_ERR_DECODE;
+  if (!info.channels || info.channels > 2) return CATS_ERR_UNSUPPORTED;
+  if (!frames || frames > ((size_t)1 << 28) / info.channels) return CATS_ERR_DECODE;
+  size_t count = frames * info.channels;
+  float *pcm = (float *)malloc(count * sizeof *pcm);
+  if (!pcm) return CATS_ERR_NOMEM;
+  size_t got = 0;
+  /* Enable the longer CELT frames only for the single-stream player API.
+   * Mapping family 1 has a separate, more restricted flag set. */
+  unsigned flags = info.mapping_family ? 0u :
+      CATS_OPUS_CELT_5MS | CATS_OPUS_CELT_MONO_10MS | CATS_OPUS_CELT_STEREO_10MS |
+      CATS_OPUS_CELT_MONO_20MS | CATS_OPUS_CELT_STEREO_20MS;
+  rc = cats_opus_ogg_decode_f32_ex(src, n, pcm, count, flags, &got, &info);
+  if (rc || got != frames) {
+    free(pcm);
+    if (rc == CATS_OPUS_FILE_MEMORY) return CATS_ERR_NOMEM;
+    return rc == CATS_OPUS_FILE_UNSUPPORTED ? CATS_ERR_UNSUPPORTED : CATS_ERR_DECODE;
   }
-  return CATS_ERR_UNSUPPORTED;
+  out->pcm = (int32_t *)malloc(count * sizeof *out->pcm);
+  if (!out->pcm) {
+    free(pcm);
+    return CATS_ERR_NOMEM;
+  }
+  /* The native reader already applies OpusHead gain, pre-skip and EOS trim. */
+#ifdef CATS_AUDIO_DECODE_BITS
+  out->bits = CATS_AUDIO_DECODE_BITS;
+#else
+  out->bits = 32;
+#endif
+  const double scale = ldexp(1.0, (int)out->bits - 1);
+  for (size_t i = 0; i < count; i++) {
+    double q = floor(pcm[i] * scale + 0.5);
+    out->pcm[i] = (int32_t)(q >= scale ? scale - 1 : q < -scale ? -scale : q == q ? q : 0);
+  }
+  free(pcm);
+  out->channels = info.channels;
+  out->sample_rate = 48000;
+  out->frames = frames;
+  return CATS_OK;
 }
 
 static inline int cats_opus_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)

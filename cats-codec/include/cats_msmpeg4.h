@@ -194,7 +194,7 @@ static void cats_msmp4_free(cats_msmp4 *d)
 
 static cats_msmp4 *cats_msmp4_new_ver(unsigned w, unsigned h, int ver)
 {
-  if (!w || !h || w > 8192 || h > 8192 || ver < 1 || ver > 3) return NULL;
+  if (!w || !h || w > 8192 || h > 8192 || ver < 1 || (ver > 3 && ver != 5)) return NULL;
   cats_msmp4 *d = (cats_msmp4 *)calloc(1, sizeof *d);
   if (!d) return NULL;
   d->w = w; d->h = h; d->ver = ver;

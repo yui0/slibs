@@ -408,10 +408,17 @@ static inline int cats_tta__metadata_tail(const uint8_t *data, size_t n)
   } else if (n != size)return 0;
   return 1;
 }
-static inline int cats_tta_decode(const uint8_t *data, size_t bytes, size_t max_values, int32_t **out, size_t *frames, cats_tta_config *config)
+/* Shared validated layout. Offsets are relative to the TTA1 header. */
+typedef struct {
+  const uint8_t *data;
+  size_t frames, full, packets, pos;
+  cats_tta_config cfg;
+} cats_tta__layout;
+
+static inline int cats_tta__parse(const uint8_t *data, size_t bytes, size_t max_values, cats_tta__layout *layout)
 {
-  if (!data || !out || !frames || !config)return -1;
-  if (bytes >= 10 && !memcmp(data, "ID3", 3)) {
+  if (!data) return -1;
+  while (bytes >= 10 && !memcmp(data, "ID3", 3)) {
     if (data[3] < 2 || data[3] > 4 || data[4] == 255 || (data[6] | data[7] | data[8] | data[9]) & 128)return -1;
     size_t tag = 10u+((size_t)data[6] << 21) + ((size_t)data[7] << 14) + ((size_t)data[8] << 7) + data[9];
     if (tag > bytes)return -1;
@@ -437,6 +444,22 @@ static inline int cats_tta_decode(const uint8_t *data, size_t bytes, size_t max_
     total += k;
   }
   if (!cats_tta__metadata_tail(data + total, bytes - total))return -1;
+  layout->data = data;
+  layout->frames = n;
+  layout->full = full;
+  layout->packets = packets;
+  layout->pos = pos;
+  layout->cfg = c;
+  return 0;
+}
+static inline int cats_tta_decode(const uint8_t *data, size_t bytes, size_t max_values, int32_t **out, size_t *frames, cats_tta_config *config)
+{
+  if (!data || !out || !frames || !config)return -1;
+  cats_tta__layout layout;
+  if (cats_tta__parse(data, bytes, max_values, &layout))return -1;
+  data = layout.data;
+  size_t n = layout.frames, full = layout.full, packets = layout.packets, pos = layout.pos;
+  cats_tta_config c = layout.cfg;
   int32_t *pcm = (int32_t*)malloc(n * c.channels * sizeof(*pcm));
   if (!pcm)return -2;
   for (size_t i = 0, f = 0; i < packets; i++) {
@@ -636,6 +659,75 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 #ifndef CATS_TTA_API_V1
 #define CATS_TTA_API_V1
 
+/* Borrow the input image and cache one independently CRC-checked packet.
+ * The strict reader stops before corrupt audio. The caller may seek past it. */
+typedef struct {
+  cats_tta__layout layout;
+  size_t *offset, pos, packet;
+  int32_t *pcm;
+} cats_tta_stream;
+
+static inline void cats_tta_stream_close(cats_tta_stream *s)
+{
+  if (s) { free(s->pcm); free(s->offset); free(s); }
+}
+
+static inline cats_tta_stream *cats_tta_stream_open(const uint8_t *src, size_t n, cats_audio *info)
+{
+  cats_tta__layout l;
+  if (cats_tta__parse(src, n, SIZE_MAX, &l))return NULL;
+  cats_tta_stream *s = (cats_tta_stream *)calloc(1, sizeof *s);
+  if (!s)return NULL;
+  s->layout = l;
+  s->packet = SIZE_MAX;
+  size_t capacity = l.frames < l.full ? l.frames : l.full;
+  s->pcm = (int32_t *)malloc(capacity * l.cfg.channels * sizeof *s->pcm);
+  s->offset = (size_t *)calloc(l.packets + 1, sizeof *s->offset);
+  if (!s->pcm || !s->offset) { cats_tta_stream_close(s); return NULL; }
+  s->offset[0] = l.pos;
+  for (size_t i = 0; i < l.packets; ++i)
+    s->offset[i+1] = s->offset[i] + cats_tta__load(l.data + 22 + 4*i, 4);
+  if (info) {
+    memset(info, 0, sizeof *info);
+    info->frames = l.frames;
+    info->bits = l.cfg.bits;
+    info->channels = l.cfg.channels;
+    info->sample_rate = l.cfg.sample_rate;
+  }
+  return s;
+}
+static inline int cats_tta_stream_seek(cats_tta_stream *s, uint64_t frame)
+{
+  if (!s)return CATS_ERR_ARG;
+  s->pos = frame < s->layout.frames ? (size_t)frame : s->layout.frames;
+  return CATS_OK;
+}
+static inline uint64_t cats_tta_stream_tell(const cats_tta_stream *s) { return s ? s->pos : 0; }
+
+static inline size_t cats_tta_stream_read(cats_tta_stream *s, size_t frames, int32_t *out)
+{
+  if (!s || !out)return 0;
+  const cats_tta__layout *l = &s->layout;
+  const unsigned ch = l->cfg.channels;
+  size_t done = 0;
+  while (done < frames && s->pos < l->frames) {
+    size_t k = s->pos / l->full, start = k * l->full, len = l->frames - start;
+    if (len > l->full)len = l->full;
+    if (s->packet != k) {
+      s->packet = SIZE_MAX;
+      if (cats_tta__decode_packet(l->data + s->offset[k], s->offset[k+1] - s->offset[k],
+                                  s->pcm, len, &l->cfg))break;
+      s->packet = k;
+    }
+    size_t off = s->pos - start, take = len - off;
+    if (take > frames - done)take = frames - done;
+    memcpy(out + done * ch, s->pcm + off * ch, take * ch * sizeof *out);
+    s->pos += take;
+    done += take;
+  }
+  return done;
+}
+
 static inline int cats_tta_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
   cats_tta_config c;
@@ -645,7 +737,7 @@ static inline int cats_tta_audio_decode(const uint8_t *src, size_t n, cats_audio
     return CATS_ERR_ARG;
   }
   memset(out, 0, sizeof *out);
-  if (n < 4 || memcmp(src, "TTA1", 4)) {
+  if (n < 4 || (memcmp(src, "TTA1", 4) && memcmp(src, "ID3", 3))) {
     return CATS_ERR_FORMAT;
   }
   if (cats_tta_decode(src, n, (size_t)1 << 30, &p, &frames, &c)) {

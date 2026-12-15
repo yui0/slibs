@@ -25,10 +25,12 @@
 #include <string.h>
 #include "cats_asf.h"
 #include "cats_wmv3.h"
+#include "cats_wmv2.h"
 
 typedef struct {
   cats_asf *asf;
   cats_wmv3 *dec;
+  cats_wmv2 *dec2;                 /* WMV2 (Windows Media Video 8) */
   unsigned width, height, fps_num, fps_den;
   size_t frames;
   int64_t cur;                     /* video object index decoded last, -1 none */
@@ -70,6 +72,7 @@ static inline void cats_wmvs_close(cats_wmvs *w)
 {
   if (!w) return;
   cats_wmv3_free(w->dec);
+  cats_wmv2_free(w->dec2);
   cats_asf_close(w->asf);
   free(w->buf);
   free(w);
@@ -79,12 +82,13 @@ static inline cats_wmvs *cats_wmvs_open(const uint8_t *file, size_t n)
 {
   cats_asf *a = cats_asf_open(file, n);
   if (!a) return NULL;
-  if (!a->has_video || !a->v.count || a->vid.fourcc != 0x33564d57u /* 'WMV3' */) { cats_asf_close(a); return NULL; }
+  if (!a->has_video || !a->v.count || (a->vid.fourcc != 0x33564d57u /* 'WMV3' */ && a->vid.fourcc != 0x32564d57u /* 'WMV2' */)) { cats_asf_close(a); return NULL; }
   cats_wmvs *w = (cats_wmvs *)calloc(1, sizeof *w);
   if (!w) { cats_asf_close(a); return NULL; }
   w->asf = a;
-  w->dec = cats_wmv3_new(a->vid.extra, a->vid.extra_n, a->vid.width, a->vid.height);
-  if (!w->dec) { cats_wmvs_close(w); return NULL; }
+  if (a->vid.fourcc == 0x32564d57u) w->dec2 = cats_wmv2_new(a->vid.extra, a->vid.extra_n, a->vid.width, a->vid.height);
+  else w->dec = cats_wmv3_new(a->vid.extra, a->vid.extra_n, a->vid.width, a->vid.height);
+  if (!w->dec && !w->dec2) { cats_wmvs_close(w); return NULL; }
   w->width = a->vid.width;
   w->height = a->vid.height;
   w->cur = -1;
@@ -107,7 +111,7 @@ static inline int cats_wmvs__feed(cats_wmvs *w, size_t k)
     w->bufcap = nc;
   }
   if (cats_asf_read(w->asf, &w->asf->v, k, w->buf)) return -1;
-  return cats_wmv3_decode(w->dec, w->buf, p->size);
+  return w->dec2 ? cats_wmv2_decode(w->dec2, w->buf, p->size) : cats_wmv3_decode(w->dec, w->buf, p->size);
 }
 
 static inline int cats_wmvs_get(cats_wmvs *w, uint64_t frame, uint8_t *rgba)
@@ -132,6 +136,7 @@ static inline int cats_wmvs_get(cats_wmvs *w, uint64_t frame, uint8_t *rgba)
     for (int64_t i = from; i <= k; ++i) cats_wmvs__feed(w, (size_t)i);
     w->cur = k;
   }
+  if (w->dec2) { if (!cats_wmv2_have(w->dec2)) return -1; cats_wmv2_rgba(w->dec2, rgba); return 0; }
   return cats_wmv3_rgba(w->dec, rgba);
 }
 

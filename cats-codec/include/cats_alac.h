@@ -2747,7 +2747,7 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 #ifndef CATS_ALAC_API_V1
 #define CATS_ALAC_API_V1
 
-/* ALAC in an MP4/M4A container. */
+/* ALAC in an MP4/M4A or CAF container. */
 static inline int cats_alac_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
   cats_alac_config c;
@@ -2757,11 +2757,12 @@ static inline int cats_alac_audio_decode(const uint8_t *src, size_t n, cats_audi
     return CATS_ERR_ARG;
   }
   memset(out, 0, sizeof *out);
-  if (n < 12 || memcmp(src + 4, "ftyp", 4)) {
+  int caf = n >= 8 && !memcmp(src, "caff", 4);
+  if (!caf && (n < 12 || memcmp(src + 4, "ftyp", 4))) {
     return CATS_ERR_FORMAT;
   }
   memset(&c, 0, sizeof c);
-  if (cats_alac_decode_m4a(src, n, (size_t)1 << 30, &p, &scalars, &c) || !c.channels) {
+  if ((caf ? cats_alac_decode_caf : cats_alac_decode_m4a)(src, n, (size_t)1 << 30, &p, &scalars, &c) || !c.channels) {
     return CATS_ERR_DECODE;
   }
   out->pcm = p;
@@ -2801,6 +2802,7 @@ typedef struct cats_alac_stream {
   cats_alac_config cfg;
   uint32_t packets;
   uint64_t *off, total, pos, wpos;
+  uint64_t *start; /* packet positions only for variable-length streams */
   uint32_t *sz;
   int32_t *win;
   size_t winframes;
@@ -2808,6 +2810,7 @@ typedef struct cats_alac_stream {
 static inline void cats_alac_stream_close(cats_alac_stream *s)
 {
   if (s) {
+    free(s->start);
     free(s->off);
     free(s->sz);
     free(s->win);
@@ -2873,6 +2876,20 @@ static inline cats_alac_stream *cats_alac_stream_open(const uint8_t *file, size_
       size_t n = constant ? constant : cats_alac__cread32(sz.p + 12 + (size_t)idx * 4);
       if (!n || n > remaining)
         goto fail;
+      /* The cookie specifies a maximum. A short packet can occur anywhere.
+       * Read the sample count from the first element without decoding PCM. */
+      cats_alac__reader r = {file + (size_t)off, (n < 7 ? n : 7) * 8, 19, 0};
+      if (n < 3) goto fail;
+      unsigned header = cats_alac__get(&r, 4);
+      unsigned samples = (header & 8) ? cats_alac__get(&r, 32) : c.frame_length;
+      if (r.bad || !samples || samples > c.frame_length) goto fail;
+      if (!s->start && samples != c.frame_length && idx + 1 < packets) {
+        s->start = (uint64_t *)calloc(packets, sizeof *s->start);
+        if (!s->start) goto fail;
+        for (uint32_t k = 0; k < idx; ++k) s->start[k] = (uint64_t)k * c.frame_length;
+      }
+      if (s->start) s->start[idx] = s->total;
+      s->total += samples;
       s->off[idx] = off;
       s->sz[idx] = (uint32_t)n;
       off += n;
@@ -2881,11 +2898,11 @@ static inline cats_alac_stream *cats_alac_stream_open(const uint8_t *file, size_
   }
   if (idx != packets || run != scount)
     goto fail;
-  /* every packet but the last has frame_length frames; learn the last one's length */
+  /* Keep the full validation of the final packet. */
   if (cats_alac_decode_packet(file + (size_t)s->off[packets - 1], s->sz[packets - 1], s->cookie, s->win,
                               (size_t)c.frame_length * c.channels, &last) || !last)
     goto fail;
-  s->total = (uint64_t)(packets - 1) * c.frame_length + last;
+  if (s->total > SIZE_MAX) goto fail;
   if (info) {
     memset(info, 0, sizeof *info);
     info->frames = (size_t)s->total;
@@ -2914,12 +2931,21 @@ static inline size_t cats_alac_stream_read(cats_alac_stream *s, size_t frames, i
   while (s && done < frames && s->pos < s->total) {
     if (!s->winframes || s->pos < s->wpos || s->pos >= s->wpos + s->winframes) {
       uint32_t k = (uint32_t)(s->pos / s->cfg.frame_length);
+      if (s->start) {
+        uint32_t lo = 0, hi = s->packets;
+        while (hi - lo > 1) {
+          uint32_t mid = lo + (hi - lo) / 2;
+          if (s->start[mid] <= s->pos) lo = mid;
+          else hi = mid;
+        }
+        k = lo;
+      }
       size_t got = 0;
       s->winframes = 0;
       if (k >= s->packets || cats_alac_decode_packet(s->src + (size_t)s->off[k], s->sz[k], s->cookie, s->win,
                                                      (size_t)s->cfg.frame_length * ch, &got) || !got)
         break;
-      s->wpos = (uint64_t)k * s->cfg.frame_length;
+      s->wpos = s->start ? s->start[k] : (uint64_t)k * s->cfg.frame_length;
       s->winframes = got;
       if (s->pos < s->wpos || s->pos >= s->wpos + s->winframes)
         break;

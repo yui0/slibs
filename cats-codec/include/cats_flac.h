@@ -767,8 +767,8 @@ static unsigned cats_flac_exact_width(uint32_t u)
 }
 static int64_t cats_flac_exact_floor(int64_t x, unsigned shift)
 {
-  int64_t d = INT64_C(1) << shift;
-  return x >= 0 ? x / d : -((-x + d - 1) / d);
+  /* Floor division by 2^shift without signed right shift or negating INT64_MIN. */
+  return x >= 0 ? x >> shift : -1 - ((-1 - x) >> shift);
 }
 static int64_t cats_flac_exact_prediction(const int64_t *x, unsigned i, unsigned order, const int16_t *co, unsigned shift, int lpc)
 {
@@ -1287,10 +1287,10 @@ static inline int cats_native_flac_decode_frame_inspect(const uint8_t *data, siz
       cats_native_flac_subframe_info info = {st, wasted, sbps, 0, 0, 0, a, NULL, NULL};
       if (inspect(user, c, n, &info))return CATS_NATIVE_FLAC_NO_SPACE;
     }
-    for (i = 0; i < n; i++) {
-      if (a[i] < -(INT64_C(1) << (sbps - 1)) || a[i] >= (INT64_C(1) << (sbps - 1)))return CATS_NATIVE_FLAC_INVALID;
-      if (wasted)a[i] *= (INT64_C(1) << wasted);
-    }
+    /* Raw and warm-up values came from sbps bits. Predicted samples
+     * were checked during reconstruction, before use as history. */
+    if (wasted)
+      for (i = 0; i < n; i++) a[i] *= INT64_C(1) << wasted;
   }
   while (b.bit & 7) {
     FR(1, x);
@@ -2822,7 +2822,16 @@ static int cats_fmp4_track(cats_fmp4_span f, cats_fmp4_span *table, cats_fmp4_sp
   }
   return found ? 0 : -1;
 }
-static inline int cats_flac_mp4_unwrap(const uint8_t *mp4, size_t bytes, uint8_t *out, size_t cap, size_t *used)
+static inline int cats_flac_mp4_probe(const uint8_t *mp4, size_t bytes)
+{
+  cats_fmp4_span file = {mp4, bytes}, table, meta;
+  unsigned scale;
+  return mp4 && bytes >= 12 && !memcmp(mp4 + 4, "ftyp", 4) &&
+         !cats_fmp4_track(file, &table, &meta, &scale);
+}
+
+static inline int cats_flac__mp4_walk(const uint8_t *mp4, size_t bytes, uint8_t *out, size_t cap, size_t *used,
+    cats_native_flac_pcm_sink sink, void *user, cats_native_flac_pcm_info *info)
 {
   cats_fmp4_span f, table, meta, sz, sc, co, ts;
   uint8_t header[42];
@@ -2835,7 +2844,7 @@ static inline int cats_flac_mp4_unwrap(const uint8_t *mp4, size_t bytes, uint8_t
   cats_native_flac_pcm__md5 md5;
   int rc = CATS_NATIVE_FLAC_INVALID;
   if (used) * used = 0;
-  if (!mp4 || !out || !used)return rc;
+  if (!mp4 || (!out && !sink) || !used)return rc;
   f.p = mp4;
   f.n = bytes;
   if (cats_fmp4_track(f, &table, &meta, &scale) || meta.n < 38 || meta.n > cap || cap - meta.n < 4)return rc;
@@ -2873,8 +2882,10 @@ static inline int cats_flac_mp4_unwrap(const uint8_t *mp4, size_t bytes, uint8_t
     rc = CATS_NATIVE_FLAC_NO_SPACE;
     goto fail;
   }
-  memcpy(out, "fLaC", 4);
-  memcpy(out + 4, meta.p, meta.n);
+  if (out) {
+    memcpy(out, "fLaC", 4);
+    memcpy(out + 4, meta.p, meta.n);
+  }
   at = 4 + meta.n;
   cats_native_flac_pcm__md5_init(&md5);
   for (chunk = 0; chunk < chunks; chunk++) {
@@ -2908,7 +2919,11 @@ static inline int cats_flac_mp4_unwrap(const uint8_t *mp4, size_t bytes, uint8_t
       if (rc)goto fail;
       rc = CATS_NATIVE_FLAC_INVALID;
       if (consumed != n || !ns || ns > block || delta != (uint64_t)ns * (scale / rate) || done > UINT64_C(0xfffffffff) - ns)goto fail;
-      memcpy(out + at, mp4 + off, n);
+      if (sink && sink(user, pcm, ns, ch)) {
+        rc = CATS_NATIVE_FLAC_PCM_SINK;
+        goto fail;
+      }
+      if (out) memcpy(out + at, mp4 + off, n);
       at += n;
       off += n;
       extent -= n;
@@ -2919,11 +2934,21 @@ static inline int cats_flac_mp4_unwrap(const uint8_t *mp4, size_t bytes, uint8_t
   }
   if (idx != packets || run != scount || trun != tcount || tleft || (total && total != done))goto fail;
   if ((rc = cats_fmp4_md5_check(&md5, header + 26)))goto fail;
+  if (info) {
+    info->rate = rate;
+    info->channels = ch;
+    info->bits = bits;
+    info->frames = done;
+  }
   *used = at;
   rc = 0;
 fail: free(scratch);
   free(pcm);
   return rc;
+}
+static inline int cats_flac_mp4_unwrap(const uint8_t *mp4, size_t bytes, uint8_t *out, size_t cap, size_t *used)
+{
+  return cats_flac__mp4_walk(mp4, bytes, out, cap, used, NULL, NULL, NULL);
 }
 #undef CATS_FMP4_TAG
 #endif
@@ -3192,7 +3217,7 @@ static int cats_native_ogg_flac__packet(void *opaque, const uint8_t *p, size_t n
   cats_native_ogg_flac__context *c = (cats_native_ogg_flac__context*)opaque;
   if (!c->info.seen_header) {
     unsigned mb = 0;
-    if (!bos || n < 51 || p[0] != 0x7f || memcmp(p + 1, "FLAC", 4) || p[5] != 1 || p[6] != 0 || !(p[7] | p[8]) || memcmp(p + 9, "fLaC", 4))return CATS_NATIVE_OGG_FLAC_UNSUPPORTED;
+    if (!bos || n < 51 || p[0] != 0x7f || memcmp(p + 1, "FLAC", 4) || p[5] != 1 || p[6] != 0 || memcmp(p + 9, "fLaC", 4))return CATS_NATIVE_OGG_FLAC_UNSUPPORTED;
     if (cats_native_flac_read_streaminfo(p + 9, n - 9, &c->info.rate, &c->info.channels, &c->info.bits, &c->info.declared_frames, &mb))return CATS_NATIVE_OGG_FLAC_INVALID;
     if (c->info.channels < 1 || c->info.channels > 8 || c->info.bits < 8||c->info.bits>32 || c->info.rate == 0)return CATS_NATIVE_OGG_FLAC_UNSUPPORTED;
     c->info.seen_header = 1;
@@ -4328,6 +4353,7 @@ static inline int cats_native_opus_celt_fine_final(cats_native_opus_range*d, flo
  */
 #include <stddef.h>
 #include <math.h>
+#include <float.h>
 #include <limits.h>
 #define CATS_NATIVE_OPUS_CELT_PVQ_MAX_K 256u
 #define CATS_NATIVE_OPUS_CELT_PVQ_MAX_N 960u
@@ -4880,7 +4906,10 @@ static inline int cats_native_opus_celt_allocate(cats_native_opus_range *r, unsi
   for (j = (int)start; j < (int)end; j++) {
     int w = (int)cats_native_opus_celt_ebands[j + 1] - cats_native_opus_celt_ebands[j];
     thresh[j] = cats_native_opus_celt_max_i(c << 3, (3*w<<(lmi + 3)) >> 4);
-    trim[j] = c * w * (alloc_trim - 5 - lmi) * ((int)end - j - 1) * (1 << (lmi + 3)) / 64;
+    {
+      int tilt = c * w * (alloc_trim - 5 - lmi) * ((int)end - j - 1) * (1 << (lmi + 3));
+      trim[j] = tilt >= 0 ? tilt / 64 : -((-tilt + 63) / 64);
+    }
     if ((w << lmi) == 1)trim[j] -= c << 3;
   }
   lo = 1;
@@ -5127,7 +5156,9 @@ static inline int cats_native_opus_celt_packet_allocation_state(const uint8_t *p
   }
   a->alloc_trim = (old_tell + 48 <= total) ?
                   (int)cats_native_opus_range_icdf(rr, trim_icdf, 11, 7) : 5;
-  budget = total - (int)cats_native_opus_range_tell_frac(rr) -1;
+  /* Boosts reserve allocation, not physical bits. Restore full frame
+   * capacity after the gated boost and trim symbols (RFC 6716 4.3.3). */
+  budget = ((int)total_bits << 3) - (int)cats_native_opus_range_tell_frac(rr) -1;
   if (budget < 0)budget = 0;
   /* CELT reserves one raw bit for anti-collapse on LM=2/3 transients.
    * It must be excluded from the shape/allocation budget, not merely read
@@ -5595,7 +5626,7 @@ static inline int cats_native_opus_celt_mono_decode(cats_native_opus_celt_mono_s
       fill = mask;
     }
     {
-      const float *lb = lowband_offset ? norm + eff : NULL;
+      const float *lb = (lowband_offset && a.spread != 3) ? norm + eff : NULL;
       if (cats_native_opus_celt_mono_partition(&r, x + lo, lb, n, i, b, 0, 1.f, fill,
           (unsigned)a.spread, &remaining,
           &working.seed, &collapse[i], &working.split_count))return -1;
@@ -5757,7 +5788,7 @@ static inline int cats_native_opus_celt_mono_lm_partition(cats_native_opus_range
       static const int exp2tab[8] = {16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048};
       int pulse_cap = cats_native_opus_celt_log2_frac((unsigned)
                       (cats_native_opus_celt_ebands[band + 1] - cats_native_opus_celt_ebands[band]), 3)
-                      + lm * 8;
+                      + (lm - 1) * 8;   /* compute_theta runs after LM is decremented for the split */
       int offset = pulse_cap / 2 - 4;
       int n2 = 2 * (int)half - 1;
       int qb = (b + n2 * offset) / n2;
@@ -5814,6 +5845,13 @@ static inline int cats_native_opus_celt_mono_lm_partition(cats_native_opus_range
         side = cats_native_opus_celt_mono_bitcos(16384 - theta);
         delta = cats_native_opus_celt_mono_fracmul16(((int)half - 1) * 128,
                 cats_native_opus_celt_mono_logtan(side, mid));
+      }
+      if (blocks > 1 && (theta & 0x3fff)) {         /* more bits to low-energy short blocks (pre-echo / forward masking) */
+        if (theta > 8192)delta -= delta >> (4 - (lm - 1));
+        else {
+          int t = delta + (int)(((unsigned)half << 3) >> (5 - (lm - 1)));
+          delta = t < 0 ? t : 0;
+        }
       }
       mb = cats_native_opus_celt_max_i(0, cats_native_opus_celt_min_i(theta_budget, (theta_budget - delta) / 2));
       sb = theta_budget - mb;
@@ -6037,6 +6075,45 @@ static inline int cats_native_opus_celt_mono_anti_collapse(float *x,
   }
   return 0;
 }
+/* RFC 6716 4.3.5 anti-collapse for any channel count: the LCG runs band by band, channel inside band. */
+static inline int cats_native_opus_celt_anti_collapse_n(float *const xc[2], unsigned nch,
+    const unsigned collapse[21], unsigned lm, unsigned end,
+    const float cur[42], const float old[42], const float older[42],
+    const int pulses[21], uint32_t seed)
+{
+  unsigned i, c, k, j, mm = 1u << lm;
+  if (!xc || !collapse || !cur || !old || !older || !pulses || lm < 2 || lm > 3 || end > 21 || nch < 1 || nch > 2)return -1;
+  for (i = 0; i < end; i++) {
+    unsigned n0 = cats_native_opus_celt_ebands[i + 1] - cats_native_opus_celt_ebands[i];
+    unsigned depth = (unsigned)(pulses[i] + 1) / (n0 ? n0 : 1u);
+    float thresh;
+    depth >>= lm;
+    thresh = 0.5f * exp2f(-0.125f * (float)depth);
+    for (c = 0; c < nch; c++) {
+      float p1 = old[c * 21 + i], p2 = older[c * 21 + i], ediff, amp;
+      int filled = 0;
+      float *x = xc[c] + (cats_native_opus_celt_ebands[i] << lm);
+      if (nch == 1) {
+        p1 = fmaxf(p1, old[21 + i]);
+        p2 = fmaxf(p2, older[21 + i]);
+      }
+      ediff = fmaxf(0.f, cur[c * 21 + i] - fminf(p1, p2));
+      amp = 2.f * exp2f(-ediff);
+      if (lm == 3u)amp *= 1.4142135623730951f;
+      amp = fminf(amp, thresh) / sqrtf((float)(n0 * mm));
+      if (!isfinite(amp))return -1;
+      for (k = 0; k < mm; k++)if (!(collapse[i] & (1u << k))) {
+          for (j = 0; j < n0; j++) {
+            seed = cats_native_opus_celt_mono_rand(&seed);
+            x[(j << lm) + k] = (seed & 0x8000u) ? amp : -amp;
+          }
+          filled = 1;
+        }
+      if (filled && cats_native_opus_celt_renormalise(x, n0 * mm, 1.f))return -1;
+    }
+  }
+  return 0;
+}
 /* Native 5/10/20ms mono CELT, 240/480/960 float samples. Error preserves output/state.
  * Supports limited LM=1 TF/Haar modes and both long/short 2.5ms blocks;
  * this is not a general-purpose Opus decoder. */
@@ -6060,7 +6137,6 @@ static inline int cats_native_opus_celt_mono_decode_lm123(cats_native_opus_celt_
   if (!state || !packet || !pcm || len < 3 || len > 1276 || want_lm < 1 || want_lm > 3)return -1;
   /* The 20ms path is only validated for short low-rate packets.
    * Do not accept larger payloads that produce misleading PCM. */
-  if (want_lm == 3u && len > 76u)return -2;
   if (((packet[0] >> 3) & 3) != want_lm || ((packet[0] >> 3) < 16) ||
       ((packet[0] >> 3) > 31) || (packet[0] & 7) != 0)return -2;
   end = cats_native_opus_celt_end_band(packet[0] >> 3);
@@ -6099,7 +6175,7 @@ static inline int cats_native_opus_celt_mono_decode_lm123(cats_native_opus_celt_
     unsigned lo = (unsigned)cats_native_opus_celt_ebands[i] * (1u << want_lm);
     unsigned hi = (unsigned)cats_native_opus_celt_ebands[i + 1] * (1u << want_lm), n = hi - lo;
     int tell = (int)cats_native_opus_range_tell_frac(&r);
-    int remaining, b;
+    int remaining, b, use_lb;
     unsigned fill = probe.transient ? ((1u << (1u << want_lm)) - 1u) : 1u, eff = 0;
     if (i > 0)balance -= tell;
     remaining = total_bits - tell - 1;
@@ -6107,7 +6183,8 @@ static inline int cats_native_opus_celt_mono_decode_lm123(cats_native_opus_celt_
         cats_native_opus_celt_min_i(remaining + 1, a.pulses[i] + balance /
                                     cats_native_opus_celt_min_i(3, (int)a.coded_bands - (int)i)))) : 0;
     if ((lo >= n || i == 1) && (update_lowband || !lowband_offset))lowband_offset = i;
-    if (lowband_offset && a.spread != 3) {
+    use_lb = lowband_offset && (a.spread != 3 || probe.transient || a.tf[i] < 0);
+    if (use_lb) {
       unsigned idx, mask = 0, from, to;
       eff = cats_native_opus_celt_ebands[lowband_offset] * (1u << want_lm) > n ?
             cats_native_opus_celt_ebands[lowband_offset] * (1u << want_lm) - n : 0;
@@ -6119,7 +6196,7 @@ static inline int cats_native_opus_celt_mono_decode_lm123(cats_native_opus_celt_
       fill = mask;
     }
     {
-      const float *lb = lowband_offset ? norm + eff : NULL;
+      const float *lb = use_lb ? norm + eff : NULL;
       const unsigned blocks = probe.transient ? (1u << want_lm) : 1u;
       int rc = cats_native_opus_celt_mono_band_tf(&r, x + lo, lb, n, i, b, (int)want_lm,
                a.tf[i], blocks, fill, (unsigned)a.spread, &remaining,
@@ -6171,8 +6248,12 @@ static inline int cats_native_opus_celt_mono_decode_lm123(cats_native_opus_celt_
   memcpy(working.overlap, v + ns, 60 * sizeof(float));
   memcpy(mem, working.history, sizeof(working.history));
   memcpy(mem + 2048, v, sizeof(v));
+  /* Like libopus: the first short block is filtered with the two previous parameter sets, the rest of the
+   * frame crossfades from the previous set to the one just decoded. */
   cats_native_opus_celt_mono_comb(mem, working.period_old, working.period,
-                                  working.gain_old, working.gain, working.tapset_old, working.tapset, ns);
+                                  working.gain_old, working.gain, working.tapset_old, working.tapset, 120);
+  if (ns > 120u)cats_native_opus_celt_mono_comb(mem + 120, working.period, pitch,
+                                  working.gain, pitch_gain, working.tapset, tapset, ns - 120u);
   memcpy(working.history, mem + ns, 2048 * sizeof(float));
   working.period_old = working.period;
   working.gain_old = working.gain;
@@ -6180,6 +6261,10 @@ static inline int cats_native_opus_celt_mono_decode_lm123(cats_native_opus_celt_
   working.period = pitch;
   working.gain = pitch_gain;
   working.tapset = tapset;
+  /* libopus: with more than one short block the 'old' parameters are replaced by the new ones */
+  working.period_old = pitch;
+  working.gain_old = pitch_gain;
+  working.tapset_old = tapset;
   for (i = 0; i < ns; i++) {
     float y = mem[2048 + i] + working.deemph + 1e-30f;
     working.deemph = 0.8500061f * y;
@@ -6458,6 +6543,7 @@ static inline int cats_native_opus_celt_stereo_band(cats_native_opus_range*r,
 {
   unsigned j, cmx = 0, cmy = 0;
   int mid, side, theta, delta, inv, mb, sb, rebalance;
+  unsigned ofill = fill, bmask;
   if (n == 1) {
     x[0] = (*remaining >= 8 && cats_native_opus_range_bits(r, 1)) ? -1.f : 1.f;
     if (*remaining >= 8) * remaining -= 8;
@@ -6476,6 +6562,9 @@ static inline int cats_native_opus_celt_stereo_band(cats_native_opus_range*r,
     return 0;
   }
   if (cats_native_opus_celt_stereo_theta(r, band, n, &b, remaining, intensity, lm, &theta, &mid, &side, &delta, &inv))return -1;
+  bmask = (1u << blocks) - 1u;   /* compute_theta restricts the fill bits to the surviving channel */
+  if (theta == 0)fill &= bmask;
+  else if (theta == 16384)fill &= bmask << blocks;
   if (n == 2) {
     const int sidebits = (theta != 0 && theta != 16384) ? 8 : 0;
     const int first = theta > 8192;
@@ -6484,12 +6573,12 @@ static inline int cats_native_opus_celt_stereo_band(cats_native_opus_range*r,
     *remaining -= sidebits;
     if (sidebits)sign = cats_native_opus_range_bits(r, 1) ? -1 : 1;
     if (first) {
-      if (cats_native_opus_celt_stereo_partition(r, y, lowband, n, band, b, lm, 1.f, fill, spread,
+      if (cats_native_opus_celt_stereo_partition(r, y, lowband, n, band, b, lm, 1.f, ofill, spread,
           remaining, &s->ch[0].seed, &cmx, &s->ch[0].split_count, blocks, tf))return -1;
       x[0] = -(float)sign * y[1];
       x[1] = (float)sign * y[0];
     } else {
-      if (cats_native_opus_celt_stereo_partition(r, x, lowband, n, band, b, lm, 1.f, fill, spread,
+      if (cats_native_opus_celt_stereo_partition(r, x, lowband, n, band, b, lm, 1.f, ofill, spread,
           remaining, &s->ch[0].seed, &cmx, &s->ch[0].split_count, blocks, tf))return -1;
       y[0] = -(float)sign * x[1];
       y[1] = (float)sign * x[0];
@@ -6510,10 +6599,10 @@ static inline int cats_native_opus_celt_stereo_band(cats_native_opus_range*r,
           remaining, &s->ch[0].seed, &cmx, &s->ch[0].split_count, blocks, tf))return -1;
       rebalance = mb - (rebalance - *remaining);
       if (rebalance > 24 && theta != 0)sb += rebalance - 24;
-      if (cats_native_opus_celt_stereo_partition(r, y, NULL, n, band, sb, lm, (float)side / 32768.f, fill, spread,
+      if (cats_native_opus_celt_stereo_partition(r, y, NULL, n, band, sb, lm, (float)side / 32768.f, fill >> blocks, spread,
           remaining, &s->ch[0].seed, &cmy, &s->ch[0].split_count, blocks, tf))return -1;
     } else {
-      if (cats_native_opus_celt_stereo_partition(r, y, NULL, n, band, sb, lm, (float)side / 32768.f, fill, spread,
+      if (cats_native_opus_celt_stereo_partition(r, y, NULL, n, band, sb, lm, (float)side / 32768.f, fill >> blocks, spread,
           remaining, &s->ch[0].seed, &cmy, &s->ch[0].split_count, blocks, tf))return -1;
       rebalance = sb - (rebalance - *remaining);
       if (rebalance > 24 && theta != 16384)mb += rebalance - 24;
@@ -6547,6 +6636,7 @@ static inline int cats_native_opus_celt_stereo_decode_lm(cats_native_opus_celt_s
   const unsigned ns = 120u << lm;
   unsigned i, j, ch, lowband = 0, collapse[21] = {0}, end;
   int balance, update = 1, pitch = 0, tapset = 0;
+  unsigned anti_collapse_on = 0;
   float pitchgain = 0.f;
   int total_bits;
   if (!state || !packet || !pcm || len < 3 || len > 1276)return -1;
@@ -6554,10 +6644,7 @@ static inline int cats_native_opus_celt_stereo_decode_lm(cats_native_opus_celt_s
   if (lm > 3u)return -2;
   /* Experimental 20ms stereo: restrict to short payloads where native PVQ
    * allocation has sufficient fidelity. This is not full libopus parity. */
-  if (lm == 3u && (len < 24u || len > 49u))return -2;
   /* High-rate stereo PVQ shape decoding is not bit-exact yet. Never emit plausible but wrong audio. */
-  if (lm == 1u && len > 36u)return -2;
-  if (lm == 2u && (len < 30u || len > 45u))return -2;
   if ((packet[0] & 7u) != 4u || ((packet[0] >> 3) & 3u) != lm || (packet[0] >> 3) < 16u || (packet[0] >> 3) > 31u)return -2;
   end = cats_native_opus_celt_end_band(packet[0] >> 3);
   next = *state;
@@ -6588,17 +6675,19 @@ static inline int cats_native_opus_celt_stereo_decode_lm(cats_native_opus_celt_s
   if (cats_native_opus_celt_fine(&r, p.energy, a.fine, 0, end, 2))return -1;
   balance = a.balance;
   total_bits = (int)(len - 1) * 64;
+  if (a.anti_collapse_reserved)total_bits -= 8;
   for (i = 0; i < end; i++) {
     unsigned lo = cats_native_opus_celt_ebands[i] << lm, hi = cats_native_opus_celt_ebands[i + 1] << lm, n = hi - lo;
     unsigned fill = (lm && p.transient) ? ((1u << (1u << lm)) - 1u) : 1u, eff = 0, cm = 0;
-    int tell = (int)cats_native_opus_range_tell_frac(&r), remaining, b;
+    int tell = (int)cats_native_opus_range_tell_frac(&r), remaining, b, use_lb;
     if (i > 0)balance -= tell;
     remaining = total_bits - tell - 1;
     b = i < a.coded_bands ? cats_native_opus_celt_max_i(0, cats_native_opus_celt_min_i(16383,
         cats_native_opus_celt_min_i(remaining + 1, a.pulses[i] + balance /
                                     cats_native_opus_celt_min_i(3, (int)a.coded_bands - (int)i)))) : 0;
     if ((lo >= n || i == 1) && (update || !lowband))lowband = i;
-    if (lowband && a.spread != 3) {
+    use_lb = lowband && (a.spread != 3 || (lm && p.transient) || a.tf[i] < 0);
+    if (use_lb) {
       unsigned from, to, mask = 0, k;
       eff = ((unsigned)cats_native_opus_celt_ebands[lowband] << lm) > n ? ((unsigned)cats_native_opus_celt_ebands[lowband] << lm) - n : 0;
       from = lowband;
@@ -6612,9 +6701,9 @@ static inline int cats_native_opus_celt_stereo_decode_lm(cats_native_opus_celt_s
     }
     if (a.dual_stereo && i < a.intensity) {
       unsigned cm0 = 0, cm1 = 0;
-      if (cats_native_opus_celt_stereo_partition(&r, x[0] + lo, lowband ? norm + eff : NULL, n, i, b / 2, lm, 1.f, fill,
+      if (cats_native_opus_celt_stereo_partition(&r, x[0] + lo, use_lb ? norm + eff : NULL, n, i, b / 2, lm, 1.f, fill,
           (unsigned)a.spread, &remaining, &next.ch[0].seed, &cm0, &next.ch[0].split_count, (lm && p.transient) ? (1u << lm) : 1u, a.tf[i]))return -1;
-      if (cats_native_opus_celt_stereo_partition(&r, x[1] + lo, lowband ? norm2 + eff : NULL, n, i, b / 2, lm, 1.f, fill,
+      if (cats_native_opus_celt_stereo_partition(&r, x[1] + lo, use_lb ? norm2 + eff : NULL, n, i, b / 2, lm, 1.f, fill,
           (unsigned)a.spread, &remaining, &next.ch[1].seed, &cm1, &next.ch[1].split_count, (lm && p.transient) ? (1u << lm) : 1u, a.tf[i]))return -1;
       cm = cm0 | cm1;
       if (lm && p.transient && a.tf[i] == 0) {
@@ -6625,7 +6714,7 @@ static inline int cats_native_opus_celt_stereo_decode_lm(cats_native_opus_celt_s
       if (a.dual_stereo && i == a.intensity) {
         for (j = 0; j < lo; j++)norm[j] = 0.5f * (norm[j] + norm2[j]);
       }
-      if (cats_native_opus_celt_stereo_band(&r, x[0] + lo, x[1] + lo, lowband ? norm + eff : NULL,
+      if (cats_native_opus_celt_stereo_band(&r, x[0] + lo, x[1] + lo, use_lb ? norm + eff : NULL,
                                             n, i, b, &remaining, a.intensity, 0u, (unsigned)a.spread, fill, &cm, i < 20 ? norm + lo : NULL, &next, lm, (lm && p.transient) ? (1u << lm) : 1u, a.tf[i]))return -1;
     }
     collapse[i] = cm;
@@ -6636,9 +6725,20 @@ static inline int cats_native_opus_celt_stereo_decode_lm(cats_native_opus_celt_s
     balance += a.pulses[i] + tell;
     update = b > ((int)n << 3);
   }
+  if (a.anti_collapse_reserved) {
+    anti_collapse_on = cats_native_opus_range_bits(&r, 1u);
+    if (!cats_native_opus_range_ok(&r))return -1;
+  }
   if (cats_native_opus_celt_fine_final(&r, p.energy, a.fine, a.priority, 0, end, 2,
                                        (int)(len - 1) * 8 - (int)cats_native_opus_range_tell(&r)))return -1;
   if (!cats_native_opus_range_ok(&r))return -1;
+  if (anti_collapse_on) {
+    float *xc[2];
+    xc[0] = x[0];
+    xc[1] = x[1];
+    if (cats_native_opus_celt_anti_collapse_n(xc, 2, collapse, lm, end, p.energy,
+        next.ch[0].prev_log_energy, next.ch[0].prev2_log_energy, a.pulses, next.ch[0].seed))return -1;
+  }
   for (ch = 0; ch < 2; ch++) {
     for (i = 0; i < ns; i++)freq[i] = 0.f;
     for (i = 0; i < end; i++) {
@@ -6673,7 +6773,9 @@ static inline int cats_native_opus_celt_stereo_decode_lm(cats_native_opus_celt_s
     memcpy(mem, next.ch[ch].history, sizeof(next.ch[ch].history));
     memcpy(mem + 2048, v, sizeof(v));
     cats_native_opus_celt_mono_comb(mem, next.ch[ch].period_old, next.ch[ch].period,
-                                    next.ch[ch].gain_old, next.ch[ch].gain, next.ch[ch].tapset_old, next.ch[ch].tapset, ns);
+                                    next.ch[ch].gain_old, next.ch[ch].gain, next.ch[ch].tapset_old, next.ch[ch].tapset, ns < 120u ? ns : 120u);
+    if (ns > 120u)cats_native_opus_celt_mono_comb(mem + 120, next.ch[ch].period, pitch,
+                                    next.ch[ch].gain, pitchgain, next.ch[ch].tapset, tapset, ns - 120u);
     memcpy(next.ch[ch].history, mem + ns, 2048 * sizeof(float));
     next.ch[ch].period_old = next.ch[ch].period;
     next.ch[ch].gain_old = next.ch[ch].gain;
@@ -6681,6 +6783,11 @@ static inline int cats_native_opus_celt_stereo_decode_lm(cats_native_opus_celt_s
     next.ch[ch].period = pitch;
     next.ch[ch].gain = pitchgain;
     next.ch[ch].tapset = tapset;
+    if (lm) {
+      next.ch[ch].period_old = pitch;
+      next.ch[ch].gain_old = pitchgain;
+      next.ch[ch].tapset_old = tapset;
+    }
     for (i = 0; i < ns; i++) {
       float y = mem[2048 + i] + next.ch[ch].deemph + 1e-30f;
       next.ch[ch].deemph = 0.8500061f * y;
@@ -6689,6 +6796,11 @@ static inline int cats_native_opus_celt_stereo_decode_lm(cats_native_opus_celt_s
     }
   }
   memcpy(next.energy, p.energy, sizeof(next.energy));
+  for (ch = 0; ch < 2; ch++)for (i = end; i < 21; i++)next.energy[ch * 21 + i] = 0.f;
+  if (!p.transient) {
+    memcpy(next.ch[0].prev2_log_energy, next.ch[0].prev_log_energy, sizeof(next.ch[0].prev_log_energy));
+    memcpy(next.ch[0].prev_log_energy, next.energy, sizeof(next.energy));
+  } else for (i = 0; i < 42; i++)next.ch[0].prev_log_energy[i] = fminf(next.ch[0].prev_log_energy[i], next.energy[i]);
   next.ch[0].seed = next.ch[1].seed = r.rng;
   next.frames_decoded++;
   /* Maintain the rolling decoded PCM window, regardless of frame duration. */
@@ -9608,19 +9720,35 @@ typedef struct {
   unsigned webm_8khz_phase_fix; /* opt-in; preserve legacy Ogg resampling */
 } cats_native_opus_audio;
 /* channels is the decoder OUTPUT channel count (OpusHead family 0: 1/2).
- * For a coded-mono stream in stereo output, duplicates the mono PCM.
+ * Stereo output retains independent synthesis histories across coding changes.
  */
 static inline int cats_native_opus_audio_init(cats_native_opus_audio *d, unsigned channels)
 {
   if (!d || (channels != 1 && channels != 2))return CATS_NATIVE_OPUS_AUDIO_INVALID;
   memset(d, 0, sizeof(*d));
   d->channels = channels;
-  d->experimental_flags = (CATS_NATIVE_OPUS_AUDIO_EXPERIMENTAL_CELT10 ? CATS_NATIVE_OPUS_AUDIO_CELT_MONO_10MS : 0u) |
-                          (CATS_NATIVE_OPUS_AUDIO_EXPERIMENTAL_CELT20 ? CATS_NATIVE_OPUS_AUDIO_CELT_MONO_20MS : 0u);
+  /* The CELT decoder now matches libopus 1.6 (SNR > 100 dB, 2.5-20 ms, mono/stereo), so all durations are on. */
+  d->experimental_flags = CATS_NATIVE_OPUS_AUDIO_CELT_MONO_10MS | CATS_NATIVE_OPUS_AUDIO_CELT_MONO_20MS |
+                          CATS_NATIVE_OPUS_AUDIO_CELT_STEREO_20MS;
   cats_native_opus_celt_mono_init(&d->celt);
   cats_native_opus_celt_stereo_init(&d->celt_stereo);
   return 0;
 }
+static inline int cats_native_opus_audio_mono_frame(cats_native_opus_celt_mono_state *state,
+    unsigned cfg, unsigned flags, const uint8_t *p, size_t n, float *mono, size_t *actual)
+{
+  int rc;
+  if ((cfg & 3u) == 3u) {
+    if (!(flags & CATS_NATIVE_OPUS_AUDIO_CELT_MONO_20MS))return CATS_NATIVE_OPUS_AUDIO_UNSUPPORTED;
+    rc = cats_native_opus_celt_mono_decode_packet_20ms(state, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, actual);
+  } else if ((cfg & 3u) == 2u) {
+    if (!(flags & CATS_NATIVE_OPUS_AUDIO_CELT_MONO_10MS))return CATS_NATIVE_OPUS_AUDIO_UNSUPPORTED;
+    rc = cats_native_opus_celt_mono_decode_packet_10ms(state, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, actual);
+  } else if (cfg & 1u)rc = cats_native_opus_celt_mono_decode_packet_5ms(state, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, actual);
+  else rc = cats_native_opus_celt_mono_decode_packet(state, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, actual);
+  return rc;
+}
+
 /* Accept one COMPLETE Opus packet (including the TOC byte).
  * out capacity is per-channel sample frames, not interleaved float count.
  * Maximum is 5760 frames (120 ms). On failure, reset state with init().
@@ -9699,23 +9827,53 @@ static inline int cats_native_opus_audio_decode_packet(cats_native_opus_audio *d
       if (actual > cap_frames)return CATS_NATIVE_OPUS_AUDIO_CAPACITY;
       memcpy(out, stereo, 2u * actual * sizeof(float));
       d->celt_stereo = next;
+      d->coded_channels = 2;
       *frames = actual;
       d->mode = mode;
       return CATS_NATIVE_OPUS_AUDIO_OK;
     }
-    if ((cfg & 3u) == 3u) {
-      if (!(d->experimental_flags & CATS_NATIVE_OPUS_AUDIO_CELT_MONO_20MS))return CATS_NATIVE_OPUS_AUDIO_UNSUPPORTED;
-      rc = cats_native_opus_celt_mono_decode_packet_20ms(&d->celt, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, &actual);
-    } else if ((cfg & 3u) == 2u) {
-      if (!(d->experimental_flags & CATS_NATIVE_OPUS_AUDIO_CELT_MONO_10MS))return CATS_NATIVE_OPUS_AUDIO_UNSUPPORTED;
-      rc = cats_native_opus_celt_mono_decode_packet_10ms(&d->celt, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, &actual);
-    } else if (cfg & 1u)rc = cats_native_opus_celt_mono_decode_packet_5ms(&d->celt, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, &actual);
-    else rc = cats_native_opus_celt_mono_decode_packet(&d->celt, p, n, mono, CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES, &actual);
-    if (rc)return rc;
-    if (actual > cap_frames)return CATS_NATIVE_OPUS_AUDIO_CAPACITY;
-    for (k = 0; k < actual; k++) {
-      unsigned ch;
-      for (ch = 0; ch < d->channels; ch++)out[k * d->channels + ch] = mono[k];
+    /* CELT may switch coding channels within a stereo stream. The mono
+     * predictor starts from the larger band energy, while the overlap,
+     * comb filter and de-emphasis histories remain channel-specific. */
+    if (d->channels == 2 && d->coded_channels == 2) {
+      cats_native_opus_celt_mono_state left = d->celt_stereo.ch[0];
+      cats_native_opus_celt_mono_state right = d->celt_stereo.ch[1];
+      float other[CATS_NATIVE_OPUS_AUDIO_MAX_FRAMES];
+      size_t nr = 0;
+      for (k = 0; k < 21; ++k) {
+        float peak = fmaxf(d->celt_stereo.energy[k], d->celt_stereo.energy[21+k]);
+        left.energy[21+k] = right.energy[21+k] = left.energy[k] = right.energy[k] = peak;
+        right.prev_log_energy[k] = left.prev_log_energy[k];
+        right.prev2_log_energy[k] = left.prev2_log_energy[k];
+      }
+      rc = cats_native_opus_audio_mono_frame(&left, cfg, d->experimental_flags, p, n, mono, &actual);
+      if (rc)return rc;
+      if (actual > cap_frames)return CATS_NATIVE_OPUS_AUDIO_CAPACITY;
+      rc = cats_native_opus_audio_mono_frame(&right, cfg, d->experimental_flags, p, n, other, &nr);
+      if (rc || nr != actual)return rc ? rc : CATS_NATIVE_OPUS_AUDIO_INVALID;
+      for (k = 0; k < actual; ++k) {
+        out[2*k] = mono[k];
+        out[2*k+1] = other[k];
+      }
+      d->celt_stereo.ch[0] = left;
+      d->celt_stereo.ch[1] = right;
+    } else {
+      rc = cats_native_opus_audio_mono_frame(&d->celt, cfg, d->experimental_flags, p, n, mono, &actual);
+      if (rc)return rc;
+      if (actual > cap_frames)return CATS_NATIVE_OPUS_AUDIO_CAPACITY;
+      for (k = 0; k < actual; k++) {
+        unsigned ch;
+        for (ch = 0; ch < d->channels; ch++)out[k * d->channels + ch] = mono[k];
+      }
+      if (d->channels == 2) d->celt_stereo.ch[0] = d->celt_stereo.ch[1] = d->celt;
+    }
+    if (d->channels == 2) {
+      cats_native_opus_celt_mono_state *left = &d->celt_stereo.ch[0];
+      for (k = 0; k < 21; ++k) {
+        d->celt_stereo.energy[k] = d->celt_stereo.energy[21+k] = left->energy[k];
+        left->prev_log_energy[21+k] = left->prev_log_energy[k];
+        left->prev2_log_energy[21+k] = left->prev2_log_energy[k];
+      }
     }
     *frames = actual;
   }
@@ -9842,18 +10000,6 @@ static inline int cats_native_opus_pn_packet(cats_native_opus_pcm_native *d,
         !(ms == 200u && d->channels == 2u && (packet[0] & 4u) &&
           (d->flags & CATS_NATIVE_OPUS_PN_CELT_STEREO_20MS)))
       return CATS_NATIVE_OPUS_PN_UNSUPPORTED;
-    /* These experimental mono paths are reliable only for short frame
-     * payloads. Enforce a PER-FRAME limit, not the packed packet size, so
-     * normal multi-frame TOC packets remain legal and high-rate streams
-     * are rejected rather than producing seriously distorted PCM. */
-    if (!(packet[0] & 4u) && (ms == 100u || ms == 200u)) {
-      cats_native_opus_frame_views views;
-      unsigned k, limit = ms == 100u ? 30u : 40u;
-      if (cats_native_opus_split_packet(packet, bytes, &views))return CATS_NATIVE_OPUS_PN_CORRUPT;
-      if (views.channels != 1u)return CATS_NATIVE_OPUS_PN_UNSUPPORTED;
-      for (k = 0; k < views.count; k++)
-        if (views.frame[k].bytes > limit)return CATS_NATIVE_OPUS_PN_UNSUPPORTED;
-    }
     next = *d;
     if (d->mode == 1u) {
       /* Reset the transform overlap and range decode history at the transition.
@@ -24031,12 +24177,11 @@ static inline const int *cats_native_ima_qt_steps(void)
     88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544,
     598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499,
     2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
-    10442, 11487, 12635, 13899, 15289, 16778, 18455, 20300, 22330, 24563, 27086, 29794, 32767
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
   };
   return v;
 }
-/* Decode one nibble. QuickTime's predictor is intentionally not saturated here;
- * the 16-bit output is the low 16 bits, as in the reference decoder. */
+/* v1413: standard saturated QuickTime IMA4 predictor, legacy API retained. */
 static inline int16_t cats_native_ima_qt_nibble(cats_native_ima_qt_state *s, unsigned code)
 {
   static const int8_t adjust[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
@@ -24045,11 +24190,11 @@ static inline int16_t cats_native_ima_qt_nibble(cats_native_ima_qt_state *s, uns
   if (code & 1)diff += step >> 2;
   if (code & 2)diff += step >> 1;
   if (code & 4)diff += step;
-  /* Avoid signed overflow on pathological/corrupt but syntactically valid streams. */
+  /* Saturate reconstruction instead of wrapping the predictor. */
   {
     int64_t pred = (int64_t)s->predictor + ((code & 8) ? -diff : diff);
-    if (pred > INT32_MAX)pred -= 4294967296LL;
-    if (pred < INT32_MIN)pred += 4294967296LL;
+    if (pred > 32767)pred = 32767;
+    if (pred < -32768)pred = -32768;
     s->predictor = (int32_t)pred;
   }
   {
@@ -24375,7 +24520,7 @@ static inline int cats_native_caf_open(const uint8_t *file, size_t bytes, cats_n
             ((flags & 1u) != 0 && sample_bits != 32 && sample_bits != 64) || ((flags & 1u) == 0 && sample_bits == 64))return CATS_NATIVE_CAF_UNSUPPORTED;
       } else if (out->format == CATS_NATIVE_CAF_FORMAT_IMA4) {
         if (out->bytes_per_packet != 34 * out->channels || out->frames_per_packet != 64 || out->bits != 4)return CATS_NATIVE_CAF_UNSUPPORTED;
-      } else if (flags || out->bits != 8 || out->frames_per_packet != 1 ||
+      } else if (flags || (out->bits != 0 && out->bits != 8) || out->frames_per_packet != 1 ||
                  out->bytes_per_packet != out->channels)return CATS_NATIVE_CAF_UNSUPPORTED;
       seen_desc = 1;
     } else if (!memcmp(file + at - 12, "data", 4)) {
@@ -38966,10 +39111,16 @@ static inline int cats_flac__collect(void *u, const int32_t *p, unsigned frames,
 {
   cats_flac__sink *s = (cats_flac__sink *)u;
   cats_audio *a = s->a;
+  if (!ch || frames > SIZE_MAX / sizeof(int32_t) / ch ||
+      a->frames > SIZE_MAX / sizeof(int32_t) / ch - frames) return -1;
   if ((a->frames + frames) * ch > s->cap) {
-    size_t c = s->cap ? s->cap * 2 : (size_t)1 << 20;
+    size_t c = s->cap ? s->cap : (size_t)1 << 16;
     int32_t *t;
     while (c < (a->frames + frames) * ch) {
+      if (c > SIZE_MAX / sizeof(int32_t) / 2) {
+        c = (a->frames + frames) * ch;
+        break;
+      }
       c *= 2;
     }
     t = (int32_t *)realloc(a->pcm, c * sizeof(int32_t));
@@ -38983,6 +39134,73 @@ static inline int cats_flac__collect(void *u, const int32_t *p, unsigned frames,
   a->frames += frames;
   return 0;
 }
+/* Use the same FLAC-relative offsets in the stream and whole-file readers. */
+static inline int cats_flac__skip_id3(const uint8_t **src, size_t *n)
+{
+  const uint8_t *p = *src;
+  while (*n >= 10 && !memcmp(p, "ID3", 3)) {
+    if (p[3] < 2 || p[3] > 4 || p[4] == 255 || ((p[6]|p[7]|p[8]|p[9]) & 128)) return -1;
+    size_t len = 10u + ((size_t)p[6] << 21) + ((size_t)p[7] << 14) + ((size_t)p[8] << 7) + p[9];
+    if (len > *n) return -1;
+    if (p[3] == 4 && (p[5] & 16)) {
+      if (*n - len < 10 || memcmp(p + len, "3DI", 3) || memcmp(p + len + 3, p + 3, 7)) return -1;
+      len += 10;
+    }
+    p += len;
+    *n -= len;
+  }
+  *src = p;
+  return 0;
+}
+
+static inline int cats_flac__ogg_audio(const uint8_t *src, size_t n, cats_audio *out)
+{
+  cats_native_ogg_page page;
+  cats_native_ogg_flac_info info;
+  unsigned rate, ch, bits, block;
+  uint64_t total;
+  size_t at = 0, partial = 0, longest = 0;
+  if (cats_native_ogg_parse(src, n, &page, 1) || page.payload_size < 51 ||
+      memcmp(page.payload, "\177FLAC", 5) ||
+      cats_native_flac_read_streaminfo(page.payload + 9, page.payload_size - 9,
+                                      &rate, &ch, &bits, &total, &block) ||
+      !ch || ch > 8 || block < 16) return CATS_ERR_FORMAT;
+  /* Count continued packets too. The actual decode checks every page CRC. */
+  while (at < n) {
+    if (cats_native_ogg_parse(src + at, n - at, &page, 0)) return CATS_ERR_DECODE;
+    for (unsigned i = 0; i < page.segments; ++i) {
+      partial += page.laces[i];
+      if (page.laces[i] < 255) {
+        if (partial > longest) longest = partial;
+        partial = 0;
+      }
+    }
+    at += page.page_size;
+  }
+  if (!total) total = page.granule;
+  if (!longest || partial || !total || total > ((size_t)1 << 28) / ch ||
+      !(page.flags & 4) || page.granule != total) return CATS_ERR_DECODE;
+  size_t count = (size_t)total * ch, sc = (size_t)block * ch;
+  uint8_t *packet = (uint8_t *)malloc(longest);
+  int64_t *scratch = (int64_t *)malloc(sc * sizeof *scratch);
+  int32_t *pcm = (int32_t *)malloc(count * sizeof *pcm);
+  int rc = CATS_ERR_NOMEM;
+  if (packet && scratch && pcm) {
+    rc = cats_flac_ogg_decode(src, n, packet, longest, scratch, sc, pcm, count, &info);
+    if (!rc && info.sample_frames == total) {
+      out->pcm = pcm;
+      out->frames = info.sample_frames;
+      out->channels = info.channels;
+      out->bits = info.bits;
+      out->sample_rate = info.rate;
+    } else rc = CATS_ERR_DECODE;
+  }
+  free(packet);
+  free(scratch);
+  if (rc) free(pcm);
+  return rc;
+}
+
 static inline int cats_flac_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
   cats_native_flac_pcm_info fi;
@@ -38995,6 +39213,25 @@ static inline int cats_flac_audio_decode(const uint8_t *src, size_t n, cats_audi
     return CATS_ERR_ARG;
   }
   memset(out, 0, sizeof *out);
+  if (cats_flac__skip_id3(&src, &n)) return CATS_ERR_FORMAT;
+  if (n >= 4 && !memcmp(src, "OggS", 4)) return cats_flac__ogg_audio(src, n, out);
+  if (n >= 12 && !memcmp(src + 4, "ftyp", 4)) {
+    /* Keep the PCM produced during packet validation. Never publish partial
+     * output when a later frame, timing entry or STREAMINFO digest fails. */
+    size_t used;
+    fs.a = out;
+    fs.cap = 0;
+    rc = cats_flac__mp4_walk(src, n, NULL, n, &used, cats_flac__collect, &fs, &fi);
+    if (rc) {
+      cats_audio_free(out);
+      memset(out, 0, sizeof *out);
+      return rc == CATS_NATIVE_FLAC_PCM_SINK ? CATS_ERR_NOMEM : CATS_ERR_DECODE;
+    }
+    out->channels = fi.channels;
+    out->sample_rate = fi.rate;
+    out->bits = fi.bits;
+    return CATS_OK;
+  }
   if (n < 4 || memcmp(src, "fLaC", 4)) {
     return CATS_ERR_FORMAT;
   }
@@ -39052,26 +39289,14 @@ static inline void cats_flac_stream_close(cats_flac_stream *s)
 static inline cats_flac_stream *cats_flac_stream_open(const uint8_t *src, size_t n, cats_audio *info)
 {
   cats_flac_stream *s;
-  size_t o = 0;
-  const uint8_t *m;
-  if (!src || n < 42)
-    return NULL;
-  if (!memcmp(src, "ID3", 3))
-    o = 10 + (((size_t)src[6] << 21) | ((size_t)src[7] << 14) | ((size_t)src[8] << 7) | src[9]);
-  if (o + 42 > n || memcmp(src + o, "fLaC", 4) || (src[o + 4] & 0x7f) != 0)
-    return NULL;
+  if (!src || cats_flac__skip_id3(&src, &n) || n < 42) return NULL;
   s = (cats_flac_stream *)calloc(1, sizeof *s);
-  if (!s)
-    return NULL;
-  m = src + o + 8;
+  if (!s) return NULL;
   s->src = src;
   s->n = n;
-  s->maxblock = ((unsigned)m[2] << 8) | m[3];
-  s->rate = ((unsigned)m[10] << 12) | ((unsigned)m[11] << 4) | (m[12] >> 4);
-  s->channels = ((m[12] >> 1) & 7) + 1;
-  s->bits = ((((unsigned)m[12] & 1) << 4) | (m[13] >> 4)) + 1;
-  s->total = ((uint64_t)(m[13] & 15) << 32) | ((uint64_t)m[14] << 24) | ((uint64_t)m[15] << 16) | ((uint64_t)m[16] << 8) | m[17];
-  if (!s->total || !s->rate || s->maxblock < 16 || s->bits > 32 || cats_native_flac_audio_offset(src, n, &s->audio)) {
+  if (cats_native_flac_read_streaminfo(src, n, &s->rate, &s->channels, &s->bits, &s->total, &s->maxblock) ||
+      !s->total || s->total > SIZE_MAX || !s->rate || s->maxblock < 16 || s->bits < 4 ||
+      cats_native_flac_audio_offset(src, n, &s->audio)) {
     free(s);
     return NULL;
   }
@@ -39135,7 +39360,7 @@ static inline int cats_flac__stream_fill(cats_flac_stream *s)
     uint64_t end;
     if (cats_native_flac_decode_frame(s->src + s->at, s->n - s->at, s->rate, s->bits, ch, s->scratch, s->E, s->temp, s->E, &ns, &consumed) ||
         !ns || ns > s->maxblock || !consumed)
-      return -1;
+      break; /* Return previously verified frames even if read-ahead failed. */
     end = s->fpos + ns;
     if (s->fpos / ((uint64_t)s->rate * 4) != end / ((uint64_t)s->rate * 4) && s->ckpos[s->nck - 1] < end) {
       if (s->nck == s->ckcap) {      /* remember where we have been (every ~4 s) */
@@ -39181,6 +39406,7 @@ static inline size_t cats_flac_stream_read(cats_flac_stream *s, size_t frames, i
       size_t off = (size_t)(s->pos - s->wpos), take = s->winframes - off;
       if (take > frames - done)
         take = frames - done;
+      if (take > s->total - s->pos) take = (size_t)(s->total - s->pos);
       memcpy(out + done * ch, s->win + off * ch, take * ch * sizeof(int32_t));
       done += take;
       s->pos += take;

@@ -1901,6 +1901,32 @@ typedef struct {
 typedef struct {
   unsigned longblock, map;
 } cats_vorbis__decmode;
+static inline double cats_vorbis__win(unsigned i, unsigned n)
+{
+  double s = sin(1.57079632679489661923 * (i + 0.5) / n);
+  return sin(1.57079632679489661923 * s * s);
+}
+/* Per-stream tables for short and long blocks. Keep phase expressions
+ * identical to the direct transform, including the window rounding. */
+static inline double *cats_vorbis__rotation(unsigned n)
+{
+  const double pi = 3.14159265358979323846264338327950288;
+  double offset = (double)n / 4 + 0.5;
+  double *p = (double *)malloc((size_t)(3 * n + n / 2) * sizeof(double));
+  if (!p) return NULL;
+  for (unsigned i = 0; i < n / 2; i++) {
+    double a = 2 * pi * offset * i / n;
+    p[2*i] = cos(a);
+    p[2*i+1] = sin(a);
+    p[3*n+i] = cats_vorbis__win(i, n / 2);
+  }
+  for (unsigned i = 0; i < n; i++) {
+    double a = pi * (i + offset) / n;
+    p[n+2*i] = cos(a);
+    p[n+2*i+1] = sin(a);
+  }
+  return p;
+}
 typedef struct cats_vorbis_decoder {
   cats_vorbis_decode_info info;
   unsigned nb, nf, nr, nm, nd, prev_n, prev_next;
@@ -1910,7 +1936,7 @@ typedef struct cats_vorbis_decoder {
   cats_vorbis__decres res[64];
   cats_vorbis__decmap map[64];
   cats_vorbis__decmode mode[64];
-  double *spec,*curve,*time,*prev,*fft;
+  double *spec,*curve,*time,*prev,*fft, *rotation[2];
   uint8_t *classes;
 } cats_vorbis_decoder;
 static inline void cats_vorbis_decoder_free(cats_vorbis_decoder *d)
@@ -1926,6 +1952,8 @@ static inline void cats_vorbis_decoder_free(cats_vorbis_decoder *d)
   free(d->time);
   free(d->prev);
   free(d->fft);
+  free(d->rotation[0]);
+  free(d->rotation[1]);
   free(d->classes);
   free(d);
 }
@@ -2223,6 +2251,9 @@ static inline int cats_vorbis_decoder_init(const uint8_t *id, size_t id_n, const
   d->curve = (double*)malloc((size_t)ch * n / 2 * sizeof(double));
   d->time = (double*)malloc((size_t)ch * n * sizeof(double));
   d->prev = (double*)malloc((size_t)ch * n / 2 * sizeof(double));
+  d->rotation[0] = cats_vorbis__rotation(d->info.short_block);
+  d->rotation[1] = cats_vorbis__rotation(n);
+  if (!d->rotation[0] || !d->rotation[1]) goto fail;
   d->fft = (double*)malloc((size_t)2 * n * sizeof(double));
   d->classes = (uint8_t*)malloc((size_t)ch * (n / 2 + 256));
   if (!d->spec || !d->curve || !d->time || !d->prev || !d->fft || !d->classes)goto fail;
@@ -2364,16 +2395,14 @@ static int cats_vorbis__res_read(cats_vorbis_decoder *d, cats_vorbis__reader *r,
   return r->bad ? -1 : 0;
 }
 /* Inverse MDCT through a zero-padded, phase-rotated positive-sign FFT. */
-static void cats_vorbis__imdct(const double *spec, unsigned n, double *out, double *w)
+static void cats_vorbis__imdct(const double *spec, unsigned n, double *out, double *w, const double *p)
 {
   const double pi = 3.14159265358979323846264338327950288;
   unsigned i, j, len;
-  double offset = (double)n / 4 + 0.5;
-  memset(w, 0, (size_t)n * 2 * sizeof(*w));
+  memset(w + n, 0, (size_t)n * sizeof(*w));
   for (i = 0; i < n / 2; i++) {
-    double a = 2 * pi * offset * i / n;
-    w[2 * i] = spec[i] * cos(a);
-    w[2 * i + 1] = spec[i] * sin(a);
+    w[2*i] = spec[i] * p[2*i];
+    w[2*i+1] = spec[i] * p[2*i+1];
   }
   for (i = 1, j = 0; i < n; i++) {
     unsigned bit = n >> 1;
@@ -2405,14 +2434,8 @@ static void cats_vorbis__imdct(const double *spec, unsigned n, double *out, doub
     }
   }
   for (i = 0; i < n; i++) {
-    double a = pi * (i + offset) / n;
-    out[i] = w[2 * i] * cos(a) - w[2 * i + 1] * sin(a);
+    out[i] = w[2*i] * p[n+2*i] - w[2*i+1] * p[n+2*i+1];
   }
-}
-static inline double cats_vorbis__win(unsigned i, unsigned n)
-{
-  double s = sin(1.57079632679489661923 * (i + 0.5) / n);
-  return sin(1.57079632679489661923 * s * s);
 }
 /* Decode one complete audio packet to canonical WAVE-order interleaved f32.
  * capacity is scalar floats, not frames; output_frames counts per channel.
@@ -2499,12 +2522,13 @@ static inline int cats_vorbis_decode_packet(cats_vorbis_decoder *d, const uint8_
         x[k] *= d->curve[(size_t)c * bins + k];
         if (!isfinite(x[k]) || fabs(x[k]) > 1e24)return -1;
       }
-      cats_vorbis__imdct(x, n, t, d->fft);
-      for (k = 0; k < n; k++) {
-        if (k < ls || k >= re)t[k] = 0;
-        else if (k < le)t[k] *= cats_vorbis__win(k - ls, le - ls);
-        else if (k >= rs)t[k] *= cats_vorbis__win(re - 1 - k, re - rs);
-      }
+      const double *left = d->rotation[le - ls != small / 2] + 6 * (le - ls);
+      const double *right = d->rotation[re - rs != small / 2] + 6 * (re - rs);
+      cats_vorbis__imdct(x, n, t, d->fft, d->rotation[n != small]);
+      memset(t, 0, ls * sizeof(*t));
+      for (k = ls; k < le; k++) t[k] *= left[k - ls];
+      for (k = rs; k < re; k++) t[k] *= right[re - 1 - k];
+      memset(t + re, 0, (n - re) * sizeof(*t));
     } else memset(t, 0, (size_t)n * sizeof(double));
   }
   /* Between the two window centers, aligned across block-size changes. */
@@ -2576,6 +2600,7 @@ static inline int cats_vorbis_decode_ogg_f64(const uint8_t *data, size_t bytes, 
   size_t at = 0, headers = 0, pages = 0, frames = 0, limit = 0;
   uint32_t serial = 0, seq = 0;
   unsigned pending = 0, eos = 0, have_granule = 0, ch = 0;
+  uint64_t goff = 0;
   int rc = -1;
   if (!data || !bytes || !out || !scalar_samples)return -1;
   if (!max_frames)max_frames = 16u * 1024 * 1024;
@@ -2641,7 +2666,11 @@ static inline int cats_vorbis_decode_ogg_f64(const uint8_t *data, size_t bytes, 
       pkt.n = 0;
     }
     if (d && d->info.packets && complete && gran != UINT64_MAX) {
-      /* a granule position beyond what was decoded (older ffmpeg encoders miscount) is not fatal: keep the audio */
+      /* A cut stream may retain a nonzero granule origin. Measure it only
+       * on the first page that actually produces PCM, never on EOS. */
+      if (!have_granule && frames && !(flags & 4) && gran > frames) goff = gran - frames;
+      if (gran < goff) goto done;
+      gran -= goff;
       if (gran > frames)gran = frames;
       if (gran < frames) {
         size_t trim = frames - (size_t)gran;
@@ -2654,7 +2683,7 @@ static inline int cats_vorbis_decode_ogg_f64(const uint8_t *data, size_t bytes, 
         } else goto done;
         frames = (size_t)gran;
       }
-      have_granule = 1;
+      if (frames || old_frames) have_granule = 1;
     }
     if (pcm.n > limit && d)goto done;
     if (flags & 4) {
@@ -2885,10 +2914,17 @@ static inline int cats_vorbis_decode_ogg(const uint8_t *data, size_t bytes, size
   return 0;
 }
 
+/* Whole-file lossy PCM output. Keep the legacy 16-bit default for callers. */
+#ifndef CATS_AUDIO_DECODE_BITS
+#define CATS_AUDIO_DECODE_BITS 16
+#endif
+#if CATS_AUDIO_DECODE_BITS != 16 && CATS_AUDIO_DECODE_BITS != 24 && CATS_AUDIO_DECODE_BITS != 32
+#error "CATS_AUDIO_DECODE_BITS must be 16, 24 or 32"
+#endif
 static inline int cats_vorbis_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
   cats_vorbis_decode_info info;
-  float *pcm = NULL;
+  double *pcm = NULL;
   size_t count = 0, i;
   if (!src || !out) {
     return CATS_ERR_ARG;
@@ -2900,26 +2936,25 @@ static inline int cats_vorbis_audio_decode(const uint8_t *src, size_t n, cats_au
     return CATS_ERR_FORMAT;
   }
   /* default cap is 16M frames (~6 min): allow long files (limit ~ 1G frames) */
-  if (cats_vorbis_decode_ogg(src, n, (size_t)1 << 30, &pcm, &count, &info)) {
+  if (cats_vorbis_decode_ogg_f64(src, n, (size_t)1 << 30, &pcm, &count, &info)) {
     return CATS_ERR_DECODE;
   }
-  /* double and int32 are the same size: convert in place, no second buffer */
-  out->pcm = (int32_t *)pcm;
-  if (!count) {
-    out->pcm = (int32_t *)realloc(pcm, sizeof(int32_t));
-    if (!out->pcm) {
-      free(pcm);
-      return CATS_ERR_NOMEM;
-    }
+  out->pcm = (int32_t *)malloc((count ? count : 1) * sizeof *out->pcm);
+  if (!out->pcm) {
+    free(pcm);
+    return CATS_ERR_NOMEM;
   }
+  const double scale = (double)(1u << (CATS_AUDIO_DECODE_BITS - 1));
   for (i = 0; i < count; i++) {
-    double v = pcm[i] * 32768.0;
-    out->pcm[i] = (int32_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : floor(v + 0.5));
+    double q = floor((CATS_AUDIO_DECODE_BITS == 16 ? (double)(float)pcm[i] : pcm[i]) * scale + 0.5);
+    int32_t sample = (int32_t)(q >= scale ? scale - 1 : q < -scale ? -scale : q == q ? q : 0);
+    out->pcm[i] = sample;
   }
+  free(pcm);
   out->frames = count / info.channels;
   out->channels = info.channels;
   out->sample_rate = info.sample_rate;
-  out->bits = 16;
+  out->bits = CATS_AUDIO_DECODE_BITS;
   return CATS_OK;
 }
 
@@ -2987,7 +3022,7 @@ static inline int cats_vorbis__stream_page(cats_vorbis_stream *s, size_t k, doub
         *out = t;
         *cap = nc;
       }
-      memcpy(*out + got_total * s->ch, s->tmp, got * s->ch * sizeof(double));
+      if (got) memcpy(*out + got_total * s->ch, s->tmp, got * s->ch * sizeof(double));
       got_total += got;
     }
     s->pkt.n = 0;
@@ -3113,8 +3148,10 @@ static inline cats_vorbis_stream *cats_vorbis_stream_open(const uint8_t *data, s
     cats_vorbis_decoder_reset(s->d);
     s->pkt.n = 0;
   }
-  if (s->total <= s->goff)
+  if (s->total <= s->goff || s->total - s->goff > SIZE_MAX)
     goto fail;
+  /* The last page uses total directly, unlike intermediate pages. */
+  s->total -= s->goff;
   if (info) {
     memset(info, 0, sizeof *info);
     info->frames = (size_t)s->total;
@@ -3149,9 +3186,10 @@ static inline int cats_vorbis__stream_fill(cats_vorbis_stream *s)
   }
   end = cats_vorbis__stream_end(s, k);
   if (s->first_out && r) {
-    /* first audio: the granule counts from the first sample, extra priming output is dropped */
+    /* A non-final first audio page can trim encoder priming. If this is
+     * also the EOS page, its granule trims padding at the end instead. */
     start = 0;
-    lo = r > end ? (size_t)(r - end) : 0;
+    lo = !(s->pflag[k] & 4) && r > end ? (size_t)(r - end) : 0;
     s->first_out = 0;
   }
   keep = end > start ? (size_t)(end - start) : 0;
@@ -3168,7 +3206,7 @@ static inline int cats_vorbis__stream_fill(cats_vorbis_stream *s)
     size_t have = r > lo ? r - lo : 0;
     if (have > keep)
       have = keep;
-    if (keep)
+    if (have)
       memcpy(s->win, raw + lo * s->ch, have * s->ch * sizeof(double));
     if (have < keep)
       memset(s->win + have * s->ch, 0, (keep - have) * s->ch * sizeof(double));

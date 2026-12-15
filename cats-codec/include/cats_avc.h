@@ -33,8 +33,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__SSE2__)
-#include <emmintrin.h>
+#include "cats_simd128.h"
+#if defined(CATS_SIMD128)
 #define CATS_AVC_SIMD 1
 #endif
 
@@ -1085,6 +1085,45 @@ static inline void cats_avc__level_scale(const cats_avc__pps *p, int ls4[6][6][1
       }
 }
 
+#ifdef CATS_AVC_SIMD
+/* 4x4 transpose of int32 lanes */
+static inline void cats_avc__tr4(__m128i *r0, __m128i *r1, __m128i *r2, __m128i *r3)
+{
+  __m128i a0 = _mm_unpacklo_epi32(*r0, *r1), a1 = _mm_unpacklo_epi32(*r2, *r3), a2 = _mm_unpackhi_epi32(*r0, *r1), a3 = _mm_unpackhi_epi32(*r2, *r3);
+  *r0 = _mm_unpacklo_epi64(a0, a1); *r1 = _mm_unpackhi_epi64(a0, a1); *r2 = _mm_unpacklo_epi64(a2, a3); *r3 = _mm_unpackhi_epi64(a2, a3);
+}
+/* 4-point inverse transform on 4 independent lanes */
+static inline void cats_avc__idct4_1d_v(__m128i x0, __m128i x1, __m128i x2, __m128i x3, __m128i *o0, __m128i *o1, __m128i *o2, __m128i *o3)
+{
+  __m128i e0 = _mm_add_epi32(x0, x2), e1 = _mm_sub_epi32(x0, x2), e2 = _mm_sub_epi32(_mm_srai_epi32(x1, 1), x3), e3 = _mm_add_epi32(x1, _mm_srai_epi32(x3, 1));
+  *o0 = _mm_add_epi32(e0, e3); *o1 = _mm_add_epi32(e1, e2); *o2 = _mm_sub_epi32(e1, e2); *o3 = _mm_sub_epi32(e0, e3);
+}
+/* dst[0..n) += (v + 32) >> 6 for 8 (or 4) lanes given as two int32 vectors; n = 8 or 4 */
+static inline void cats_avc__add_row(uint8_t *dst, __m128i lo, __m128i hi, int n)
+{
+  const __m128i rnd = _mm_set1_epi32(32);
+  __m128i r = _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(lo, rnd), 6), _mm_srai_epi32(_mm_add_epi32(hi, rnd), 6));
+  __m128i d;
+  if (n == 8) d = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)dst), _mm_setzero_si128());
+  else { int t; memcpy(&t, dst, 4); d = _mm_unpacklo_epi8(_mm_cvtsi32_si128(t), _mm_setzero_si128()); }
+  __m128i o = _mm_packus_epi16(_mm_add_epi16(d, r), _mm_setzero_si128());
+  if (n == 8) _mm_storel_epi64((__m128i *)dst, o);
+  else { int t = _mm_cvtsi128_si32(o); memcpy(dst, &t, 4); }
+}
+static inline void cats_avc__idct4(int *c, uint8_t *dst, int stride)
+{
+  __m128i r0 = _mm_loadu_si128((const __m128i *)c), r1 = _mm_loadu_si128((const __m128i *)(c + 4)), r2 = _mm_loadu_si128((const __m128i *)(c + 8)), r3 = _mm_loadu_si128((const __m128i *)(c + 12));
+  __m128i t0, t1, t2, t3, o0, o1, o2, o3;
+  cats_avc__tr4(&r0, &r1, &r2, &r3);                       /* lane i = row i: columns as vectors */
+  cats_avc__idct4_1d_v(r0, r1, r2, r3, &t0, &t1, &t2, &t3);
+  cats_avc__tr4(&t0, &t1, &t2, &t3);                       /* rows of t */
+  cats_avc__idct4_1d_v(t0, t1, t2, t3, &o0, &o1, &o2, &o3);
+  {
+    const __m128i z = _mm_setzero_si128();
+    cats_avc__add_row(dst, o0, z, 4); cats_avc__add_row(dst + stride, o1, z, 4); cats_avc__add_row(dst + 2 * stride, o2, z, 4); cats_avc__add_row(dst + 3 * stride, o3, z, 4);
+  }
+}
+#else
 static inline void cats_avc__idct4(int *c, uint8_t *dst, int stride)
 {
   int t[16];
@@ -1100,6 +1139,8 @@ static inline void cats_avc__idct4(int *c, uint8_t *dst, int stride)
   }
 }
 
+#endif
+
 static inline void cats_avc__idct8_1d(const int *in, int step, int *out, int ostep)
 {
   int d0 = in[0], d1 = in[step], d2 = in[2 * step], d3 = in[3 * step], d4 = in[4 * step], d5 = in[5 * step], d6 = in[6 * step], d7 = in[7 * step];
@@ -1111,6 +1152,52 @@ static inline void cats_avc__idct8_1d(const int *in, int step, int *out, int ost
   out[4 * ostep] = b6 - b1; out[5 * ostep] = b4 - b3; out[6 * ostep] = b2 - b5; out[7 * ostep] = b0 - b7;
 }
 
+#ifdef CATS_AVC_SIMD
+static inline void cats_avc__idct8_1d_v(const __m128i d[8], __m128i o[8])
+{
+#define A_(x, y) _mm_add_epi32(x, y)
+#define S_(x, y) _mm_sub_epi32(x, y)
+#define SR_(x, n) _mm_srai_epi32(x, n)
+  __m128i a0 = A_(d[0], d[4]), a4 = S_(d[0], d[4]), a2 = S_(SR_(d[2], 1), d[6]), a6 = A_(d[2], SR_(d[6], 1));
+  __m128i b0 = A_(a0, a6), b2 = A_(a4, a2), b4 = S_(a4, a2), b6 = S_(a0, a6);
+  __m128i a1 = S_(S_(S_(d[5], d[3]), d[7]), SR_(d[7], 1)), a3 = S_(S_(A_(d[1], d[7]), d[3]), SR_(d[3], 1));
+  __m128i a5 = A_(A_(S_(d[7], d[1]), d[5]), SR_(d[5], 1)), a7 = A_(A_(A_(d[3], d[5]), d[1]), SR_(d[1], 1));
+  __m128i b1 = A_(a1, SR_(a7, 2)), b7 = S_(a7, SR_(a1, 2)), b3 = A_(a3, SR_(a5, 2)), b5 = S_(SR_(a3, 2), a5);
+  o[0] = A_(b0, b7); o[1] = A_(b2, b5); o[2] = A_(b4, b3); o[3] = A_(b6, b1);
+  o[4] = S_(b6, b1); o[5] = S_(b4, b3); o[6] = S_(b2, b5); o[7] = S_(b0, b7);
+#undef A_
+#undef S_
+#undef SR_
+}
+static inline void cats_avc__idct8(int *c, uint8_t *dst, int stride)
+{
+  __m128i X[8][2], T[8][2], d[8], o[8], A[8][2], O[8][2];
+  for (int blk = 0; blk < 2; blk++)                         /* rows 0-3 / 4-7 */
+    for (int half = 0; half < 2; half++) {                  /* columns 0-3 / 4-7 */
+      __m128i r0 = _mm_loadu_si128((const __m128i *)(c + (4 * blk + 0) * 8 + 4 * half)), r1 = _mm_loadu_si128((const __m128i *)(c + (4 * blk + 1) * 8 + 4 * half));
+      __m128i r2 = _mm_loadu_si128((const __m128i *)(c + (4 * blk + 2) * 8 + 4 * half)), r3 = _mm_loadu_si128((const __m128i *)(c + (4 * blk + 3) * 8 + 4 * half));
+      cats_avc__tr4(&r0, &r1, &r2, &r3);
+      X[4 * half + 0][blk] = r0; X[4 * half + 1][blk] = r1; X[4 * half + 2][blk] = r2; X[4 * half + 3][blk] = r3;
+    }
+  for (int blk = 0; blk < 2; blk++) {                       /* pass 1: lanes are rows */
+    for (int k = 0; k < 8; k++) d[k] = X[k][blk];
+    cats_avc__idct8_1d_v(d, o);
+    for (int k = 0; k < 8; k++) T[k][blk] = o[k];
+  }
+  for (int blk = 0; blk < 2; blk++)
+    for (int half = 0; half < 2; half++) {
+      __m128i r0 = T[4 * half + 0][blk], r1 = T[4 * half + 1][blk], r2 = T[4 * half + 2][blk], r3 = T[4 * half + 3][blk];
+      cats_avc__tr4(&r0, &r1, &r2, &r3);                    /* back to rows i = 4*blk .. of t, columns 4*half .. */
+      A[4 * blk + 0][half] = r0; A[4 * blk + 1][half] = r1; A[4 * blk + 2][half] = r2; A[4 * blk + 3][half] = r3;
+    }
+  for (int half = 0; half < 2; half++) {                    /* pass 2: lanes are columns */
+    for (int i = 0; i < 8; i++) d[i] = A[i][half];
+    cats_avc__idct8_1d_v(d, o);
+    for (int i = 0; i < 8; i++) O[i][half] = o[i];
+  }
+  for (int i = 0; i < 8; i++) cats_avc__add_row(dst + (ptrdiff_t)i * stride, O[i][0], O[i][1], 8);
+}
+#else
 static inline void cats_avc__idct8(int *c, uint8_t *dst, int stride)
 {
   int t[64], o[64];
@@ -1119,6 +1206,8 @@ static inline void cats_avc__idct8(int *c, uint8_t *dst, int stride)
   for (int i = 0; i < 8; i++)
     for (int j = 0; j < 8; j++) dst[i * stride + j] = (uint8_t)cats_avc__clip(dst[i * stride + j] + ((o[i * 8 + j] + 32) >> 6));
 }
+
+#endif
 
 /* residual scaling (8.5.12.1): c in raster order, dc already scaled when skip_dc. */
 static inline void cats_avc__dq4(int *c, const int *ls, int qp, int skip_dc)
@@ -1829,12 +1918,33 @@ static inline void cats_avc__avg_block(uint8_t *dst, const uint8_t *a, const uin
     }
     return;
   }
-  for (int r = 0; r < h; r++)
-    for (int c = 0; c < w; c++) {
+  for (int r = 0; r < h; r++) {
+    int c = 0;
+#ifdef CATS_AVC_SIMD
+    if (w0 >= -32768 && w0 <= 32767 && w1 >= -32768 && w1 <= 32767) {
+      const __m128i k = _mm_set1_epi32((int)(((unsigned)(uint16_t)w1 << 16) | (uint16_t)w0)), rnd = _mm_set1_epi32(1 << logwd), off = _mm_set1_epi32(o), z = _mm_setzero_si128();
+      for (; c + 8 <= w; c += 8) {
+        __m128i A = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(a + r * ss + c)), z), B = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(b + r * ss + c)), z);
+        __m128i lo = _mm_add_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(A, B), k), rnd), logwd + 1), off);
+        __m128i hi = _mm_add_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(A, B), k), rnd), logwd + 1), off);
+        _mm_storel_epi64((__m128i *)(dst + r * ds + c), _mm_packus_epi16(_mm_packs_epi32(lo, hi), z));
+      }
+      for (; c + 4 <= w; c += 4) {
+        int ta, tb;
+        memcpy(&ta, a + r * ss + c, 4); memcpy(&tb, b + r * ss + c, 4);
+        __m128i A = _mm_unpacklo_epi8(_mm_cvtsi32_si128(ta), z), B = _mm_unpacklo_epi8(_mm_cvtsi32_si128(tb), z);
+        __m128i lo = _mm_add_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(A, B), k), rnd), logwd + 1), off);
+        int t = _mm_cvtsi128_si32(_mm_packus_epi16(_mm_packs_epi32(lo, lo), z));
+        memcpy(dst + r * ds + c, &t, 4);
+      }
+    }
+#endif
+    for (; c < w; c++) {
       int p0 = a[r * ss + c], p1 = b[r * ss + c];
       int v = ((p0 * w0 + p1 * w1 + (1 << logwd)) >> (logwd + 1)) + o;
       dst[r * ds + c] = (uint8_t)cats_avc__clip(v);
     }
+  }
 }
 
 static inline int cats_avc__inter_pred(cats_avc *d, cats_avc__sl *s, const cats_avc__part *parts, int np, uint8_t *yp, uint8_t *const cp[2])
@@ -3665,7 +3775,7 @@ static inline cats_m4s_video *cats_m4s_video_open(const uint8_t *src, size_t n)
   while (position < n) {
     cats_h264__mp4_span1474 box;
     const uint8_t *tag;
-    if (cats_h264__mp4_box_next(file, &position, &box, &tag)) return NULL;
+    if (cats_h264__mp4_box_next(file, &position, &box, &tag)) { if (movie.p && dc) break; return NULL; }   /* trailing junk after the last box */
     if (!memcmp(tag, "moov", 4)) { if (movie.p) return NULL; movie = box; }
     else if (!memcmp(tag, "mdat", 4)) { /* back-to-back mdat boxes are merged */
       if (dc && data[dc-1].p + data[dc-1].n < box.p && box.p - (data[dc-1].p + data[dc-1].n) <= 16) data[dc-1].n = (size_t)(box.p - data[dc-1].p) + box.n;

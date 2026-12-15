@@ -750,6 +750,19 @@ static int stream_probe(Loader *l)
       return 1;
     }
   }
+  if (cats_mpgs_probe(m, (size_t)st.st_size)) {      /* mpg / mpeg: MPEG-1 video (+ MPEG audio) in a program stream */
+    size_t an = 0;
+    uint8_t *ab = NULL;
+    l->mv = cats_m4vs_open_mpg(m, (size_t)st.st_size, &ab, &an);
+    if (l->mv) {
+      if (ab) { l->xa = xa_open(ab, an); if (l->xa) l->abuf = ab; else free(ab); }
+      madvise(m, (size_t)st.st_size, MADV_NORMAL);
+      l->map = m;
+      l->map_n = (size_t)st.st_size;
+      l->stream = 1;
+      return 1;
+    }
+  }
   if (cats_ts_probe(m, (size_t)st.st_size)) {
     cats_ts *t = cats_ts_open(m, (size_t)st.st_size);
     l->sa = cats_m4s_audio_open_ts(t);

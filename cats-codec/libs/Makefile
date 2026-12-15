@@ -368,7 +368,7 @@ $(GST_TEST): tests/test_gstreamer.c $(GST_LINK)
 endif
 
 ifeq ($(WITH_LMPLAYER),1)
-$(LMPLAYER): ../lmplayer.c ../lmstream.h $(wildcard ../include/cats_opus.h ../include/cats_av1s.h ../include/cats_hevcs.h ../include/cats_ts.h ../include/cats_avi.h ../include/cats_msmpeg4.h ../include/cats_msmpeg4_tables.h ../include/cats_indeo5.h ../include/cats_mpeg4v.h ../include/cats_m4vs.h ../include/cats_mkv.h ../include/cats_avc.h ../include/cats_aac.h ../include/cats_vorbis.h ../include/cats_asf.h ../include/cats_wmvs.h ../include/cats_wmv3.h ../include/cats_vc1_tables.h ../include/cats_wmapa.h ../include/cats_wmapd.h ../include/cats_wmav.h ../include/cats_ogm.h ../include/cats_wma.h) $(SHARED) Makefile
+$(LMPLAYER): ../lmplayer.c ../lmstream.h $(wildcard ../include/cats_opus.h ../include/cats_av1s.h ../include/cats_hevcs.h ../include/cats_ts.h ../include/cats_avi.h ../include/cats_msmpeg4.h ../include/cats_msmpeg4_tables.h ../include/cats_indeo5.h ../include/cats_mpeg4v.h ../include/cats_m4vs.h ../include/cats_mkv.h ../include/cats_avc.h ../include/cats_simd128.h ../include/cats_aac.h ../include/cats_vorbis.h ../include/cats_asf.h ../include/cats_wmvs.h ../include/cats_wmv3.h ../include/cats_wmv2.h ../include/cats_vc1_tables.h ../include/cats_wmapa.h ../include/cats_wmapd.h ../include/cats_wmav.h ../include/cats_ogm.h ../include/cats_mpgs.h ../include/cats_wma.h) $(SHARED) Makefile
 	$(CC) -std=gnu11 -O2 -fPIE -I../include -Iinclude $(CPPFLAGS) $(LMPLAYER_CFLAGS) $(LDFLAGS) $< $(SHARED) $(LMPLAYER_LIBS) \
 	  -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../$(notdir $(LIBDIR))/cats-libav' -o $@
 endif

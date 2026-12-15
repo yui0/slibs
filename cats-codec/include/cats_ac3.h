@@ -3179,7 +3179,7 @@ static inline void cats_ac3__middle(const int32_t *c, unsigned stride, unsigned 
     x[n] = -sum / 4194304.0;
   }
 }
-static inline void cats_ac3__synth(cats_ac3_decoder *d, unsigned j, const int32_t *c, unsigned short_block, const double win[512], float *out, unsigned channels, unsigned map)
+static inline void cats_ac3__synth(cats_ac3_decoder *d, unsigned j, const int32_t *c, unsigned short_block, const double win[512], double *out, unsigned channels, unsigned map)
 {
   double x[256];
   if (short_block) {
@@ -3187,13 +3187,13 @@ static inline void cats_ac3__synth(cats_ac3_decoder *d, unsigned j, const int32_
     cats_ac3__middle(c + 1, 2, 128, x + 128);
   } else cats_ac3__middle(c, 1, 256, x);
   for (unsigned k = 0; k < 128; k++) {
-    out[k * channels + map] = (float)(d->overlap[j][k] * win[255 - k] - x[127 - k] * win[k]);
-    out[(255 - k)*channels + map] = (float)(d->overlap[j][k] * win[k] + x[127 - k] * win[255 - k]);
+    out[k * channels + map] = (d->overlap[j][k] * win[255 - k] - x[127 - k] * win[k]);
+    out[(255 - k)*channels + map] = (d->overlap[j][k] * win[k] + x[127 - k] * win[255 - k]);
   }
   memcpy(d->overlap[j], x + 128, 128 * sizeof(double));
 }
 
-static inline int cats_ac3__decode_block(cats_ac3__reader *r, cats_ac3__frame *f, cats_ac3_decoder *d, unsigned b, const double win[512], float *out)
+static inline int cats_ac3__decode_block(cats_ac3__reader *r, cats_ac3__frame *f, cats_ac3_decoder *d, unsigned b, const double win[512], double *out)
 {
   unsigned ch = f->info.channels, mode = f->info.acmod, sw[7] = {0}, dither[7] = {0};
   for (unsigned j = 1; j <= f->full; j++)sw[j] = f->sw_syntax ? cats_ac3__get(r, 1) : 0;
@@ -3309,9 +3309,9 @@ static inline int cats_ac3__decode_block(cats_ac3__reader *r, cats_ac3__frame *f
 }
 /* One complete CRC-checked syncframe. On failure state/output/info are not
  * modified. Call init once, then maintain decoder across adjacent frames. */
-static inline int cats_ac3__decode_frame_info_v1649(cats_ac3_decoder *state, const uint8_t *p, size_t n, float *pcm, size_t pcm_capacity, cats_ac3_decode_info *info, const cats_ac3_decode_info *parsed)
+static inline int cats_ac3__decode_frame_pcm(cats_ac3_decoder *state, const uint8_t *p, size_t n, float *pcm, int32_t *integer, unsigned bits, size_t pcm_capacity, cats_ac3_decode_info *info, const cats_ac3_decode_info *parsed)
 {
-  if (!state || !p || !pcm || !parsed)return -1;
+  if (!state || !p || (!pcm && !integer) || !parsed)return -1;
   cats_ac3_decode_info z = *parsed;
   if (n != z.frame_bytes || pcm_capacity < z.samples_per_channel * z.channels)return -1;
   if (z.enhanced) {
@@ -3333,13 +3333,28 @@ static inline int cats_ac3__decode_frame_info_v1649(cats_ac3_decoder *state, con
   cats_ac3__reader r = {p, 0, n * 8 - 16, 0};
   if (cats_ac3__parse_frame(&r, &f, &z))return -1;
   double win[512];
-  float tmp[1536 * 6];
+  double tmp[1536 * 6];
   cats_ac3__window(win);
   for (unsigned b = 0; b < z.blocks; b++)if (cats_ac3__decode_block(&r, &f, &d, b, win, tmp + b * 256 * z.channels))return -1;
-  memcpy(pcm, tmp, z.samples_per_channel * z.channels * sizeof(float));
+  size_t count = z.samples_per_channel * z.channels;
+  if (integer) {
+    const double scale = ldexp(1.0, (int)bits - 1);
+    for (size_t i = 0; i < count; i++) {
+      /* Preserve legacy S16 rounding. Higher widths use the overlap sum directly. */
+      double v = bits == 16 ? (double)(float)tmp[i] : tmp[i];
+      double q = floor(v * scale + 0.5);
+      integer[i] = (int32_t)(q >= scale ? scale - 1 : q < -scale ? -scale : q == q ? q : 0);
+    }
+  } else {
+    for (size_t i = 0; i < count; i++) pcm[i] = (float)tmp[i];
+  }
   *state = d;
   if (info) * info = f.info;
   return 0;
+}
+static inline int cats_ac3__decode_frame_info_v1649(cats_ac3_decoder *state, const uint8_t *p, size_t n, float *pcm, size_t pcm_capacity, cats_ac3_decode_info *info, const cats_ac3_decode_info *parsed)
+{
+  return cats_ac3__decode_frame_pcm(state, p, n, pcm, NULL, 0, pcm_capacity, info, parsed);
 }
 static inline int cats_ac3_decode_frame(cats_ac3_decoder *state, const uint8_t *p, size_t n, float *pcm, size_t pcm_capacity, cats_ac3_decode_info *info)
 {
@@ -3436,9 +3451,10 @@ static inline int cats_eac3_surround_decode_v1649(cats_eac3_surround_decoder_v16
   return 0;
 }
 /* Strict contiguous syncframes; bounded allocation and atomic publication. */
-static inline int cats_ac3_decode(const uint8_t *p, size_t n, size_t max_pcm_bytes, float **out, size_t *samples, cats_ac3_decode_info *info)
+static inline int cats_ac3__decode_pcm(const uint8_t *p, size_t n, size_t max_pcm_bytes, float **out, int32_t **integer, unsigned bits, size_t *samples, cats_ac3_decode_info *info)
 {
-  if (!p || !n || !out || !samples || !max_pcm_bytes)return -1;
+  if (!p || !n || (!out && !integer) || !samples || !max_pcm_bytes)return -1;
+  const size_t stride = integer ? sizeof(int32_t) : sizeof(float);
   size_t at = 0, count = 0, frames = 0;
   cats_ac3_decode_info z, first;
   memset(&first, 0, sizeof(first));
@@ -3447,12 +3463,12 @@ static inline int cats_ac3_decode(const uint8_t *p, size_t n, size_t max_pcm_byt
     if (!frames)first = z;
     else if (first.sample_rate != z.sample_rate || first.acmod != z.acmod || first.lfe != z.lfe || first.enhanced != z.enhanced)return -1;
     size_t need = z.samples_per_channel * z.channels;
-    if (count > max_pcm_bytes / sizeof(float) || need > max_pcm_bytes / sizeof(float) - count)return -1;
+    if (count > max_pcm_bytes / stride || need > max_pcm_bytes / stride - count)return -1;
     count += need;
     frames++;
     at += z.frame_bytes;
   }
-  float *data = (float*)malloc(count * sizeof(float));
+  void *data = malloc(count * stride);
   if (!data)return -1;
   cats_ac3_decoder d;
   cats_ac3_decoder_init(&d);
@@ -3460,7 +3476,8 @@ static inline int cats_ac3_decode(const uint8_t *p, size_t n, size_t max_pcm_byt
   size_t pos = 0;
   first.coupled_blocks = first.short_blocks = first.dithered_coefficients = 0;
   while (at < n) {
-    if (cats_ac3_probe_frame(p + at, n - at, &z) || cats_ac3_decode_frame(&d, p + at, z.frame_bytes, data + pos, count - pos, &z)) {
+    if (cats_ac3_probe_frame(p + at, n - at, &z) || cats_ac3__decode_frame_pcm(&d, p + at, z.frame_bytes,
+        integer ? NULL : (float *)data + pos, integer ? (int32_t *)data + pos : NULL, bits, count - pos, &z, &z)) {
       free(data);
       return -1;
     }
@@ -3480,10 +3497,15 @@ static inline int cats_ac3_decode(const uint8_t *p, size_t n, size_t max_pcm_byt
   first.frames = frames;
   first.frame_bytes = n;
   first.samples_per_channel = count / first.channels;
-  *out = data;
+  if (integer) *integer = (int32_t *)data;
+  else *out = (float *)data;
   *samples = count;
   if (info) * info = first;
   return 0;
+}
+static inline int cats_ac3_decode(const uint8_t *p, size_t n, size_t max_pcm_bytes, float **out, size_t *samples, cats_ac3_decode_info *info)
+{
+  return cats_ac3__decode_pcm(p, n, max_pcm_bytes, out, NULL, 0, samples, info);
 }
 /* v1650: native conventional stereo channel coupling (A/52 sections
  * 7.4, 8.2.4-5, Annex E). No enhanced coupling, SPX or short windows.
@@ -5193,11 +5215,17 @@ static inline int cats_eac3_audio_encode(const cats_audio *in, const cats_option
   return cats_ac3__audio_encode(in, opt, out, out_n, 1);
 }
 
+/* Whole-file lossy PCM output. Keep the legacy 16-bit default for callers. */
+#ifndef CATS_AUDIO_DECODE_BITS
+#define CATS_AUDIO_DECODE_BITS 16
+#endif
+#if CATS_AUDIO_DECODE_BITS != 16 && CATS_AUDIO_DECODE_BITS != 24 && CATS_AUDIO_DECODE_BITS != 32
+#error "CATS_AUDIO_DECODE_BITS must be 16, 24 or 32"
+#endif
 static inline int cats_ac3__audio_decode(const uint8_t *src, size_t n, cats_audio *out, unsigned enhanced)
 {
   cats_ac3_decode_info info;
-  float *pcm = NULL;
-  size_t count = 0, i;
+  size_t count = 0;
   if (!src || !out) {
     return CATS_ERR_ARG;
   }
@@ -5211,23 +5239,13 @@ static inline int cats_ac3__audio_decode(const uint8_t *src, size_t n, cats_audi
   if ((unsigned)((src[5] >> 3) > 10) != enhanced) {
     return CATS_ERR_FORMAT;
   }
-  if (cats_ac3_decode(src, n, (size_t)1 << 28, &pcm, &count, &info)) {
+  if (cats_ac3__decode_pcm(src, n, (size_t)1 << 28, NULL, &out->pcm, CATS_AUDIO_DECODE_BITS, &count, &info)) {
     return CATS_ERR_DECODE;
   }
-  out->pcm = (int32_t *)malloc(count * sizeof *out->pcm);
-  if (!out->pcm) {
-    free(pcm);
-    return CATS_ERR_NOMEM;
-  }
-  for (i = 0; i < count; i++) {
-    double v = pcm[i] * 32768.0;
-    out->pcm[i] = (int32_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : floor(v + 0.5));
-  }
-  free(pcm);
   out->frames = count / info.channels;
   out->channels = info.channels;
   out->sample_rate = info.sample_rate;
-  out->bits = 16;
+  out->bits = CATS_AUDIO_DECODE_BITS;
   return CATS_OK;
 }
 

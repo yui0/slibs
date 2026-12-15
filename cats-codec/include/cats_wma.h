@@ -4022,8 +4022,16 @@ static inline int cats_wma__demux(const uint8_t *src, size_t n, cats_wma_config 
     return CATS_OK;
   }
 }
+/* Whole-file lossy PCM output. Keep the legacy 16-bit default for callers. */
+#ifndef CATS_AUDIO_DECODE_BITS
+#define CATS_AUDIO_DECODE_BITS 16
+#endif
+#if CATS_AUDIO_DECODE_BITS != 16 && CATS_AUDIO_DECODE_BITS != 24 && CATS_AUDIO_DECODE_BITS != 32
+#error "CATS_AUDIO_DECODE_BITS must be 16, 24 or 32"
+#endif
 static inline int cats_wma_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
+  const double scale = (double)(1u << (CATS_AUDIO_DECODE_BITS - 1));
   cats_wma_config cfg;
   cats_wma__params p;
   cats_wma__trie sf, tr[6];
@@ -4088,9 +4096,8 @@ static inline int cats_wma_audio_decode(const uint8_t *src, size_t n, cats_audio
       for (i = 0; i < p.n; i++) {
         double v = o[i] + y[i];
         size_t t = f * p.n + i; /* output index of the finished half-block */
-        int32_t s = (int32_t)floor(v + 0.5);
-        if (s > 32767) s = 32767;
-        if (s < -32768) s = -32768;
+        double q = floor(v * (scale / 32768.0) + 0.5);
+        int32_t s = (int32_t)(q >= scale ? scale - 1 : q < -scale ? -scale : q == q ? q : 0);
         if (t >= skip && t - skip < total - skip) pcm[(t - skip) * cfg.channels + ch] = s;
         o[i] = y[p.n + i];
       }
@@ -4101,7 +4108,7 @@ static inline int cats_wma_audio_decode(const uint8_t *src, size_t n, cats_audio
   out->frames = total > skip ? total - skip : 0;
   out->channels = cfg.channels;
   out->sample_rate = cfg.sample_rate;
-  out->bits = 16;
+  out->bits = CATS_AUDIO_DECODE_BITS;
   pcm = NULL;
   rc = CATS_OK;
 done:
