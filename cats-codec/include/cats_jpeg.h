@@ -1707,21 +1707,79 @@ static int cats_jpg_round_int(double v)
 {
   return v < 0 ? -cats_jpg_floor_int(-v + 0.5) : cats_jpg_floor_int(v + 0.5);
 }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__FMA__)
+/* Four independent samples per vector. Keep the scalar operation order
+   and double precision, including at half-integer rounding boundaries. */
+#if !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+__attribute__((target("avx")))
+static void cats_jpg_idct_avx(const int coef[64], const unsigned short q[64],
+                              const double b[8][8], unsigned char out[64])
+{
+  typedef double vec4 __attribute__((vector_size(32)));
+  vec4 deq[8][2], transposed[2][8];
+  for (int x = 0; x < 8; x += 4)
+    for (int u = 0; u < 8; u++) {
+      vec4 basis = {b[x][u], b[x+1][u], b[x+2][u], b[x+3][u]};
+      transposed[x / 4][u] = basis;
+    }
+  for (int v = 0; v < 8; v++) {
+    for (int h = 0; h < 2; h++) {
+      int i = 8 * v + 4 * h;
+      vec4 c = {(double)coef[i], (double)coef[i+1], (double)coef[i+2], (double)coef[i+3]};
+      vec4 scale = {(double)q[i], (double)q[i+1], (double)q[i+2], (double)q[i+3]};
+      deq[v][h] = c * scale;
+    }
+  }
+  for (int y = 0; y < 8; y++) {
+    vec4 lo = {0}, hi = {0};
+    for (int v = 0; v < 8; v++) {
+      lo += deq[v][0] * b[y][v];
+      hi += deq[v][1] * b[y][v];
+    }
+    double t[8];
+    memcpy(t, &lo, sizeof lo);
+    memcpy(t + 4, &hi, sizeof hi);
+    for (int x = 0; x < 8; x += 4) {
+      vec4 sum = {0};
+      for (int u = 0; u < 8; u++) {
+        sum += transposed[x / 4][u] * t[u];
+      }
+      sum = sum * 0.25 + 128.5;
+      for (int i = 0; i < 4; i++)
+        out[y * 8 + x + i] = (unsigned char)cats_jpg_clamp(cats_jpg_floor_int(sum[i]));
+    }
+  }
+}
+#endif
 static void cats_jpg_idct(const int qcoef[64], const unsigned short q[64],
                           const double b[8][8], unsigned char out[64])
 {
-  double t[8][8];
-  int y, x, u, v;
-  for (y = 0; y < 8; y++) for (u = 0; u < 8; u++) {
-      double a = 0;
-      for (v = 0; v < 8; v++) a += b[y][v] * ((double)qcoef[v * 8 + u] * q[v * 8 + u]);
-      t[y][u] = a;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__FMA__)
+  if (__builtin_cpu_supports("avx")) {
+    cats_jpg_idct_avx(qcoef, q, b, out);
+    return;
+  }
+#endif
+  /* Dequantize once. Accumulate independent columns in parallel while
+     preserving the summation order of each output sample. */
+  double t[8][8] = {{0}}, row[8];
+  for (int v = 0; v < 8; v++) {
+    for (int u = 0; u < 8; u++)
+      row[u] = (double)qcoef[v * 8 + u] * q[v * 8 + u];
+    for (int y = 0; y < 8; y++)
+      for (int u = 0; u < 8; u++) t[y][u] += b[y][v] * row[u];
+  }
+  for (int y = 0; y < 8; y++) {
+    for (int x = 0; x < 8; x++) {
+      double a = b[x][0] * t[y][0] + b[x][1] * t[y][1]
+               + b[x][2] * t[y][2] + b[x][3] * t[y][3]
+               + b[x][4] * t[y][4] + b[x][5] * t[y][5]
+               + b[x][6] * t[y][6] + b[x][7] * t[y][7];
+      out[y * 8 + x] = (unsigned char)cats_jpg_clamp(cats_jpg_floor_int(a * 0.25 + 128.5));
     }
-  for (y = 0; y < 8; y++) for (x = 0; x < 8; x++) {
-      double a = 0;
-      for (u = 0; u < 8; u++) a += b[x][u] * t[y][u];
-      out[y * 8 + x] = (unsigned char)cats_jpg_clamp((int)cats_jpg_floor_int(a * 0.25 + 128.5));
-    }
+  }
 }
 static void cats_jpg_fdct(const unsigned char input[64], const unsigned char q[64],
                           const double b[8][8], int output[64])
@@ -1742,6 +1800,7 @@ static void cats_jpg_fdct(const unsigned char input[64], const unsigned char q[6
 }
 
 typedef struct cats_jpg_huff {
+  unsigned short prefix[256]; /* high byte: bit count, low byte: symbol */
   unsigned char counts[16], vals[256];
   unsigned short codes[256];
   unsigned char sizes[256];
@@ -1753,6 +1812,7 @@ static int cats_jpg_huff_init(cats_jpg_huff *h)
   for (i = 0; i < 16; i++) n += h->counts[i];
   if (n < 1 || n > 256) return 0;
   h->n = n;
+  memset(h->prefix, 0, sizeof h->prefix);
   for (i = 1; i <= 16; i++) {
     if (h->counts[i - 1]) {
       h->mincode[i] = code;
@@ -1763,6 +1823,11 @@ static int cats_jpg_huff_init(cats_jpg_huff *h)
     }
     for (j = 0; j < h->counts[i - 1]; j++) {
       if (code >= (1 << i)) return 0;
+      if (i <= 8) {
+        int start = code << (8 - i);
+        for (int z = 0; z < (1 << (8 - i)); z++)
+          h->prefix[start + z] = (unsigned short)((i << 8) | h->vals[k]);
+      }
       h->codes[h->vals[k]] = (unsigned short)code;
       h->sizes[h->vals[k]] = (unsigned char)i;
       ++code;
@@ -1801,23 +1866,61 @@ static int cats_jpg_bit(cats_jpg_bits *bs)
   x = (int)((bs->data >> (--bs->nbits)) & 1u);
   return x;
 }
+/* Buffer whole entropy bytes only. Never read through a marker, even
+   when a Huffman code ends in the last few bits before a restart. */
+static inline void cats_jpg_fill(cats_jpg_bits *bs)
+{
+  if (bs->nbits >= 16) return;
+  const unsigned char *p = bs->p;
+  if (bs->end - p >= 4) {
+    uint32_t w = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                 ((uint32_t)p[2] << 8) | p[3];
+    uint32_t inv = ~w;
+    if (!((inv - 0x01010101u) & ~inv & 0x80808080u)) {
+      bs->data = (bs->data << 32) | w;
+      bs->nbits += 32;
+      bs->p += 4;
+      return;
+    }
+  }
+  while (bs->nbits < 16 && p < bs->end) {
+    unsigned byte = *p;
+    if (byte == 255) {
+      if (bs->end - p < 2 || p[1]) break;
+      p++;
+    }
+    bs->data = (bs->data << 8) | byte;
+    bs->nbits += 8;
+    p++;
+  }
+  bs->p = p;
+}
 static int cats_jpg_get(cats_jpg_bits *bs, int n)
 {
-  int x = 0, i, bit;
-  if (n < 0 || n > 16) {
+  if (n < 0 || n > 16 || bs->error) {
     bs->error = 1;
     return -1;
   }
-  for (i = 0; i < n; i++) {
-    bit = cats_jpg_bit(bs);
-    if (bit < 0)return -1;
-    x = (x << 1) | bit;
+  if (bs->nbits < n) cats_jpg_fill(bs);
+  if (bs->nbits >= n) {
+    bs->nbits -= n;
+    return (int)((bs->data >> bs->nbits) & ((1u << n) - 1));
   }
-  return x;
+  bs->error = 1;
+  return -1;
 }
 static int cats_jpg_symbol(cats_jpg_bits *bs, const cats_jpg_huff *h)
 {
   int i, code = 0, bit, idx;
+  if (bs->error) return -1;
+  cats_jpg_fill(bs);
+  if (bs->nbits >= 8) {
+    unsigned entry = h->prefix[(bs->data >> (bs->nbits - 8)) & 255];
+    if (entry) {
+      bs->nbits -= entry >> 8;
+      return entry & 255;
+    }
+  }
   for (i = 1; i <= 16; i++) {
     bit = cats_jpg_bit(bs);
     if (bit < 0)return -1;
@@ -1860,10 +1963,10 @@ typedef struct cats_jpg_decoder {
   cats_jpg_huff huff[2][4];
   cats_jpg_comp comp[3];
 } cats_jpg_decoder;
-static int cats_jpg_block(cats_jpg_bits *bs, cats_jpg_decoder *d, cats_jpg_comp *c,
-                          unsigned char out[64])
+static int cats_jpg_coefficients(cats_jpg_bits *bs, cats_jpg_decoder *d, cats_jpg_comp *c,
+                          int coef[64])
 {
-  int coef[64] = {0};
+  memset(coef, 0, 64 * sizeof(int));
   int s, delta, k = 1, run, sz, v;
   const cats_jpg_huff *dc = &d->huff[0][c->dc],*ac = &d->huff[1][c->ac];
   s = cats_jpg_symbol(bs, dc);
@@ -1873,6 +1976,23 @@ static int cats_jpg_block(cats_jpg_bits *bs, cats_jpg_decoder *d, cats_jpg_comp 
   c->pred += delta;
   coef[0] = c->pred;
   while (k < 64) {
+    /* Decode run, magnitude and sign together for common short codes. */
+    cats_jpg_fill(bs);
+    if (bs->nbits >= 16) {
+      unsigned bits = (unsigned)(bs->data >> (bs->nbits - 16));
+      unsigned entry = ac->prefix[(bits >> 8) & 255];
+      unsigned len = entry >> 8, size = entry & 15;
+      if (len && size && size <= 10 && len + size <= 16) {
+        unsigned sign = 1u << (size - 1);
+        unsigned mask = 2 * sign - 1;
+        int value = (int)((bits >> (16 - len - size)) & mask);
+        bs->nbits -= len + size;
+        k += (entry >> 4) & 15;
+        if (k >= 64) return 0;
+        coef[cats_jpg_zig[k++]] = value < (int)sign ? value - (int)mask : value;
+        continue;
+      }
+    }
     s = cats_jpg_symbol(bs, ac);
     if (s < 0)return 0;
     if (s == 0)break;
@@ -1888,12 +2008,12 @@ static int cats_jpg_block(cats_jpg_bits *bs, cats_jpg_decoder *d, cats_jpg_comp 
     if (k >= 64 || sz > 10 || !cats_jpg_receive(bs, sz, &v))return 0;
     coef[cats_jpg_zig[k++]] = v;
   }
-  cats_jpg_idct(coef, d->quant[c->tq], cats_jpg_basis, out);
   return !bs->error;
 }
 static int cats_jpg_restart(cats_jpg_bits *bs, int expected)
 {
   int marker;
+  if (bs->nbits >= 8) return 0;
   bs->nbits = 0;
   if (bs->end - bs->p < 2 || *bs->p++ != 255)return 0;
   do {
@@ -2187,7 +2307,7 @@ static int cats_jpg_prog_scan(cats_jpg_decoder *d, cats_jpg_prog_comp pc[3],
     }
   }
   if (eobrun)return 0;
-  if (bs.p >= end || *bs.p != 255)return 0;
+  if (bs.nbits >= 8 || bs.p >= end || *bs.p != 255)return 0;
   *next = bs.p;
   for (i = 0; i < ns; i++)for (j = (int)ss; j <= (int)se; j++)pc[indices[i]].stage[j] = (unsigned char)al;
   return 1;
@@ -2265,11 +2385,11 @@ static void cats_jpg_up_row(const cats_jpg_plane *pl, unsigned dw, unsigned dh, 
   }
 }
 
-static int cats_jpg_planes_finish(const cats_jpg_decoder *d, const cats_jpg_plane pl[3], unsigned char *out)
+static int cats_jpg_finish_rows(const cats_jpg_decoder *d, const cats_jpg_plane pl[3], unsigned char *out, unsigned first, unsigned last)
 {
   unsigned w = d->w, h = d->h, x, y;
   if (d->nc == 1) {
-    for (y = 0; y < h; y++) memcpy(out + (size_t)y * w, pl[0].p + (size_t)y * pl[0].stride, w);
+    for (y = first; y < last; y++) memcpy(out + (size_t)y * w, pl[0].p + (size_t)y * pl[0].stride, w);
     return 1;
   }
   {
@@ -2296,7 +2416,7 @@ static int cats_jpg_planes_finish(const cats_jpg_decoder *d, const cats_jpg_plan
       if (d->mh % (unsigned)c->h || d->mv % (unsigned)c->v || fh[i] > 2 || fv[i] > 2) fh[i] = fv[i] = 0;
       if (i) { row[i] = (unsigned char *)malloc(w + 2); if (!row[i]) { free(row[1]); free(tmp); return 0; } }
     }
-    for (y = 0; y < h; y++) {
+    for (y = first; y < last; y++) {
       const unsigned char *yr = pl[0].p + (size_t)y * pl[0].stride;
       unsigned char *o = out + (size_t)y * w * 3;
       for (i = 1; i < 3; i++) {
@@ -2317,6 +2437,75 @@ static int cats_jpg_planes_finish(const cats_jpg_decoder *d, const cats_jpg_plan
     free(row[1]); free(row[2]); free(tmp);
   }
   return 1;
+}
+
+#ifdef CATS_JPEG_PTHREADS
+#include <pthread.h>
+/* Entropy decoding is sequential. Double-buffer batches so the previous
+   batch can be transformed while the next one is being read. */
+typedef struct {
+  int coef[64];
+  const unsigned short *quant;
+  unsigned char *dst;
+  size_t stride;
+} cats_jpg_work;
+typedef struct {
+  cats_jpg_work blocks[4096];
+  unsigned count;
+} cats_jpg_batch;
+
+static void *cats_jpg_transform_batch(void *arg)
+{
+  cats_jpg_batch *batch = (cats_jpg_batch *)arg;
+  for (unsigned i = 0; i < batch->count; i++) {
+    cats_jpg_work *w = &batch->blocks[i];
+    unsigned char block[64];
+    cats_jpg_idct(w->coef, w->quant, cats_jpg_basis, block);
+    for (unsigned y = 0; y < 8; y++)
+      memcpy(w->dst + y * w->stride, block + y * 8, 8);
+  }
+  return NULL;
+}
+
+typedef struct {
+  const cats_jpg_decoder *d;
+  const cats_jpg_plane *pl;
+  unsigned char *out;
+  unsigned first, last;
+  int ok;
+} cats_jpg_rows;
+
+static void *cats_jpg_convert_rows(void *arg)
+{
+  cats_jpg_rows *r = (cats_jpg_rows *)arg;
+  r->ok = cats_jpg_finish_rows(r->d, r->pl, r->out, r->first, r->last);
+  return NULL;
+}
+#endif
+
+static int cats_jpg_planes_finish(const cats_jpg_decoder *d, const cats_jpg_plane pl[3], unsigned char *out)
+{
+#ifdef CATS_JPEG_PTHREADS
+  if (d->nc == 3 && (size_t)d->w * d->h >= 1048576) {
+    cats_jpg_rows rows[4];
+    pthread_t threads[3];
+    int started[3], ok = 1;
+    for (unsigned i = 0; i < 4; i++) {
+      cats_jpg_rows job = {d, pl, out, d->h * i / 4, d->h * (i + 1) / 4, 0};
+      rows[i] = job;
+      if (i < 3) {
+        started[i] = pthread_create(&threads[i], NULL, cats_jpg_convert_rows, &rows[i]) == 0;
+        if (started[i]) continue;
+      }
+      cats_jpg_convert_rows(&rows[i]);
+    }
+    for (unsigned i = 0; i < 3; i++)
+      if (started[i]) pthread_join(threads[i], NULL);
+    for (unsigned i = 0; i < 4; i++) ok &= rows[i].ok;
+    return ok;
+  }
+#endif
+  return cats_jpg_finish_rows(d, pl, out, 0, d->h);
 }
 
 static int cats_jpg_progressive_decode(const unsigned char *data, size_t size,
@@ -2459,6 +2648,11 @@ static inline int cats_jpeg_decode(const void *src, size_t size, cats_jpeg_image
   size_t result_size;
   int seen_sof = 0, have_scan = 0, status = CATS_JPEG_INVALID;
   int marker, i, j, seglen;
+#ifdef CATS_JPEG_PTHREADS
+  cats_jpg_batch *batches = NULL, *batch = NULL;
+  pthread_t worker;
+  int running = 0;
+#endif
   unsigned mx, my, mcu_w, mcu_h, mcu_x, mcu_y, mcu_idx = 0, total_mcus;
   if (!output)return CATS_JPEG_INVALID;
   memset(output, 0, sizeof(*output));
@@ -2527,13 +2721,44 @@ static inline int cats_jpeg_decode(const void *src, size_t size, cats_jpeg_image
   if ((size_t)mx * my > UINT_MAX)goto finish;
   total_mcus = mx * my;
   if (!cats_jpg_planes_alloc(d, mx, my, planes)) { status = CATS_JPEG_NOMEM; goto finish; }
+#ifdef CATS_JPEG_PTHREADS
+  if ((size_t)d->w * d->h >= 1048576) {
+    batch = batches = (cats_jpg_batch *)malloc(2 * sizeof(*batch));
+    if (batch) batch->count = 0;
+  }
+#endif
   for (mcu_y = 0; mcu_y < my; mcu_y++)for (mcu_x = 0; mcu_x < mx; mcu_x++) {
       for (i = 0; i < d->scan_n; i++) {
         cats_jpg_comp *c = &d->comp[d->scan_idx[i]];
-        for (j = 0; j < c->h * c->v; j++)
-          if (!cats_jpg_block(&bs, d, c, c->blocks[j]))goto finish;
+        cats_jpg_plane *pl = &planes[d->scan_idx[i]];
+        for (j = 0; j < c->h * c->v; j++) {
+#ifdef CATS_JPEG_PTHREADS
+          if (batch) {
+            cats_jpg_work *w = &batch->blocks[batch->count++];
+            if (!cats_jpg_coefficients(&bs, d, c, w->coef))goto finish;
+            w->quant = d->quant[c->tq];
+            w->stride = pl->stride;
+            w->dst = pl->p + (size_t)(mcu_y * c->v + j / c->h) * 8 * pl->stride
+                            + (mcu_x * c->h + j % c->h) * 8;
+            if (batch->count == sizeof(batch->blocks) / sizeof(batch->blocks[0])) {
+              if (running) pthread_join(worker, NULL);
+              running = pthread_create(&worker, NULL, cats_jpg_transform_batch, batch) == 0;
+              if (!running) cats_jpg_transform_batch(batch);
+              batch = batch == batches ? batches + 1 : batches;
+              batch->count = 0;
+            }
+            continue;
+          }
+#endif
+          int coef[64];
+          if (!cats_jpg_coefficients(&bs, d, c, coef))goto finish;
+          cats_jpg_idct(coef, d->quant[c->tq], cats_jpg_basis, c->blocks[j]);
+        }
+#ifdef CATS_JPEG_PTHREADS
+        if (batch) continue;
+#endif
+        cats_jpg_plane_put(pl, c, mcu_x, mcu_y);
       }
-      for (i = 0; i < (int)d->nc; i++)cats_jpg_plane_put(&planes[d->scan_idx[i]], &d->comp[d->scan_idx[i]], mcu_x, mcu_y);
       ++mcu_idx;
       if (d->ri && (mcu_idx % d->ri) == 0 && mcu_idx != total_mcus) {
         if (!cats_jpg_restart(&bs, (int)(mcu_idx / d->ri - 1) % 8))goto finish;
@@ -2543,10 +2768,14 @@ static inline int cats_jpeg_decode(const void *src, size_t size, cats_jpeg_image
   /* A completed baseline scan must terminate with EOI. Reject truncation. */
   {
     const unsigned char *tail = bs.p;
-    if (tail >= end || *tail != 255)goto finish;
+    if (bs.nbits >= 8 || tail >= end || *tail != 255)goto finish;
     while (tail < end && *tail == 255)tail++;
     if (tail >= end || *tail != 0xd9)goto finish;
   }
+#ifdef CATS_JPEG_PTHREADS
+  if (batch) cats_jpg_transform_batch(batch);
+  if (running) { pthread_join(worker, NULL); running = 0; }
+#endif
   if (cats_jpg_planes_finish(d, planes, result) != 1) { status = CATS_JPEG_NOMEM; goto finish; }
   output->width = d->w;
   output->height = d->h;
@@ -2555,6 +2784,10 @@ static inline int cats_jpeg_decode(const void *src, size_t size, cats_jpeg_image
   result = NULL;
   status = CATS_JPEG_OK;
 finish:
+#ifdef CATS_JPEG_PTHREADS
+  if (running) pthread_join(worker, NULL);
+  free(batches);
+#endif
   cats_jpg_planes_free(planes);
   free(result);
   free(d);
@@ -3703,6 +3936,7 @@ static int cats_jpeg12__decode_impl(const void *source, size_t bytes, cats_jpeg1
             }
           idx++;
         }
+      if (bs.nbits >= 8)goto done;
       p = bs.p; /* entropy bits may end with a pad in the current byte */
       if ((size_t)(end - p) < 2u || p[0] != 255u || p[1] != 0xd9 || p + 2 != end)goto done;
       result->width = d->w;

@@ -22,6 +22,23 @@
 #include "libcats/codecs.def"
 #undef CATS_CODEC
 
+int cats_shared_jpeg_decode_native(const uint8_t *src, size_t n, unsigned *width, unsigned *height,
+                                   unsigned *channels, uint8_t **pixels)
+{
+  cats_jpeg_image image;
+  if (!src || !width || !height || !channels || !pixels) return CATS_ERR_ARG;
+  *pixels = NULL;
+  if (n < 4 || src[0] != 255 || src[1] != 216) return CATS_ERR_FORMAT;
+  int rc = cats_jpeg_decode(src, n, &image);
+  if (rc) return rc == CATS_JPEG_NOMEM ? CATS_ERR_NOMEM : CATS_ERR_DECODE;
+  *width = image.width;
+  *height = image.height;
+  *channels = image.channels;
+  *pixels = image.pixels;
+  return CATS_OK;
+}
+
+
 int cats_packet_hevc_decode(const uint8_t *hvcc, size_t config_size, const uint8_t *data, size_t size,
                             cats_image *image)
 {

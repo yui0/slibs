@@ -1914,21 +1914,21 @@ static inline void cats_vpx__vp9_ip_emit(cats_vpx__vp9_ip *a, unsigned plane, un
   unsigned ctx = (xx > t->x0 * (2 >> (plane ? t->sx : 0)) ? z[(size_t)yy * stride + xx - 1] : 0) + (yy ? z[(size_t)(yy - 1) * stride + xx] : 0);
   z[(size_t)yy * stride + xx] = (uint8_t)(skip ? 0 : cats_vpx__vp9_tokens(&t->b, q, plane, ctx, &t->count, 1, t->depth));
 }
-static inline void cats_vpx__vp9_qpel_try(const cats_vpx__vp9_ip *a, unsigned x, unsigned y, int dx, int dy, cats_vpx__vp9_mv near, cats_vpx__vp9_mv *v, unsigned *best)
+static inline void cats_vpx__vp9_qpel_try(const cats_vpx__vp9_ip *a, unsigned x, unsigned y, int dx, int dy, cats_vpx__vp9_mv nearmv, cats_vpx__vp9_mv *v, unsigned *best)
 {
   int unit = a->qpel == 2 ? 8 : 4, lim = (int)a->range * unit;
   if (abs(dx) > lim || abs(dy) > lim || (!dx && !dy))return;
-  if (a->qpel == 2 && (abs(near.x) >= 64 || abs(near.y) >= 64) && ((dx % 2) || (dy % 2)))return;
+  if (a->qpel == 2 && (abs(nearmv.x) >= 64 || abs(nearmv.y) >= 64) && ((dx % 2) || (dy % 2)))return;
   /* Keep all referenced samples within the visible rectangle. Partial
    * blocks remain zero-MV, avoiding codec-specific padded-edge behavior. */
   if ((int)x * unit + dx < 0 || (int)y * unit + dy < 0||(int)(x+8) * unit+dx>(int)a->visible_w[0]*unit||(int)(y+8) * unit+dy>(int)a->visible_h[0]*unit)return;
-  unsigned penalty = (dx == near.x && dy == near.y) ? 0u : (8u+(unsigned)(abs(dx - near.x) + abs(dy - near.y) + unit - 1) / (unsigned)unit) << (a->t.depth - 8);
+  unsigned penalty = (dx == nearmv.x && dy == nearmv.y) ? 0u : (8u+(unsigned)(abs(dx - nearmv.x) + abs(dy - nearmv.y) + unit - 1) / (unsigned)unit) << (a->t.depth - 8);
   unsigned cost = cats_vpx__vp9_sad(a, x, y, dx, dy) + penalty;
   if (cost < *best) {
     *best = cost;
     v->x = dx;
     v->y = dy;
-    v->mode = (dx == near.x && dy == near.y) ? 0u : 1u;
+    v->mode = (dx == nearmv.x && dy == nearmv.y) ? 0u : 1u;
   }
 }
 static inline void cats_vpx__vp9_ip_partition(cats_vpx__vp9_ip *a, unsigned x, unsigned y, unsigned lg)
@@ -1940,24 +1940,24 @@ static inline void cats_vpx__vp9_ip_partition(cats_vpx__vp9_ip *a, unsigned x, u
   if (x >= t->mw || y >= t->mh)return;
   if (!lg) {
     size_t at = (size_t)y * t->mw + x;
-    cats_vpx__vp9_mv near = {0, 0, 0}, v = {0, 0, 3};
+    cats_vpx__vp9_mv nearmv = {0, 0, 0}, v = {0, 0, 3};
     unsigned counter = 0;
     /* BLOCK_8X8 candidate order: above then left. All are LAST, so the
      * first available candidate is the best MV. Error resilient disables
      * previous-frame MV history. Mode counters: ZERO=3, NEW=1, NEAREST=0. */
     if (y) {
-      near = a->mv[at - t->mw];
-      counter += near.mode;
+      nearmv = a->mv[at - t->mw];
+      counter += nearmv.mode;
     }
     if (x > t->x0) {
       cats_vpx__vp9_mv l = a->mv[at - 1];
       counter += l.mode;
-      if (!y)near = l;
+      if (!y)nearmv = l;
     }
-    unsigned hp = a->qpel == 2 && abs(near.x) < 64 && abs(near.y) < 64;
+    unsigned hp = a->qpel == 2 && abs(nearmv.x) < 64 && abs(nearmv.y) < 64;
     if (a->qpel == 2 && !hp) {
-      near.x = near.x / 2 * 2;
-      near.y = near.y / 2 * 2;
+      nearmv.x = nearmv.x / 2 * 2;
+      nearmv.y = nearmv.y / 2 * 2;
     }
     if (a->switchable)a->filter = 0;
     unsigned best = cats_vpx__vp9_sad(a, 8 * x, 8 * y, 0, 0);
@@ -1967,29 +1967,29 @@ static inline void cats_vpx__vp9_ip_partition(cats_vpx__vp9_ip *a, unsigned x, u
     if (8 * x + 8 <= a->visible_w[0] && 8 * y + 8 <= a->visible_h[0]) {
       int range = (int)a->range;
       if (a->qpel == 2) {
-        for (int dy = -(range & ~1) * 8; dy <= range * 8; dy += 16)for (int dx = -(range & ~1) * 8; dx <= range * 8; dx += 16)cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, dx, dy, near, &v, &best);
-        cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, near.x, near.y, near, &v, &best);
+        for (int dy = -(range & ~1) * 8; dy <= range * 8; dy += 16)for (int dx = -(range & ~1) * 8; dx <= range * 8; dx += 16)cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, dx, dy, nearmv, &v, &best);
+        cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, nearmv.x, nearmv.y, nearmv, &v, &best);
         for (int step = 8; step >= (hp ? 1 : 2); step /= 2) {
           int bx = v.x, by = v.y;
-          for (int j = -1; j <= 1; j++)for (int i = -1; i <= 1; i++)if (i || j)cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, bx + i * step, by + j * step, near, &v, &best);
+          for (int j = -1; j <= 1; j++)for (int i = -1; i <= 1; i++)if (i || j)cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, bx + i * step, by + j * step, nearmv, &v, &best);
         }
       } else if (a->qpel) {
-        for (int dy = -(range & ~1) * 4; dy <= range * 4; dy += 8)for (int dx = -(range & ~1) * 4; dx <= range * 4; dx += 8)cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, dx, dy, near, &v, &best);
-        cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, near.x, near.y, near, &v, &best);
+        for (int dy = -(range & ~1) * 4; dy <= range * 4; dy += 8)for (int dx = -(range & ~1) * 4; dx <= range * 4; dx += 8)cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, dx, dy, nearmv, &v, &best);
+        cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, nearmv.x, nearmv.y, nearmv, &v, &best);
         for (int step = 4; step; step /= 2) {
           int bx = v.x, by = v.y;
-          for (int j = -1; j <= 1; j++)for (int i = -1; i <= 1; i++)if (i || j)cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, bx + i * step, by + j * step, near, &v, &best);
+          for (int j = -1; j <= 1; j++)for (int i = -1; i <= 1; i++)if (i || j)cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, bx + i * step, by + j * step, nearmv, &v, &best);
         }
       } else for (int dy = -range; dy <= range; dy += 2)for (int dx = -range; dx <= range; dx += 2) {
             if (!dx && !dy)continue;
             int rx = (int)(8 * x) + dx, ry = (int)(8 * y) + dy;
             if (rx < 0 || ry < 0||rx+8>(int)a->visible_w[0]||ry+8>(int)a->visible_h[0])continue;
-            unsigned cost = cats_vpx__vp9_sad(a, 8 * x, 8 * y, dx, dy) + (dx == near.x && dy == near.y ? 0u : (8u+(unsigned)(abs(dx - near.x) + abs(dy - near.y))) << (t->depth - 8));
+            unsigned cost = cats_vpx__vp9_sad(a, 8 * x, 8 * y, dx, dy) + (dx == nearmv.x && dy == nearmv.y ? 0u : (8u+(unsigned)(abs(dx - nearmv.x) + abs(dy - nearmv.y))) << (t->depth - 8));
             if (cost < best) {
               best = cost;
               v.x = dx;
               v.y = dy;
-              v.mode = (dx == near.x && dy == near.y) ? 0u : 1u;
+              v.mode = (dx == nearmv.x && dy == nearmv.y) ? 0u : 1u;
             }
           }
     }
@@ -2003,9 +2003,9 @@ static inline void cats_vpx__vp9_ip_partition(cats_vpx__vp9_ip *a, unsigned x, u
           a->filter = f;
           cats_vpx__vp9_mv trial = v;
           unsigned trialcost = best;
-          cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, initial.x, initial.y, near, &trial, &trialcost);
+          cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, initial.x, initial.y, nearmv, &trial, &trialcost);
           int step = hp ? 1 : 2;
-          for (int j = -1; j <= 1; j++)for (int i = -1; i <= 1; i++)if (i || j)cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, initial.x + i * step, initial.y + j * step, near, &trial, &trialcost);
+          for (int j = -1; j <= 1; j++)for (int i = -1; i <= 1; i++)if (i || j)cats_vpx__vp9_qpel_try(a, 8 * x, 8 * y, initial.x + i * step, initial.y + j * step, nearmv, &trial, &trialcost);
           if (trialcost < best) {
             v = trial;
             best = trialcost;
@@ -2044,8 +2044,8 @@ static inline void cats_vpx__vp9_ip_partition(cats_vpx__vp9_ip *a, unsigned x, u
       if (a->filter)cats_vpx__bit(&t->b, fp[fc][1], a->filter == 2);
     }
     if (v.mode == 1) {
-      if (a->qpel == 2)cats_vpx__vp9_mv_diff_hp(&t->b, v.x - near.x, v.y - near.y, hp);
-      else cats_vpx__vp9_mv_diff(&t->b, (v.x - near.x) * (a->qpel ? 1 : 4), (v.y - near.y) * (a->qpel ? 1 : 4));
+      if (a->qpel == 2)cats_vpx__vp9_mv_diff_hp(&t->b, v.x - nearmv.x, v.y - nearmv.y, hp);
+      else cats_vpx__vp9_mv_diff(&t->b, (v.x - nearmv.x) * (a->qpel ? 1 : 4), (v.y - nearmv.y) * (a->qpel ? 1 : 4));
     }
     if (v.x || v.y)a->motion_blocks++;
     else a->zero_motion_blocks++;

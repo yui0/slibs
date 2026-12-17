@@ -26,6 +26,10 @@ extern "C" {
 #include "codecs.def"
 #undef CATS_CODEC
 
+/* Packed RGB8 or gray8, without an intermediate alpha channel. Free with cats_free. */
+int cats_shared_jpeg_decode_native(const uint8_t *src, size_t n, unsigned *width, unsigned *height,
+                                   unsigned *channels, uint8_t **pixels);
+
 /* Constant-rate, intra HEVC from the first HEVC track in an MP4 file. */
 int cats_shared_hevc_mov_decode(const uint8_t *src, size_t n, cats_video *out);
 

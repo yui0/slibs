@@ -304,6 +304,7 @@ $(B)/%.o: %.c Makefile | $(B)
 
 $(B)/shared_codec_headers.h: $(CODEC_DEFS) Makefile | $(B)
 	awk -F '[(), ]+' '/^CATS_CODEC/ && !seen[$$3]++ {printf "#include <cats_%s.h>\n", $$3}' $< > $@
+$(B)/shared_codec.o: CPPFLAGS += -DCATS_JPEG_PTHREADS -pthread
 $(B)/shared_codec.o: shared_codec.c $(B)/shared_codec_headers.h Makefile
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(B) -c $< -o $@
 
@@ -433,7 +434,7 @@ $(B)/test_flacxx_metadata: tests/test_flacxx_metadata.cpp $(FLAC_LINKS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Iinclude -fPIC $(LDFLAGS) $< -L$(B) $(ORIGIN) -lFLAC++ -lFLAC -o $@
 
 $(SHARED): $(AV_OBJECTS) $(B)/shared_codec.o $(B)/mpg123.o libav.map $(GDK_CONFIG)
-	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,libav.map $(filter %.o,$^) $(ALSA_LIBS) -lm -o $@
+	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,$(@F) -Wl,--version-script,libav.map $(filter %.o,$^) $(ALSA_LIBS) -pthread -lm -o $@
 
 $(LAME_ABI): $(B)/lame.o lame.map Makefile
 	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-Bsymbolic-functions -Wl,-soname,$(@F) -Wl,--version-script,lame.map $< -lm -o $@

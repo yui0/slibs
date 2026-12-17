@@ -3237,6 +3237,147 @@ static inline int cats_mpeg_audio_mp3_decode_gapless(const uint8_t *data, size_t
   if (metadata) * metadata = g;
   return 0;
 }
+/* Incremental Layer III decoding over a caller-owned buffer, for players that
+ * cannot hold the whole decoded stream (cats_mpeg_audio_mp3_decode* returns
+ * every sample at once). ID3 tags and the Xing/Info frame are skipped and the
+ * LAME/CATS encoder delay and padding are trimmed as in
+ * cats_mpeg_audio_mp3_decode_gapless. The stream does not copy `data`: the
+ * buffer must stay valid until cats_mpeg_audio_mp3_stream_close. A frame that
+ * fails to decode becomes silence so the timeline stays exact.
+ *
+ *	cats_mpeg_audio_mp3_stream *s = cats_mpeg_audio_mp3_stream_open(data, size);
+ *	int16_t buf[4096 * 2];   // interleaved, s->channels per frame
+ *	size_t n;
+ *	while ((n = cats_mpeg_audio_mp3_stream_read_s16(s, 4096, buf)) > 0) { ... }
+ *	cats_mpeg_audio_mp3_stream_seek(s, frame);   // restarts, then discards `frame` frames
+ *	cats_mpeg_audio_mp3_stream_close(s);
+ *
+ * rate, channels and total_frames (after trimming) are valid after open;
+ * position counts frames read so far and at_end is set once the stream has
+ * been read to its end. */
+typedef struct cats_mpeg_audio_mp3_stream {
+  unsigned rate, channels;
+  uint64_t total_frames, position;
+  int at_end;
+  const uint8_t *data;
+  size_t first, end, pos;
+  uint64_t skip, drop;
+  int16_t frame[2 * 1152];
+  size_t frame_count, frame_offset;
+  cats_mpeg_audio_mp3_decoder decoder;
+} cats_mpeg_audio_mp3_stream;
+static inline int16_t cats_mpeg_audio__mp3_stream_s16(double v)
+{
+  v = floor(v * 32768.0 + 0.5);
+  return v >= 32767.0 ? 32767 : v <= -32768.0 ? -32768 : (int16_t)v;
+}
+static inline void cats_mpeg_audio_mp3_stream_rewind(cats_mpeg_audio_mp3_stream *s)
+{
+  cats_mpeg_audio_mp3_decoder_init(&s->decoder);
+  s->pos = s->first;
+  s->frame_count = s->frame_offset = 0;
+  s->position = 0;
+  s->at_end = 0;
+  s->drop = s->skip;
+}
+static inline void cats_mpeg_audio_mp3_stream_close(cats_mpeg_audio_mp3_stream *s)
+{
+  free(s);
+}
+/* Returns NULL when `data` holds no decodable Layer III stream. */
+static inline cats_mpeg_audio_mp3_stream *cats_mpeg_audio_mp3_stream_open(const uint8_t *data, size_t bytes)
+{
+  size_t start, end;
+  cats_mpeg_audio_mp3_gapless_info g;
+  cats_mpeg_audio_mp3_info h;
+  if (!data || cats_mpeg_audio__mp3_tag_bounds(data, bytes, &start, &end) || cats_mpeg_audio_mp3_gapless_metadata(data, bytes, &g) || g.tag_bytes >= end - start)return NULL;
+  size_t first = start + g.tag_bytes;
+  while (first < end && (cats_mpeg_audio_mp3_header(data + first, end - first, &h) || h.frame_bytes > end - first))first++;
+  if (first >= end)return NULL;
+  cats_mpeg_audio_mp3_stream *s = (cats_mpeg_audio_mp3_stream *)calloc(1, sizeof *s);
+  if (!s)return NULL;
+  s->data = data;
+  s->first = first;
+  s->end = end;
+  s->rate = h.rate;
+  s->channels = h.channels;
+  uint64_t frames = 0;
+  for (size_t at = first; at < end;) {
+    cats_mpeg_audio_mp3_info a;
+    if (cats_mpeg_audio_mp3_header(data + at, end - at, &a) || a.frame_bytes > end - at || a.rate != h.rate || a.channels != h.channels) {
+      at++;
+      continue;
+    }
+    frames++;
+    at += a.frame_bytes;
+  }
+  s->total_frames = frames * h.frame_samples;
+  if (g.valid_delay && g.trim_start + g.trim_end <= s->total_frames) {
+    s->skip = g.trim_start;
+    s->total_frames -= g.trim_start + g.trim_end;
+  }
+  cats_mpeg_audio_mp3_stream_rewind(s);
+  return s;
+}
+/* Decode the next frame into s->frame; 0 at the end of the data. */
+static inline int cats_mpeg_audio__mp3_stream_next(cats_mpeg_audio_mp3_stream *s)
+{
+  while (s->pos < s->end) {
+    cats_mpeg_audio_mp3_info h;
+    if (cats_mpeg_audio_mp3_header(s->data + s->pos, s->end - s->pos, &h) || h.frame_bytes > s->end - s->pos || h.rate != s->rate || h.channels != s->channels) {
+      s->pos++;
+      continue;
+    }
+    double pcm[2 * 1152];
+    size_t at = s->pos, written = 0;
+    s->pos += h.frame_bytes;
+    if (cats_mpeg_audio_mp3_decode_frame(&s->decoder, s->data + at, h.frame_bytes, pcm, sizeof pcm / sizeof *pcm, &written, NULL)) {
+      memset(s->frame, 0, sizeof s->frame);
+    } else {
+      for (size_t i = 0; i < written; i++)s->frame[i] = cats_mpeg_audio__mp3_stream_s16(pcm[i]);
+    }
+    s->frame_count = h.frame_samples;
+    s->frame_offset = 0;
+    return 1;
+  }
+  return 0;
+}
+/* Read up to `frames` interleaved S16 frames; `out` may be NULL to discard.
+ * Returns the number of frames produced (0 at the end). */
+static inline size_t cats_mpeg_audio_mp3_stream_read_s16(cats_mpeg_audio_mp3_stream *s, size_t frames, int16_t *out)
+{
+  size_t done = 0;
+  while (done < frames && s->position < s->total_frames) {
+    if (s->frame_offset == s->frame_count && !cats_mpeg_audio__mp3_stream_next(s))break;
+    size_t take = s->frame_count - s->frame_offset;
+    if (s->drop) {
+      size_t d = take < s->drop ? take : (size_t)s->drop;
+      s->frame_offset += d;
+      s->drop -= d;
+      continue;
+    }
+    if (take > frames - done)take = frames - done;
+    if (take > s->total_frames - s->position)take = (size_t)(s->total_frames - s->position);
+    if (out)memcpy(out + done * s->channels, s->frame + s->frame_offset * s->channels, take * s->channels * sizeof *out);
+    s->frame_offset += take;
+    s->position += take;
+    done += take;
+  }
+  if (s->position >= s->total_frames || done < frames)s->at_end = 1;
+  return done;
+}
+/* Restart and discard `frame` frames (decoding from the start; no seek table). */
+static inline int cats_mpeg_audio_mp3_stream_seek(cats_mpeg_audio_mp3_stream *s, uint64_t frame)
+{
+  cats_mpeg_audio_mp3_stream_rewind(s);
+  while (frame) {
+    size_t n = frame > 4096 ? 4096 : (size_t)frame;
+    size_t got = cats_mpeg_audio_mp3_stream_read_s16(s, n, NULL);
+    if (!got)return -1;
+    frame -= got;
+  }
+  return 0;
+}
 /* Optional metadata frame for the CATS CBR encoders. This uses the public
  * Xing/Info field layout and a CATS identifier, not a false LAME identity.
  * Other players may skip the frame but not interpret the CATS trim fields. */

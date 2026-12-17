@@ -7,7 +7,7 @@
  *
  * SPDX-License-Identifier: MPL-2.0
  *
- * cats_vorbis.h - standalone Vorbis I encoder and Ogg writer, C99/C++11.
+ * cats_vorbis.h - standalone Ogg Vorbis I decoder and encoder, C99/C++11.
  * Original implementation from the published Xiph.Org Vorbis I specification.
  * No libvorbis, libogg, codec SDK, dynamic loader or subprocess dependency.
  * Include this header directly and link the C standard library plus libm.
@@ -27,7 +27,8 @@
  * Same API in every cats_*.h audio codec (CATS_OK = 0, errors are CATS_ERR_* < 0):
  *	int cats_vorbis_audio_decode(const uint8_t *src, size_t n, cats_audio *out);
  *	int cats_vorbis_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n);
- * Note: encode only (Ogg Vorbis); opt->quality 0-10, default 5.
+ * Encoder quality 0-10, default 5. For 16-bit playback see
+ * cats_vorbis_decode_s16_ogg and cats_vorbis_stream_read_s16_bytes.
  */
 #ifndef CATS_VORBIS_H
 #define CATS_VORBIS_H
@@ -3322,6 +3323,75 @@ static inline size_t cats_vorbis_stream_read_i64(cats_vorbis_stream *s, size_t f
     if (g < n) break;
   }
   return done;
+}
+
+/* Interleaved signed 16-bit PCM in host byte order. Default channel order
+ * is WAVE, as for read_f64. NATIVE_ORDER selects Vorbis mapping-0 order.
+ * LOOP rewinds at EOF for streaming reads only. */
+enum { CATS_VORBIS_NATIVE_ORDER = 1, CATS_VORBIS_LOOP = 2 };
+
+/* Byte-oriented playback buffer (may be unaligned). Returns actual audio
+ * bytes, zero-filling any remainder including an incomplete final frame. */
+static inline size_t cats_vorbis_stream_read_s16_bytes(cats_vorbis_stream *s, void *dst,
+                                                       size_t bytes, unsigned flags)
+{
+  static const uint8_t order[8][8] = {
+    {0}, {0,1}, {0,2,1}, {0,1,2,3}, {0,2,1,3,4}, {0,2,1,4,5,3},
+    {0,2,1,5,6,4,3}, {0,2,1,6,7,4,5,3}
+  };
+  if (!s || !dst || !s->ch || s->ch > 8) return 0;
+  double block[1024];
+  unsigned ch = s->ch;
+  size_t stride = ch * sizeof(int16_t), done = 0;
+  unsigned char *out = (unsigned char *)dst;
+  while (bytes - done >= stride) {
+    size_t count = (bytes - done) / stride;
+    if (count > 1024 / ch) count = 1024 / ch;
+    if (s->pos == s->total && (!(flags & CATS_VORBIS_LOOP) || cats_vorbis_stream_seek(s, 0))) break;
+    size_t got = cats_vorbis_stream_read_f64(s, count, block);
+    if (!got) break;
+    for (size_t i = 0; i < got; ++i) {
+      for (unsigned c = 0; c < ch; ++c) {
+        double x = block[i * ch + ((flags & CATS_VORBIS_NATIVE_ORDER) ? order[ch - 1][c] : c)] * 32768.0;
+        int16_t value = x >= 32767 ? 32767 : x <= -32768 ? -32768 :
+                      isnan(x) ? 0 : (int16_t)lrint(x);
+        memcpy(out + done, &value, sizeof value);
+        done += sizeof value;
+      }
+    }
+  }
+  if (done < bytes) memset(out + done, 0, bytes - done);
+  return done;
+}
+
+/* Decode the complete stream, bounded by max_bytes. On success free(*pcm)
+ * after use. Frame count is per channel. Only NATIVE_ORDER affects decoding. */
+static inline int cats_vorbis_decode_s16_ogg(const uint8_t *data, size_t len, size_t max_bytes,
+                                             unsigned flags, int16_t **pcm, size_t *frames,
+                                             int *channels, int *rate)
+{
+  if (!pcm || !frames || !channels || !rate) return CATS_ERR_ARG;
+  *pcm = NULL;
+  *frames = 0;
+  *channels = *rate = 0;
+  cats_vorbis_stream *s = cats_vorbis_stream_open(data, len, NULL);
+  if (!s) return CATS_ERR_DECODE;
+  int rc = CATS_ERR_DECODE;
+  if (s->ch && s->ch <= 8 && s->rate && s->rate <= INT32_MAX &&
+      s->total <= max_bytes / sizeof(int16_t) / s->ch) {
+    size_t bytes = (size_t)s->total * s->ch * sizeof(int16_t);
+    int16_t *buf = (int16_t *)malloc(bytes);
+    if (!buf) rc = CATS_ERR_NOMEM;
+    else if (cats_vorbis_stream_read_s16_bytes(s, buf, bytes, flags & CATS_VORBIS_NATIVE_ORDER) == bytes) {
+      *pcm = buf;
+      *frames = (size_t)s->total;
+      *channels = (int)s->ch;
+      *rate = (int)s->rate;
+      rc = CATS_OK;
+    } else free(buf);
+  }
+  cats_vorbis_stream_close(s);
+  return rc;
 }
 
 /* Ogg Vorbis. opt->quality 0-10 (default 5). */

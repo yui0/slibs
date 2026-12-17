@@ -282,6 +282,50 @@ static void test_jpeg_metadata(void)
   g_assert_cmpstr(gdk_pixbuf_get_option(rotated, "x-dpi"), ==, "72");
 }
 
+/* Compare the multi-band path with one continuous transform. Odd dimensions
+   force fractional filter positions on both sides of every band boundary. */
+static void test_icon_scale_mutation(void)
+{
+  g_autoptr(GdkPixbuf) src = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 64, 64);
+  gdk_pixbuf_fill(src, 0xff0000ff);
+  g_autoptr(GdkPixbuf) first = gdk_pixbuf_scale_simple(src, 32, 32, GDK_INTERP_BILINEAR);
+  gdk_pixbuf_fill(first, 0);
+  g_autoptr(GdkPixbuf) second = gdk_pixbuf_scale_simple(src, 32, 32, GDK_INTERP_BILINEAR);
+  g_assert_cmpint(gdk_pixbuf_read_pixels(second)[0], ==, 255);
+  gdk_pixbuf_get_pixels(src)[0] = 0;
+  g_autoptr(GdkPixbuf) third = gdk_pixbuf_scale_simple(src, 32, 32, GDK_INTERP_BILINEAR);
+  g_assert_cmpint(gdk_pixbuf_read_pixels(third)[0], ==, 191);
+}
+
+static void test_large_downscale(void)
+{
+  for (int alpha = 0; alpha <= 1; alpha++) {
+    GdkPixbuf *src = gdk_pixbuf_new(GDK_COLORSPACE_RGB, alpha, 8, 1051, 1001);
+    guint8 *pixels = gdk_pixbuf_get_pixels(src);
+    for (gsize i = 0; i < gdk_pixbuf_get_byte_length(src); i++)
+      pixels[i] = (guint8)(i * 37 + i / 113);
+    GdkPixbuf *expected = gdk_pixbuf_new(GDK_COLORSPACE_RGB, alpha, 8, 251, 197);
+    gdk_pixbuf_scale(src, expected, 0, 0, 251, 197, 0, 0, 251.0 / 1051, 197.0 / 1001, GDK_INTERP_BILINEAR);
+    GdkPixbuf *actual = gdk_pixbuf_scale_simple(src, 251, 197, GDK_INTERP_BILINEAR);
+    g_assert_cmpmem(gdk_pixbuf_read_pixels(actual), gdk_pixbuf_get_byte_length(actual),
+                    gdk_pixbuf_read_pixels(expected), gdk_pixbuf_get_byte_length(expected));
+    g_object_unref(actual);
+    g_object_unref(expected);
+
+    /* One-row calls use the uncached sampler. Check thumbnail reductions
+       both inside and beyond the weight cache limit. */
+    for (int w = 20; w <= 40; w += 20) {
+      g_autoptr(GdkPixbuf) ref = gdk_pixbuf_new(GDK_COLORSPACE_RGB, alpha, 8, w, 39);
+      for (int y = 0; y < 39; y++)
+        gdk_pixbuf_scale(src, ref, 0, y, w, 1, 0, 0, w / 1051.0, 39.0 / 1001, GDK_INTERP_TILES);
+      g_autoptr(GdkPixbuf) thumb = gdk_pixbuf_scale_simple(src, w, 39, GDK_INTERP_TILES);
+      g_assert_cmpmem(gdk_pixbuf_read_pixels(thumb), gdk_pixbuf_get_byte_length(thumb),
+                      gdk_pixbuf_read_pixels(ref), gdk_pixbuf_get_byte_length(ref));
+    }
+    g_object_unref(src);
+  }
+}
+
 static void test_interpolation(void)
 {
   g_autoptr(GdkPixbuf) source = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 8, 1);
@@ -606,6 +650,23 @@ static void test_svg_features(void)
       ink += pixel_at(pb, x, y)[3] > 128;
   g_assert_cmpint(ink, >, 100);
   g_object_unref(pb);
+}
+
+static void test_thumbnail_text(void)
+{
+  g_autoptr(GdkPixbuf) src = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 2, 2);
+  gdk_pixbuf_fill(src, 0x123456ff);
+  g_autofree gchar *buf = NULL;
+  gsize len;
+  GError *error = NULL;
+  g_assert_true(gdk_pixbuf_save_to_buffer(src, &buf, &len, "png", &error,
+                "tEXt::Thumb::URI", "file:///a%20b.jpg", "tEXt::Thumb::MTime", "123", NULL));
+  g_assert_no_error(error);
+  g_autoptr(GInputStream) stream = g_memory_input_stream_new_from_data(buf, len, NULL);
+  g_autoptr(GdkPixbuf) back = gdk_pixbuf_new_from_stream(stream, NULL, &error);
+  g_assert_no_error(error);
+  g_assert_cmpstr(gdk_pixbuf_get_option(back, "tEXt::Thumb::URI"), ==, "file:///a%20b.jpg");
+  g_assert_cmpstr(gdk_pixbuf_get_option(back, "tEXt::Thumb::MTime"), ==, "123");
 }
 
 static void test_float_formats(void)
@@ -963,6 +1024,7 @@ int main(int argc, char **argv)
   test_heic();
   test_dng();
   test_ico();
+  test_thumbnail_text();
   test_float_formats();
   test_svg_features();
   test_svg_patterns();
@@ -972,6 +1034,8 @@ int main(int argc, char **argv)
   test_pixdata_csource();
   test_jpeg_metadata();
   test_interpolation();
+  test_icon_scale_mutation();
+  test_large_downscale();
   GError *error = NULL;
   GdkPixbuf *p = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 3, 2);
   g_assert_true(GDK_IS_PIXBUF(p));
