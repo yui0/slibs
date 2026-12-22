@@ -36,71 +36,79 @@ int cats_<codec>_audio_encode(const cats_audio *in, const cats_options *opt, uin
 - Returns `CATS_OK` (0) or a negative `CATS_ERR_*` (`FORMAT`: not this format, `UNSUPPORTED`: the codec has no such function).
 - `cats_image` is RGBA8; `cats_audio` is interleaved `int32` (`bits` = significant bits). Output buffers are `malloc`ed: free with `cats_free()`.
 - `opt` may be `NULL` (`quality`: JPEG/WebP 1-100, `bitrate`: bit/s for lossy audio).
+- Lossless audio is bit-exact at every depth: WAV, FLAC, ALAC, WavPack and CAF take up to 32 bits, TTA up to 24 (a depth between container sizes is stored left-justified, so 20-bit input comes back as 24). An unsupported depth is an error, never a truncation.
+- Lossy encoders use every bit of 24/32-bit input. Lossy decoders return 16 bits by default; define `CATS_AUDIO_DECODE_BITS` as 24 or 32 before including the header (MP3: `cats_mpeg_audio_audio_decode24()`) to keep more.
 - The top comment of each header has its own `Basic usage:`. The original low-level APIs remain available.
 
 ## 🖼 image
 | library | license | LoC | description | common API |
 | --- |:---:|:---:| --- |:---:|
-| **[cats_png.h](include/cats_png.h)** | MPL-2.0 | 2670 | PNG decode/encode | ✅ decode + encode |
-| **[cats_jpeg.h](include/cats_jpeg.h)** | MPL-2.0 | 5094 | JPEG decode/encode | ✅ decode + encode |
-| **[cats_gif.h](include/cats_gif.h)** | MPL-2.0 | 1355 | GIF decode/encode (fixed 3-3-2 palette) | ✅ decode + encode |
-| **[cats_bmp.h](include/cats_bmp.h)** | MPL-2.0 | 6212 | BMP decode/encode | ✅ decode + encode |
-| **[cats_tga.h](include/cats_tga.h)** | MPL-2.0 | 910 | TGA decode/encode | ✅ decode + encode |
-| **[cats_tiff.h](include/cats_tiff.h)** | MPL-2.0 | 2400 | TIFF decode/encode (raw, PackBits, LZW) | ✅ decode + encode |
-| **[cats_pnm.h](include/cats_pnm.h)** | MPL-2.0 | 437 | PNM (PGM/PPM) decode/encode | ✅ decode + encode |
-| **[cats_qoi.h](include/cats_qoi.h)** | MPL-2.0 | 495 | [QOI](https://qoiformat.org/) decode/encode | ✅ decode + encode |
-| **[cats_webp.h](include/cats_webp.h)** | MPL-2.0 | 244 | WebP via cats_vpx.h | ✅ still VP8L decode, lossy VP8 encode |
-| **[cats_jxl.h](include/cats_jxl.h)** | MPL-2.0 + BSD-2/3 | 101615 | JPEG XL lossless encode, decode (Modular with noise/splines, VarDCT incl. AFV/EPF/patches/noise/splines, alpha, JPEG transcodes) | ✅ encode + decode |
-| **[cats_dds.h](include/cats_dds.h)** | MPL-2.0 | 2750 | DDS 2D textures: BGRA8, BC1-5, BC7 | ✅ decode base mip level, encode BGRA8 |
-| **[cats_hdr.h](include/cats_hdr.h)** | MPL-2.0 | 3804 | Radiance RGBE (.hdr) and OpenEXR; common API tone-maps to 8-bit sRGB (gdk-pixbuf `hdr`/`exr` loaders) | ✅ decode + encode |
-| **[cats_avif.h](include/cats_avif.h)** | MPL-2.0 | 700 | AVIF stills: ISOBMFF/HEIF parsing, alpha item, grids, clap/irot/imir, matrix/range handling (gdk-pixbuf `avif` loader) | ✅ decode |
+| **[cats_png.h](include/cats_png.h)** | MPL-2.0 | 3071 | PNG decode/encode | ✅ decode + encode |
+| **[cats_jpeg.h](include/cats_jpeg.h)** | MPL-2.0 | 3481 | JPEG decode/encode | ✅ decode + encode |
+| **[cats_gif.h](include/cats_gif.h)** | MPL-2.0 | 1281 | GIF decode/encode (fixed 3-3-2 palette) | ✅ decode + encode |
+| **[cats_bmp.h](include/cats_bmp.h)** | MPL-2.0 | 3301 | BMP decode/encode | ✅ decode + encode |
+| **[cats_tga.h](include/cats_tga.h)** | MPL-2.0 | 489 | TGA decode/encode | ✅ decode + encode |
+| **[cats_tiff.h](include/cats_tiff.h)** | MPL-2.0 | 1744 | TIFF decode/encode (raw, PackBits, LZW) | ✅ decode + encode |
+| **[cats_pnm.h](include/cats_pnm.h)** | MPL-2.0 | 392 | PNM (PGM/PPM) decode/encode | ✅ decode + encode |
+| **[cats_qoi.h](include/cats_qoi.h)** | MPL-2.0 | 516 | [QOI](https://qoiformat.org/) decode/encode | ✅ decode + encode |
+| **[cats_webp.h](include/cats_webp.h)** | MPL-2.0 | 277 | WebP via cats_vpx.h | ✅ still VP8L decode, lossy VP8 encode |
+| **[cats_jxl.h](include/cats_jxl.h)** | MPL-2.0 + BSD-2/3 | 31493 | JPEG XL lossless encode, decode (Modular with noise/splines, VarDCT incl. AFV/EPF/patches/noise/splines, alpha, JPEG transcodes) | ✅ encode + decode |
+| **[cats_dds.h](include/cats_dds.h)** | MPL-2.0 | 1537 | DDS 2D textures: BGRA8, BC1-5, BC7 | ✅ decode base mip level, encode BGRA8 |
+| **[cats_hdr.h](include/cats_hdr.h)** | MPL-2.0 | 3103 | Radiance RGBE (.hdr) and OpenEXR; common API tone-maps to 8-bit sRGB (gdk-pixbuf `hdr`/`exr` loaders) | ✅ decode + encode |
+| **[cats_avif.h](include/cats_avif.h)** | MPL-2.0 | 821 | AVIF stills: ISOBMFF/HEIF parsing, alpha item, grids, clap/irot/imir, matrix/range handling (gdk-pixbuf `avif` loader) | ✅ decode |
 
 ## 🎶 audio
 | library | license | LoC | description | common API |
 | --- |:---:|:---:| --- |:---:|
-| **[cats_wav.h](include/cats_wav.h)** | MPL-2.0 | 52942 | WAV: PCM 8-32 bit, float, A-law/µ-law/ADPCM | ✅ decode + encode |
-| **[cats_flac.h](include/cats_flac.h)** | MPL-2.0 | 37241 | FLAC decode/encode | ✅ decode + encode |
-| **[cats_alac.h](include/cats_alac.h)** | MPL-2.0 | 2783 | Apple Lossless in M4A | ✅ decode + encode |
-| **[cats_wavpack.h](include/cats_wavpack.h)** | MPL-2.0 | 3513 | WavPack lossless/hybrid/DSD | ✅ decode + encode |
-| **[cats_tta.h](include/cats_tta.h)** | MPL-2.0 | 645 | TTA lossless | ✅ decode + encode |
-| **[cats_ape.h](include/cats_ape.h)** | MPL-2.0 | 600 | Monkey's Audio (.ape 3.98/3.99, all levels) | ✅ decode only |
-| **[cats_caf.h](include/cats_caf.h)** | MPL-2.0 | 1156 | Core Audio Format PCM | ✅ decode + encode |
-| **[cats_qoa.h](include/cats_qoa.h)** | MPL-2.0 | 515 | [QOA](https://qoaformat.org/) decode/encode | ✅ decode + encode |
-| **[cats_aac.h](include/cats_aac.h)** | MPL-2.0 | 6728 | AAC-LC in ADTS and unfragmented M4A | ✅ decode + encode |
-| **[cats_mpeg_audio.h](include/cats_mpeg_audio.h)** | MPL-2.0 | 4009 | MPEG Audio Layer I/II/III decode, MP3 encode with Xing/Info metadata | ✅ decode + encode |
-| **[cats_vorbis.h](include/cats_vorbis.h)** | MPL-2.0 | 2906 | Vorbis I in a single Ogg logical stream | ✅ decode + encode |
-| **[cats_ac3.h](include/cats_ac3.h)** | MPL-2.0 | 5039 | Dolby Digital (AC-3 and E-AC-3) | ✅ decode + encode |
-| **[cats_dsd.h](include/cats_dsd.h)** | MPL-2.0 | 1300 | DSD (DSF/DFF): DSD→PCM via 128-tap FIR, PCM→DSD via 5th-order 1-bit delta-sigma | ✅ decode + encode |
-| **[cats_wma.h](include/cats_wma.h)** | MPL-2.0 | 3650 | WMA Standard v1/v2 encode (ASF) | ✅ encode only |
-| **[cats_g711.h](include/cats_g711.h)** | MPL-2.0 | 371 | G.711 µ-law/A-law | `UNSUPPORTED` stub |
-| **[cats_gsm.h](include/cats_gsm.h)** | MPL-2.0 | 670 | GSM 06.10 full-rate | `UNSUPPORTED` stub |
-| **[cats_ima_adpcm.h](include/cats_ima_adpcm.h)** | MPL-2.0 | 2436 | IMA ADPCM, G.722, G.726 | `UNSUPPORTED` stub |
-| **[cats_dts.h](include/cats_dts.h)** | MPL-2.0 | 19508 | DTS Coherent Acoustics core encode | `UNSUPPORTED` stub |
-| **[cats_opus.h](include/cats_opus.h)** | MPL-2.0 + MIT | 101342 | Opus (CELT/SILK) | `UNSUPPORTED` stub |
-| **[cats_speex.h](include/cats_speex.h)** | MPL-2.0 + BSD-3 | 57286 | Speex | `UNSUPPORTED` stub |
+| **[cats_wav.h](include/cats_wav.h)** | MPL-2.0 | 9087 | WAV: PCM 8-32 bit, float, A-law/µ-law/ADPCM | ✅ decode + encode |
+| **[cats_flac.h](include/cats_flac.h)** | MPL-2.0 | 11309 | FLAC decode/encode | ✅ decode + encode |
+| **[cats_alac.h](include/cats_alac.h)** | MPL-2.0 | 2940 | Apple Lossless in M4A | ✅ decode + encode |
+| **[cats_wavpack.h](include/cats_wavpack.h)** | MPL-2.0 | 3327 | WavPack lossless/hybrid/DSD | ✅ decode + encode |
+| **[cats_tta.h](include/cats_tta.h)** | MPL-2.0 | 807 | TTA lossless | ✅ decode + encode |
+| **[cats_ape.h](include/cats_ape.h)** | MPL-2.0 | 981 | Monkey's Audio (.ape 3.98/3.99, all levels) | ✅ decode only |
+| **[cats_caf.h](include/cats_caf.h)** | MPL-2.0 | 1336 | Core Audio Format PCM | ✅ decode + encode |
+| **[cats_qoa.h](include/cats_qoa.h)** | MPL-2.0 | 539 | [QOA](https://qoaformat.org/) decode/encode | ✅ decode + encode |
+| **[cats_aac.h](include/cats_aac.h)** | MPL-2.0 | 7313 | AAC-LC in ADTS and unfragmented M4A | ✅ decode + encode |
+| **[cats_mpeg_audio.h](include/cats_mpeg_audio.h)** | MPL-2.0 | 4665 | MPEG Audio Layer I/II/III decode, MP3 encode with Xing/Info metadata | ✅ decode + encode |
+| **[cats_vorbis.h](include/cats_vorbis.h)** | MPL-2.0 | 2751 | Vorbis I in a single Ogg logical stream | ✅ decode + encode |
+| **[cats_ac3.h](include/cats_ac3.h)** | MPL-2.0 | 3106 | Dolby Digital (AC-3 and E-AC-3) | ✅ decode + encode |
+| **[cats_dsd.h](include/cats_dsd.h)** | MPL-2.0 | 1657 | DSD (DSF/DFF): DSD→PCM via 128-tap FIR, PCM→DSD via 5th-order 1-bit delta-sigma | ✅ decode + encode |
+| **[cats_wma.h](include/cats_wma.h)** | MPL-2.0 | 2679 | WMA Standard v1/v2 encode (ASF) | ✅ encode only |
+| **[cats_mdct.h](include/cats_mdct.h)** | MPL-2.0 | 142 | FFT-based MDCT/IMDCT shared by the AAC, AC-3, Vorbis and WMA headers (keep it next to them) | – |
+| **[cats_g711.h](include/cats_g711.h)** | MPL-2.0 | 389 | G.711 µ-law/A-law | `UNSUPPORTED` stub |
+| **[cats_gsm.h](include/cats_gsm.h)** | MPL-2.0 | 716 | GSM 06.10 full-rate | `UNSUPPORTED` stub |
+| **[cats_ima_adpcm.h](include/cats_ima_adpcm.h)** | MPL-2.0 | 2259 | IMA ADPCM, G.722, G.726 | `UNSUPPORTED` stub |
+| **[cats_dts.h](include/cats_dts.h)** | MPL-2.0 | 11113 | DTS Coherent Acoustics core encode | `UNSUPPORTED` stub |
+| **[cats_opus.h](include/cats_opus.h)** | MPL-2.0 + MIT | 24152 | Opus (CELT/SILK) | `UNSUPPORTED` stub |
+| **[cats_speex.h](include/cats_speex.h)** | MPL-2.0 + BSD-3 | 19735 | Speex | `UNSUPPORTED` stub |
+
+### Bit-perfect playback with lmplayer
+Select a `hw:` device in the sound menu (or set `LMPLAYER_ALSA_DEVICE=hw:0,0`) and leave the volume at 100%. Lossless files then reach the converter unchanged, at their own sample rate, as 32, 24 or 16-bit PCM, and the status line says `bit-perfect`. `default` goes through the sound server, which may convert. When a conversion is unavoidable, `lmaudio.h` uses a 192-tap windowed-sinc resampler (stop band about -120 dB) and TPDF dither.
+
+DSD files (DSF, uncompressed DSDIFF) are converted to 24-bit PCM, or sent untouched as DoP (DSD over PCM): switch it on with the `D` key, the context menu or `LMPLAYER_DOP=1`. DoP needs a converter that understands it, a `hw:` device that runs at 1/16 of the DSD rate (DSD64: 176.4 kHz, DSD128: 352.8 kHz, DSD256: 705.6 kHz) with 24 or 32-bit samples, and the volume at 100%; otherwise lmplayer falls back to PCM and says so. A converter without DoP support plays the DoP signal as faint noise. In your own code use `cats_dsd_dop_read()` for DoP words and `cats_dsd_stream_*` for piecewise PCM.
 
 ## 🎥 video
 The top comment of each header describes the native API. Y4M, HuffYUV, Ut Video, H.264 and QuickTime Animation expose the common video API.
 
 | library | license | LoC | description |
 | --- |:---:|:---:| --- |
-| **[cats_h264.h](include/cats_h264.h)** | MPL-2.0 | 15675 | H.264/AVC Annex B encode/decode |
-| **[cats_hevc.h](include/cats_hevc.h)** | MPL-2.0 | 12044 | H.265/HEVC Main/Main10 encoder and intra-picture decoder |
-| **[cats_av1.h](include/cats_av1.h)** | MPL-2.0 + BSD-2/MIT | 119800 | AV1 encode + AV1 intra-frame decoder (still images, IntraBC, film grain; bit-exact with dav1d; used by cats_avif.h) |
-| **[cats_vpx.h](include/cats_vpx.h)** | MPL-2.0 | 8652 | VP8/VP9 and WebP encoders |
-| **[cats_theoradec.h](include/cats_theoradec.h)** | MPL-2.0 | 1000 | Theora I decoder (intra + inter, 4:2:0/4:2:2/4:4:4, loop filter); bit-exact against libtheoradec; ABI shim `libs/theoradec.c` → `libtheoradec.so.1` | decode |
-| **[cats_visual.h](include/cats_visual.h)** | MPL-2.0 | 380 | libvisual-style audio visualiser (oscilloscope/spectrum/lissajous/waterfall) with `cats_visual_render_y4m()` | – |
-| **[cats_theoraenc.h](include/cats_theoraenc.h)** | MPL-2.0 + BSD-3 | 1250 | Theora I encoder (keyframes + half-pel motion compensated frames, scene-cut keyframes, standard VP3 setup, quality or per-frame bitrate fit; 4:2:0/4:2:2/4:4:4); ABI shims `libtheoraenc.so.1` and legacy `libtheora.so.0` in `libs/` | encode |
-| **[cats_theora.h](include/cats_theora.h)** | MPL-2.0 + BSD-3 | 62931 | Theora |
-| **[cats_mpeg_video.h](include/cats_mpeg_video.h)** | MPL-2.0 | 6960 | MPEG video and VC-1 (see the header for the supported profiles) |
-| **[cats_prores.h](include/cats_prores.h)** | MPL-2.0 | 2717 | ProRes 4:2:2 / 4:4:4 encoder |
-| **[cats_dnx.h](include/cats_dnx.h)** | MPL-2.0 | 3344 | DNxHD / DNxHR |
-| **[cats_apv.h](include/cats_apv.h)** | MPL-2.0 | 2841 | APV (RFC 9924) encoder |
-| **[cats_ffv1.h](include/cats_ffv1.h)** | MPL-2.0 | 1843 | FFV1 v3 (RFC 9043) |
-| **[cats_huffyuv.h](include/cats_huffyuv.h)** | MPL-2.0 | 1107 | HuffYUV / FFVHUFF |
-| **[cats_utvideo.h](include/cats_utvideo.h)** | MPL-2.0 | 1079 | Ut Video |
-| **[cats_qtrle.h](include/cats_qtrle.h)** | MPL-2.0 | 784 | QuickTime Animation (RLE) |
-| **[cats_y4m.h](include/cats_y4m.h)** | MPL-2.0 | 437 | YUV4MPEG2 reader/writer |
+| **[cats_h264.h](include/cats_h264.h)** | MPL-2.0 | 10546 | H.264/AVC Annex B encode/decode |
+| **[cats_hevc.h](include/cats_hevc.h)** | MPL-2.0 | 13215 | H.265/HEVC Main/Main10 encoder and decoder (I/P/B pictures, WPP, SAO; no tiles) |
+| **[cats_av1.h](include/cats_av1.h)** | MPL-2.0 + BSD-2/MIT | 38229 | AV1 encode + AV1 intra-frame decoder (still images, IntraBC, film grain; bit-exact with dav1d; used by cats_avif.h) |
+| **[cats_vpx.h](include/cats_vpx.h)** | MPL-2.0 | 12332 | VP8/VP9 and WebP encoders, VP9 decoder |
+| **[cats_theoradec.h](include/cats_theoradec.h)** | MPL-2.0 | 1172 | Theora I decoder (intra + inter, 4:2:0/4:2:2/4:4:4, loop filter); bit-exact against libtheoradec; ABI shim `libs/theoradec.c` → `libtheoradec.so.1` | decode |
+| **[cats_visual.h](include/cats_visual.h)** | MPL-2.0 | 520 | libvisual-style audio visualiser (oscilloscope/spectrum/lissajous/waterfall) with `cats_visual_render_y4m()` | – |
+| **[cats_theoraenc.h](include/cats_theoraenc.h)** | MPL-2.0 + BSD-3 | 1197 | Theora I encoder (keyframes + half-pel motion compensated frames, scene-cut keyframes, standard VP3 setup, quality or per-frame bitrate fit; 4:2:0/4:2:2/4:4:4); ABI shims `libtheoraenc.so.1` and legacy `libtheora.so.0` in `libs/` | encode |
+| **[cats_theora.h](include/cats_theora.h)** | MPL-2.0 + BSD-3 | 513 | Theora |
+| **[cats_mpeg_video.h](include/cats_mpeg_video.h)** | MPL-2.0 | 5437 | MPEG video and VC-1 (see the header for the supported profiles) |
+| **[cats_prores.h](include/cats_prores.h)** | MPL-2.0 | 2346 | ProRes 4:2:2 / 4:4:4 encoder |
+| **[cats_dnx.h](include/cats_dnx.h)** | MPL-2.0 | 3385 | DNxHD / DNxHR |
+| **[cats_apv.h](include/cats_apv.h)** | MPL-2.0 | 1778 | APV (RFC 9924) encoder |
+| **[cats_ffv1.h](include/cats_ffv1.h)** | MPL-2.0 | 2286 | FFV1 v3 (RFC 9043) |
+| **[cats_huffyuv.h](include/cats_huffyuv.h)** | MPL-2.0 | 1516 | HuffYUV / FFVHUFF |
+| **[cats_utvideo.h](include/cats_utvideo.h)** | MPL-2.0 | 1481 | Ut Video |
+| **[cats_qtrle.h](include/cats_qtrle.h)** | MPL-2.0 | 1133 | QuickTime Animation (RLE) |
+| **[cats_y4m.h](include/cats_y4m.h)** | MPL-2.0 | 860 | YUV4MPEG2 reader/writer |
 
 ## 🔌 libs: ffmpeg-style libraries
 

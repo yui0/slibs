@@ -835,73 +835,7 @@ static inline void cats_mpeg_video__ip_picture(cats_mpeg_video__bw *b, const cat
   }
   if (b->bits % 8u)cats_mpeg_video__put(b, 8u-(unsigned)(b->bits % 8u), 0);
 }
-/* gop=1..1024, radius even 0..8. Output is standard I/P MPEG-1 or MPEG-2
- * with local closed-loop reconstruction and no B pictures. Approximate
- * floating-point IDCT may differ by +/-1 from an independent decoder. */
-static inline int cats_mpeg_video_encode_ip(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, unsigned gop, unsigned radius, uint8_t **out, size_t *out_bytes, cats_mpeg_video_ip_stats *stats)
-{
-  static const unsigned rn[8] = {24000, 24, 25, 30000, 30, 50, 60000, 60}, rd[8] = {1001, 1, 1, 1001, 1, 1, 1001, 1}, nom[8] = {24, 24, 25, 30, 30, 50, 60, 60};
-  if (!src || !c || !out || !out_bytes || !frames || !gop || gop > 1024u || radius > 8u || (radius & 1u) || (c->version != 1 && c->version != 2) || !c->width || !c->height || c->width > 720 || c->height > 576 || (c->width & 1u) || (c->height & 1u) || c->quantiser < 1 || c->quantiser > 31 || c->frame_rate_code < 1||c->frame_rate_code > 8)return -1;
-  unsigned f = c->frame_rate_code - 1u, w = (c->width + 15u) & ~15u, h = (c->height + 15u) & ~15u;
-  size_t pixels = (size_t)c->width * c->height, fb = pixels + pixels / 2u, pfb = (size_t)w * h * 3u / 2u;
-  if (frames > SIZE_MAX / fb || src_bytes != frames * fb || (c->version == 2 && (rn[f] > 30u * rd[f] || (uint64_t)pixels * rn[f] > 10368000ull * rd[f])))return -1;
-  unsigned br = 37500u;
-  size_t budget = (size_t)((uint64_t)br * 400u * rd[f] / (8u * rn[f]));
-  double basis[64];
-  for (unsigned u = 0; u < 8; u++)for (unsigned x = 0; x < 8; x++)basis[u * 8u+x] = (u ? 0.5 : 0.3535533905932737622) * cos(3.14159265358979323846 * (2u * x + 1u) * u / 16.0);
-  uint8_t *mem = (uint8_t*)malloc(3u * pfb);
-  if (!mem)return -2;
-  uint8_t *pad = mem,*ref = mem + pfb,*cur = mem + 2u * pfb;
-  cats_mpeg_video__bw b = {NULL, 0, 0, 0};
-  cats_mpeg_video_ip_stats st = {0, 0, 0, 0, 0, 0, 0, 0};
-  cats_mpeg_video__sequence(&b, c, br, 112u);
-  for (size_t i = 0; i < frames; i++) {
-    for (unsigned ch = 0; ch < 3; ch++) {
-      unsigned sw = c->width / (ch ? 2u : 1u), sh = c->height / (ch ? 2u : 1u), pw = w / (ch ? 2u : 1u), ph = h / (ch ? 2u : 1u);
-      const uint8_t *s = src + i * fb + cats_mpeg_video__plane_offset(ch, c->width, c->height);
-      uint8_t *d = pad + cats_mpeg_video__plane_offset(ch, w, h);
-      for (unsigned y = 0; y < ph; y++)for (unsigned x = 0; x < pw; x++)d[(size_t)y * pw + x] = s[(size_t)(y < sh ? y : sh - 1u) * sw + (x < sw ? x : sw - 1u)];
-    }
-    size_t mark = b.bits;
-    unsigned q = c->quantiser, temporal = (unsigned)(i % gop);
-    cats_mpeg_video_ip_stats trial;
-    for (;;) {
-      b.bits = mark;
-      trial = st;
-      cats_mpeg_video__ip_picture(&b, c, i, temporal, nom[f], q, basis, pad, ref, cur, w, h, radius, &trial);
-      if (b.bad) {
-        free(mem);
-        free(b.p);
-        return -2;
-      }
-      if ((b.bits - mark) / 8u <= budget)break;
-      if (q == 31u) {
-        free(mem);
-        free(b.p);
-        return -3;
-      }
-      q++;
-    }
-    st = trial;
-    if (temporal)st.p_frames++;
-    else st.i_frames++;
-    if (q > st.max_quantiser)st.max_quantiser = q;
-    uint8_t *t = cur;
-    cur = ref;
-    ref = t;
-  }
-  free(mem);
-  cats_mpeg_video__start(&b, 0xb7);
-  if (b.bad) {
-    free(b.p);
-    return -2;
-  }
-  st.bytes = b.bits / 8u;
-  *out = b.p;
-  *out_bytes = st.bytes;
-  if (stats) * stats = st;
-  return 0;
-}
+
 
 /* v1514: progressive MPEG-1/2 closed I/P/B GOPs. Original MPL-2.0 code.
  * B macroblock-type VLC assignments: ITU-T H.262 Table B.4; MPEG-1
@@ -1265,10 +1199,7 @@ static inline void cats_mpeg_video__emit_fmv_tools(cats_mpeg_video__bw *b, const
       cats_mpeg_video__put(b, 2, 2);
     }
 }
-static inline void cats_mpeg_video__emit_fmv_mb(cats_mpeg_video__bw *b, const cats_mpeg_video__candidate *a, unsigned mode, int is_b, unsigned c422, unsigned field, int pred[3], int mv[4], int mv2[4], const cats_mpeg_video__fmv v[2][2])
-{
-  cats_mpeg_video__emit_fmv_tools(b, a, mode, is_b, c422, field, pred, mv, mv2, v, 0);
-}
+
 static inline void cats_mpeg_video__hp_picture_tools(cats_mpeg_video__bw *b, const cats_mpeg_video_config *c, size_t frame, unsigned temporal, unsigned nominal, unsigned q, const double *basis, const uint8_t *src, const uint8_t *prev, const uint8_t *next, uint8_t *cur, uint8_t *mix, unsigned w, unsigned h, unsigned radius, int is_b, cats_mpeg_video_halfpel_stats *st, unsigned c422, unsigned keep, unsigned interlace, unsigned dct_policy, size_t *counts, unsigned motion_policy, unsigned tools, const cats_mpeg_video_quant_config *quant)
 {
   if (is_b)cats_mpeg_video__b_header_tools(b, c, temporal, c422, interlace, tools);
@@ -1423,14 +1354,7 @@ static inline void cats_mpeg_video__hp_picture_tools(cats_mpeg_video__bw *b, con
   }
   if (b->bits % 8u)cats_mpeg_video__put(b, 8u-(unsigned)(b->bits % 8u), 0);
 }
-static inline void cats_mpeg_video__hp_picture_ex(cats_mpeg_video__bw *b, const cats_mpeg_video_config *c, size_t frame, unsigned temporal, unsigned nominal, unsigned q, const double *basis, const uint8_t *src, const uint8_t *prev, const uint8_t *next, uint8_t *cur, uint8_t *mix, unsigned w, unsigned h, unsigned radius, int is_b, cats_mpeg_video_halfpel_stats *st, unsigned c422, unsigned keep, unsigned interlace, unsigned dct_policy, size_t *counts, unsigned motion_policy)
-{
-  cats_mpeg_video__hp_picture_tools(b, c, frame, temporal, nominal, q, basis, src, prev, next, cur, mix, w, h, radius, is_b, st, c422, keep, interlace, dct_policy, counts, motion_policy, 0, NULL);
-}
-static inline void cats_mpeg_video__hp_picture(cats_mpeg_video__bw *b, const cats_mpeg_video_config *c, size_t frame, unsigned temporal, unsigned nominal, unsigned q, const double *basis, const uint8_t *src, const uint8_t *prev, const uint8_t *next, uint8_t *cur, uint8_t *mix, unsigned w, unsigned h, unsigned radius, int is_b, cats_mpeg_video_halfpel_stats *st, unsigned c422, unsigned keep)
-{
-  cats_mpeg_video__hp_picture_ex(b, c, frame, temporal, nominal, q, basis, src, prev, next, cur, mix, w, h, radius, is_b, st, c422, keep, 0, 0, NULL, 0);
-}
+
 static inline void cats_mpeg_video__ibp_pad_ex(const uint8_t *src, uint8_t *pad, unsigned sw, unsigned sh, unsigned w, unsigned h, unsigned c422, unsigned interlace)
 {
   for (unsigned ch = 0; ch < 3; ch++) {
@@ -1440,10 +1364,7 @@ static inline void cats_mpeg_video__ibp_pad_ex(const uint8_t *src, uint8_t *pad,
     for (unsigned y = 0; y < ph; y++)for (unsigned x = 0; x < pw; x++)d[(size_t)y * pw + x] = s[(size_t)(y < ih ? y : interlace ? ih - 2u+(y & 1u) : ih - 1u) * iw + (x < iw ? x : iw - 1u)];
   }
 }
-static inline void cats_mpeg_video__ibp_pad(const uint8_t *src, uint8_t *pad, unsigned sw, unsigned sh, unsigned w, unsigned h, unsigned c422)
-{
-  cats_mpeg_video__ibp_pad_ex(src, pad, sw, sh, w, h, c422, 0);
-}
+
 static inline uint64_t cats_mpeg_video__ibp_visible(const uint8_t *src, const uint8_t *pad, uint8_t *rec, unsigned sw, unsigned sh, unsigned w, unsigned h, unsigned c422)
 {
   uint64_t sse = 0;
@@ -1492,10 +1413,7 @@ enum { CATS_MPEG2_TOOLS_ZIGZAG_LINEAR = 1, CATS_MPEG2_TOOLS_ALTERNATE_LINEAR = 2
        CATS_MPEG2_TOOLS_ZIGZAG_NONLINEAR = 4, CATS_MPEG2_TOOLS_ALTERNATE_NONLINEAR = 8,
        CATS_MPEG2_TOOLS_AUTO = 15
      };
-typedef struct {
-  cats_mpeg_video_field_motion_stats base;
-  size_t pictures[4], picture_trials, picture_replays;
-} cats_mpeg_video_tools_stats;
+
 /* v1521: mask bits 0..3 use full table zero; 4..7 use table one for
  * intra blocks and full table zero for inter. Lower two index bits retain
  * the v1520 scan/scale meaning. All 8 modes can be independently selected. */
@@ -1796,49 +1714,7 @@ static inline int cats_mpeg_video__encode_ibp_profile_ex(const uint8_t *src, siz
   return cats_mpeg_video__encode_ibp_profile_tools(src, src_bytes, frames, c, cfg, quantisers, quantiser_count, out, out_bytes, reconstructed, stats, halfpel, hpstats, c422, br, rstats, profile, interlace, dct_policy, istats, motion_policy, fstats, 1, NULL, 0, NULL, 0, NULL);
 }
 
-/* Native MPEG-2 coding tools, progressive (order=0, frame motion/DCT) or
- * interlaced (order=1/2). Masks in display order; NULL uses default_mask.
- * Success publishes all outputs atomically. No new external dependencies. */
-static inline int cats_mpeg_video_encode_ibp_tools(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, const cats_mpeg_video_ibp_config *cfg, unsigned profile, unsigned max_bitrate, unsigned field_order, unsigned dct_policy, unsigned motion_policy, unsigned default_mask, const uint8_t *tool_masks, size_t tool_count, const uint8_t *quantisers, size_t quantiser_count, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg_video_tools_stats *stats)
-{
-  unsigned hd = profile;
-  if (profile == 0x48u || profile == 0x85u)hd = 0;
-  else if (profile != 0x44u && profile != 0x46u && profile != 0x82u)return -1;
-  if (!c || c->version != 2u || !max_bitrate || max_bitrate % 400u || field_order > 2u || dct_policy > 2u || motion_policy > 2u || (!field_order && (dct_policy > 1u || motion_policy)))return -1;
-  cats_mpeg_video_field_motion_stats fs;
-  cats_mpeg_video_vlc_stats ext;
-  int rc = cats_mpeg_video__encode_ibp_profile_tools(src, src_bytes, frames, c, cfg, quantisers, quantiser_count, out, out_bytes, reconstructed, NULL, 1, NULL, profile == 0x85u || profile == 0x82u, max_bitrate / 400u, NULL, hd, field_order, dct_policy, NULL, motion_policy, &fs, default_mask, tool_masks, tool_count, stats ? &ext : NULL, 0, NULL);
-  if (!rc && stats) {
-    stats->base = ext.base;
-    memcpy(stats->pictures, ext.pictures, sizeof(stats->pictures));
-    stats->picture_trials = ext.picture_trials;
-    stats->picture_replays = ext.picture_replays;
-  }
-  return rc;
-}
-/* Complete coefficient VLC encoder. Masks 1..255 in display order, as
- * described above. DC precision, profile/rate rules and cap semantics are
- * unchanged. Non-intra first run=0/level=1 still uses its special code. */
-static inline int cats_mpeg_video_encode_ibp_vlc(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, const cats_mpeg_video_ibp_config *cfg, unsigned profile, unsigned max_bitrate, unsigned field_order, unsigned dct_policy, unsigned motion_policy, unsigned default_mask, const uint8_t *tool_masks, size_t tool_count, const uint8_t *quantisers, size_t quantiser_count, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg_video_vlc_stats *stats)
-{
-  unsigned hd = profile;
-  if (profile == 0x48u || profile == 0x85u)hd = 0;
-  else if (profile != 0x44u && profile != 0x46u && profile != 0x82u)return -1;
-  if (!c || c->version != 2u || !max_bitrate || max_bitrate % 400u || field_order > 2u || dct_policy > 2u || motion_policy > 2u || (!field_order && (dct_policy > 1u || motion_policy)))return -1;
-  cats_mpeg_video_field_motion_stats fs;
-  return cats_mpeg_video__encode_ibp_profile_tools(src, src_bytes, frames, c, cfg, quantisers, quantiser_count, out, out_bytes, reconstructed, NULL, 1, NULL, profile == 0x85u || profile == 0x82u, max_bitrate / 400u, NULL, hd, field_order, dct_policy, NULL, motion_policy, &fs, default_mask, tool_masks, tool_count, stats, 1, NULL);
-}
-/* v1522: custom quantisation matrices and per-picture intra DC precision.
- * A NULL quant config is exactly the v1521 complete-VLC path. */
-static inline int cats_mpeg_video_encode_ibp_quant(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, const cats_mpeg_video_ibp_config *cfg, unsigned profile, unsigned max_bitrate, unsigned field_order, unsigned dct_policy, unsigned motion_policy, unsigned default_mask, const uint8_t *tool_masks, size_t tool_count, const uint8_t *quantisers, size_t quantiser_count, const cats_mpeg_video_quant_config *quant, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg_video_vlc_stats *stats)
-{
-  unsigned hd = profile;
-  if (profile == 0x48u || profile == 0x85u)hd = 0;
-  else if (profile != 0x44u && profile != 0x46u && profile != 0x82u)return -1;
-  if (!c || c->version != 2u || !max_bitrate || max_bitrate % 400u || field_order > 2u || dct_policy > 2u || motion_policy > 2u || (!field_order && (dct_policy > 1u || motion_policy)))return -1;
-  cats_mpeg_video_field_motion_stats fs;
-  return cats_mpeg_video__encode_ibp_profile_tools(src, src_bytes, frames, c, cfg, quantisers, quantiser_count, out, out_bytes, reconstructed, NULL, 1, NULL, profile == 0x85u || profile == 0x82u, max_bitrate / 400u, NULL, hd, field_order, dct_policy, NULL, motion_policy, &fs, default_mask, tool_masks, tool_count, stats, 1, quant);
-}
+
 static inline int cats_mpeg_video__encode_ibp_profile(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, const cats_mpeg_video_ibp_config *cfg, const uint8_t *quantisers, size_t quantiser_count, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg_video_ibp_stats *stats, int halfpel, cats_mpeg_video_halfpel_stats *hpstats, unsigned c422, unsigned br, cats_mpeg_video_422_stats *rstats, unsigned profile)
 {
   return cats_mpeg_video__encode_ibp_profile_ex(src, src_bytes, frames, c, cfg, quantisers, quantiser_count, out, out_bytes, reconstructed, stats, halfpel, hpstats, c422, br, rstats, profile, 0, 0, NULL, 0, NULL);
@@ -1851,11 +1727,7 @@ static inline int cats_mpeg_video__encode_ibp_mode(const uint8_t *src, size_t sr
  * bit/s, positive multiple of 400. Nominal per-picture budget (stream
  * prefix/end reserved in first interval), NOT a full VBV model. */
 enum { CATS_MPEG2_MAIN_HIGH1440 = 0x46, CATS_MPEG2_MAIN_HIGH = 0x44, CATS_MPEG2_422_HIGH = 0x82 };
-static inline int cats_mpeg_video_encode_ibp_hd(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, const cats_mpeg_video_ibp_config *cfg, unsigned profile, unsigned max_bitrate, const uint8_t *quantisers, size_t quantiser_count, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg_video_422_stats *stats)
-{
-  if ((profile != CATS_MPEG2_MAIN_HIGH1440 && profile != CATS_MPEG2_MAIN_HIGH && profile != CATS_MPEG2_422_HIGH) || !max_bitrate || max_bitrate % 400u)return -1;
-  return cats_mpeg_video__encode_ibp_profile(src, src_bytes, frames, c, cfg, quantisers, quantiser_count, out, out_bytes, reconstructed, NULL, 1, NULL, profile == CATS_MPEG2_422_HIGH, max_bitrate / 400u, stats, profile);
-}
+
 
 /* v1518: woven interlaced frame pictures with frame motion compensation,
  * selectable DCT layout (0=adaptive RD, 1=frame, 2=field). Field order 1=TFF,
@@ -1868,496 +1740,21 @@ enum { CATS_MPEG2_MAIN_MAIN = 0x48, CATS_MPEG2_422_MAIN = 0x85,
        CATS_MPEG2_TFF = 1, CATS_MPEG2_BFF = 2,
        CATS_MPEG2_DCT_ADAPTIVE = 0, CATS_MPEG2_DCT_FRAME = 1, CATS_MPEG2_DCT_FIELD = 2
      };
-static inline int cats_mpeg_video_encode_ibp_interlaced(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, const cats_mpeg_video_ibp_config *cfg, unsigned profile, unsigned max_bitrate, unsigned field_order, unsigned dct_policy, const uint8_t *quantisers, size_t quantiser_count, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg_video_interlace_stats *stats)
-{
-  unsigned hd = profile;
-  if (profile == CATS_MPEG2_MAIN_MAIN || profile == CATS_MPEG2_422_MAIN)hd = 0;
-  else if (profile != CATS_MPEG2_MAIN_HIGH1440 && profile != CATS_MPEG2_MAIN_HIGH && profile != CATS_MPEG2_422_HIGH)return -1;
-  if (!field_order || field_order > 2u || dct_policy > 2u || !max_bitrate || max_bitrate % 400u)return -1;
-  return cats_mpeg_video__encode_ibp_profile_ex(src, src_bytes, frames, c, cfg, quantisers, quantiser_count, out, out_bytes, reconstructed, NULL, 1, NULL, profile == CATS_MPEG2_422_MAIN || profile == CATS_MPEG2_422_HIGH, max_bitrate / 400u, NULL, hd, field_order, dct_policy, stats, 0, NULL);
-}
+
 
 /* v1519: optional independent field motion in interlaced frame pictures.
  * Motion policy 0=legacy frame only, 1=adaptive frame/field RD, 2=field
  * only for inter MBs (intra remains legal). No field pictures/dual prime.
  * Input, rate, ownership, DCT policy and output rules match v1518. */
 enum { CATS_MPEG2_MOTION_FRAME = 0, CATS_MPEG2_MOTION_ADAPTIVE = 1, CATS_MPEG2_MOTION_FIELD = 2 };
-static inline int cats_mpeg_video_encode_ibp_field_motion(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, const cats_mpeg_video_ibp_config *cfg, unsigned profile, unsigned max_bitrate, unsigned field_order, unsigned dct_policy, unsigned motion_policy, const uint8_t *quantisers, size_t quantiser_count, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg_video_field_motion_stats *stats)
-{
-  unsigned hd = profile;
-  if (profile == CATS_MPEG2_MAIN_MAIN || profile == CATS_MPEG2_422_MAIN)hd = 0;
-  else if (profile != CATS_MPEG2_MAIN_HIGH1440 && profile != CATS_MPEG2_MAIN_HIGH && profile != CATS_MPEG2_422_HIGH)return -1;
-  if (!field_order || field_order > 2u || dct_policy > 2u || motion_policy > 2u || !max_bitrate || max_bitrate % 400u)return -1;
-  return cats_mpeg_video__encode_ibp_profile_ex(src, src_bytes, frames, c, cfg, quantisers, quantiser_count, out, out_bytes, reconstructed, NULL, 1, NULL, profile == CATS_MPEG2_422_MAIN || profile == CATS_MPEG2_422_HIGH, max_bitrate / 400u, NULL, hd, field_order, dct_policy, NULL, motion_policy, stats);
-}
+
 
 /* v1514 compatibility entry point: same vector search and exact output. */
 static inline int cats_mpeg_video_encode_ibp(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, const cats_mpeg_video_ibp_config *cfg, const uint8_t *quantisers, size_t quantiser_count, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg_video_ibp_stats *stats)
 {
   return cats_mpeg_video__encode_ibp_mode(src, src_bytes, frames, c, cfg, quantisers, quantiser_count, out, out_bytes, reconstructed, stats, 0, NULL, 0, 37500u, NULL);
 }
-/* v1515 opt-in half-luma and half-chroma MPEG-1/2 I/P/B; radius 0..8
- * in full-pixel units (odd values also accepted). All ownership and cap
- * semantics are identical to encode_ibp. Stats report accepted pictures. */
-static inline int cats_mpeg_video_encode_ibp_halfpel(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, const cats_mpeg_video_ibp_config *cfg, const uint8_t *quantisers, size_t quantiser_count, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg_video_halfpel_stats *stats)
-{
-  return cats_mpeg_video__encode_ibp_mode(src, src_bytes, frames, c, cfg, quantisers, quantiser_count, out, out_bytes, reconstructed, NULL, 1, stats, 0, 37500u, NULL);
-}
 
-/* v1516: MPEG-2 4:2:2 Profile @ Main Level, 8-bit progressive I/P/B.
- * Input/reconstruction: contiguous Y(w*h), Cb(w/2*h), Cr(w/2*h), per frame.
- * Uses shared DCT, VLC, half-pel search and closed-GOP machinery; retains
- * a configurable per-picture bitrate ceiling, not a VBV simulation.
- * At Q=31, retry with decreasing zigzag coefficient retention; intra DC
- * is always retained and the reference is rebuilt from emitted levels.
- * All output/ownership/error and Q-plan semantics match halfpel 4:2:0. */
-static inline int cats_mpeg_video_encode_ibp_422(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, const cats_mpeg_video_ibp_config *cfg, const uint8_t *quantisers, size_t quantiser_count, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg_video_422_stats *stats)
-{
-  return cats_mpeg_video__encode_ibp_mode(src, src_bytes, frames, c, cfg, quantisers, quantiser_count, out, out_bytes, reconstructed, NULL, 1, NULL, 1, 125000u, stats);
-}
-
-/* A caller may select a lower advertised ceiling (400 bit/s units).
- * max_bitrate must be a positive multiple of 400 and <= 50,000,000.
- * Each complete picture (including its own headers) must fit its nominal
- * frame interval budget; sequence headers and end code are outside that
- * per-picture budget. This is not a CBR or VBV decoder-buffer model. */
-static inline int cats_mpeg_video_encode_ibp_422_rate(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, const cats_mpeg_video_ibp_config *cfg, unsigned max_bitrate, const uint8_t *quantisers, size_t quantiser_count, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg_video_422_stats *stats)
-{
-  if (!max_bitrate || max_bitrate > 50000000u || max_bitrate % 400u)return -1;
-  return cats_mpeg_video__encode_ibp_mode(src, src_bytes, frames, c, cfg, quantisers, quantiser_count, out, out_bytes, reconstructed, NULL, 1, NULL, 1, max_bitrate / 400u, stats);
-}
-
-/* v1704: closed-GOP MPEG-2 streaming, complete coefficient VLC and measured
- * soft ABR. The existing picture/level ceiling remains independent. Each push
- * emits a sequence header and one closed GOP (no sequence_end until finish).
- * No reference crosses a push. Reconstructed output is in display order.
- * All errors leave state and output arguments unchanged. No owned state. */
-typedef struct {
-  cats_mpeg_video_config video;
-  unsigned gop, b_frames, radius, profile, max_bitrate, field_order, dct_policy, motion_policy, vlc_mask;
-} cats_mpeg2_stream_config_v1704;
-typedef struct {
-  unsigned q_min, q_max, target_bps, balance_limit_bytes;
-  size_t max_gop_bytes; /* packet cap, excludes the final four-byte sequence_end */
-} cats_mpeg2_stream_control_v1704;
-typedef struct {
-  cats_mpeg2_stream_config_v1704 config;
-  cats_mpeg2_stream_control_v1704 control;
-  size_t frame_bytes;
-  uint64_t frames, groups, total_bytes, phase;
-  int64_t balance;
-  unsigned fps_num, fps_den, nominal, last_q, initialized, finished;
-} cats_mpeg2_stream_v1704;
-typedef struct {
-  uint64_t frame_index, group_index, total_bytes, grant_bytes, budget_bytes;
-  int64_t balance_bytes;
-  size_t bytes;
-  unsigned frames, q, trials, over_budget;
-  cats_mpeg_video_vlc_stats coding;
-} cats_mpeg2_stream_packet_v1704;
-static inline int cats_mpeg2__control_valid_v1704(const cats_mpeg2_stream_config_v1704 *c, const cats_mpeg2_stream_control_v1704 *r)
-{
-  return r && r->q_min >= 1u && r->q_min <= r->q_max && r->q_max <= 31u&&r->target_bps <= c->max_bitrate;
-}
-static inline uint64_t cats_mpeg2__balance_limit_v1704(const cats_mpeg2_stream_control_v1704 *r)
-{
-  uint64_t n = r->balance_limit_bytes ? r->balance_limit_bytes : r->target_bps / 8u;
-  return n ? n : 1u;
-}
-static inline int64_t cats_mpeg2__clip_balance_v1704(int64_t v, const cats_mpeg2_stream_control_v1704 *r)
-{
-  int64_t lim = (int64_t)cats_mpeg2__balance_limit_v1704(r);
-  return v > lim ? lim : v < -lim ? -lim : v;
-}
-static inline int cats_mpeg2_stream_init_v1704(cats_mpeg2_stream_v1704 *s, const cats_mpeg2_stream_config_v1704 *c, const cats_mpeg2_stream_control_v1704 *r)
-{
-  static const unsigned rn[8] = {24000, 24, 25, 30000, 30, 50, 60000, 60}, rd[8] = {1001, 1, 1, 1001, 1, 1, 1001, 1}, nom[8] = {24, 24, 25, 30, 30, 50, 60, 60};
-  unsigned maxw = 720, maxh = 576, maxfps = 30, maxbr = 15000000, c422, hd, f, w, h;
-  uint64_t maxsamples = 10368000ull;
-  cats_mpeg2_stream_v1704 t;
-  if (!s || !c || !cats_mpeg2__control_valid_v1704(c, r) || c->video.version != 2u || !c->video.frame_rate_code || c->video.frame_rate_code > 8u || !c->gop || c->gop > 1024u || c->b_frames > 16u || c->radius > 8u || c->field_order > 2u || c->dct_policy > 2u || c->motion_policy > 2u || (!c->field_order && (c->dct_policy > 1u || c->motion_policy)) || !c->vlc_mask || c->vlc_mask > 255u || c->video.quantiser < r->q_min || c->video.quantiser > r->q_max)return -1;
-  c422 = c->profile == 0x85u || c->profile == 0x82u;
-  hd = c->profile != 0x48u && c->profile != 0x85u;
-  switch (c->profile) {
-  case 0x48u:
-    break;
-  case 0x85u:
-    maxbr = 50000000u;
-    break;
-  case 0x44u:
-    maxw = 1920;
-    maxh = 1088;
-    maxfps = 60;
-    maxbr = 80000000u;
-    maxsamples = 62668800ull;
-    break;
-  case 0x46u:
-    maxw = 1440;
-    maxh = 1088;
-    maxfps = 60;
-    maxbr = 60000000u;
-    maxsamples = 47001600ull;
-    break;
-  case 0x82u:
-    maxw = 1920;
-    maxh = 1088;
-    maxfps = 60;
-    maxbr = 300000000u;
-    maxsamples = 62668800ull;
-    break;
-  default:
-    return -1;
-  }
-  if (!c->video.width || !c->video.height || c->video.width > maxw || c->video.height > maxh || (c->video.width & 1u) || (c->video.height & 1u) || !c->max_bitrate || c->max_bitrate % 400u || c->max_bitrate > maxbr)return -1;
-  f = c->video.frame_rate_code - 1u;
-  w = (c->video.width + 15u) & ~15u;
-  h = c->field_order ? (c->video.height + 31u) & ~31u : (c->video.height + 15u) & ~15u;
-  if (rn[f] > maxfps * rd[f] || ((hd || c->field_order) ? (uint64_t)w * h : (uint64_t)c->video.width * c->video.height) * rn[f] > maxsamples * rd[f] || (c->field_order && (rn[f] > 30u * rd[f] || (!c422 && (c->video.height & 3u)))))return -1;
-  memset(&t, 0, sizeof(t));
-  t.config = *c;
-  t.control = *r;
-  t.fps_num = rn[f];
-  t.fps_den = rd[f];
-  t.nominal = nom[f];
-  t.last_q = c->video.quantiser;
-  t.frame_bytes = (size_t)c->video.width * c->video.height * (c422 ? 4u : 3u) / 2u;
-  t.initialized = 1;
-  *s = t;
-  return 0;
-}
-static inline int cats_mpeg2_stream_set_control_v1704(cats_mpeg2_stream_v1704 *s, const cats_mpeg2_stream_control_v1704 *r)
-{
-  if (!s || !s->initialized || s->finished || !cats_mpeg2__control_valid_v1704(&s->config, r))return -1;
-  if (s->control.target_bps != r->target_bps)s->phase = 0;
-  s->balance = (!s->control.target_bps || !r->target_bps) ? 0 : cats_mpeg2__clip_balance_v1704(s->balance, r);
-  s->control = *r;
-  if (s->last_q < r->q_min)s->last_q = r->q_min;
-  if (s->last_q > r->q_max)s->last_q = r->q_max;
-  return 0;
-}
-/* The legacy GOP uses a zero-based local time code. Replace its first GOP
- * time code with the global non-drop frame count (24-hour wrap). */
-static inline int cats_mpeg2__global_time_v1704(uint8_t *p, size_t n, uint64_t frame, unsigned nominal)
-{
-  if (n < 12u || memcmp(p, "\0\0\1\263", 4) || memcmp(p + n - 4, "\0\0\1\267", 4))return 0;
-  for (size_t i = 4; i + 8 <= n - 4; i++)if (p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1) {
-      if (p[i + 3] == 0u)return 0;
-      if (p[i + 3] == 0xb8u) {
-        unsigned sec = (unsigned)((frame / nominal) % 86400u);
-        uint32_t v = ((uint32_t)(sec / 3600u) << 26) | ((uint32_t)(sec / 60u % 60u) << 20) | (1u << 19) | ((uint32_t)(sec % 60u) << 13) | ((uint32_t)(frame % nominal) << 7) | (1u << 6);
-        p[i + 4] = (uint8_t)(v >> 24);
-        p[i + 5] = (uint8_t)(v >> 16);
-        p[i + 6] = (uint8_t)(v >> 8);
-        p[i + 7] = (uint8_t)v;
-        return 1;
-      }
-    }
-  return 0;
-}
-/* v1706: MPEG-1 measured GOP encoder, optional complete table-zero VLC.
- * MPEG-1 retains its own escape syntax, oddification and halfpel rules.
- * max_bitrate is a positive multiple of 400, <= 15 Mbps, not a VBV model. */
-static inline int cats_mpeg1_encode_ibp_v1706(const uint8_t *src, size_t src_bytes, size_t frames, const cats_mpeg_video_config *c, const cats_mpeg_video_ibp_config *g, unsigned max_bitrate, unsigned full_vlc, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg_video_vlc_stats *stats)
-{
-  cats_mpeg_video_vlc_stats t;
-  memset(&t, 0, sizeof(t));
-  if (!c || c->version != 1u || !max_bitrate || max_bitrate > 15000000u || max_bitrate % 400u || full_vlc > 1u)return -1;
-  int rc = cats_mpeg_video__encode_ibp_profile_tools(src, src_bytes, frames, c, g, NULL, 0, out, out_bytes, reconstructed, NULL, 1, NULL, 0, max_bitrate / 400u, NULL, 0, 0, 0, NULL, 0, &t.base, 1, NULL, 0, &t, full_vlc, NULL);
-  if (!rc && stats) * stats = t;
-  return rc;
-}
-/* Shared MPEG-1/2 controller. MPEG-1: profile=0, field/dct/motion policies=0;
- * vlc_mask=0 sparse or 1 complete. MPEG-2 retains v1704 configuration. */
-typedef cats_mpeg2_stream_config_v1704 cats_mpeg12_stream_config_v1706;
-typedef cats_mpeg2_stream_control_v1704 cats_mpeg12_stream_control_v1706;
-typedef cats_mpeg2_stream_v1704 cats_mpeg12_stream_v1706;
-typedef cats_mpeg2_stream_packet_v1704 cats_mpeg12_stream_packet_v1706;
-static inline int cats_mpeg12_stream_init_v1706(cats_mpeg12_stream_v1706 *s, const cats_mpeg12_stream_config_v1706 *c, const cats_mpeg12_stream_control_v1706 *r)
-{
-  static const unsigned rn[8] = {24000, 24, 25, 30000, 30, 50, 60000, 60}, rd[8] = {1001, 1, 1, 1001, 1, 1, 1001, 1}, nom[8] = {24, 24, 25, 30, 30, 50, 60, 60};
-  cats_mpeg12_stream_v1706 t;
-  unsigned f;
-  if (!s || !c)return -1;
-  if (c->video.version == 2u)return cats_mpeg2_stream_init_v1704(s, c, r);
-  if (c->video.version != 1u || !cats_mpeg2__control_valid_v1704(c, r) || !c->video.width || !c->video.height || c->video.width > 720u || c->video.height > 576u || (c->video.width & 1u) || (c->video.height & 1u) || !c->video.frame_rate_code || c->video.frame_rate_code > 8u || c->video.quantiser < r->q_min || c->video.quantiser > r->q_max || !c->gop || c->gop > 1024u || c->b_frames > 16u || c->radius > 8u || c->profile || !c->max_bitrate || c->max_bitrate > 15000000u || c->max_bitrate % 400u || c->field_order || c->dct_policy || c->motion_policy || c->vlc_mask > 1u)return -1;
-  f = c->video.frame_rate_code - 1u;
-  memset(&t, 0, sizeof(t));
-  t.config = *c;
-  t.control = *r;
-  t.fps_num = rn[f];
-  t.fps_den = rd[f];
-  t.nominal = nom[f];
-  t.last_q = c->video.quantiser;
-  t.frame_bytes = (size_t)c->video.width * c->video.height * 3u / 2u;
-  t.initialized = 1;
-  *s = t;
-  return 0;
-}
-static inline int cats_mpeg12__stream_push_quant_v1766(cats_mpeg2_stream_v1704 *s, const uint8_t *src, size_t src_bytes, unsigned frames, const cats_mpeg_video_quant_config *quant, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg2_stream_packet_v1704 *meta)
-{
-  cats_mpeg2_stream_v1704 t;
-  cats_mpeg2_stream_packet_v1704 m;
-  uint8_t *best = NULL,*best_rec = NULL;
-  size_t best_n = 0;
-  uint64_t best_sse = 0, budget = 0, grant = 0, phase = 0;
-  unsigned best_q = 0, tried[32] = {0}, lo, hi, q, fit_best = 0, trials = 0;
-  int rc = -3;
-  if (!s || !s->initialized || s->finished || !src || !out || !out_bytes || reconstructed == out || !frames || frames > s->config.gop || !s->frame_bytes || frames > SIZE_MAX / s->frame_bytes || src_bytes != (size_t)frames * s->frame_bytes || s->frames > UINT64_MAX - frames || s->groups == UINT64_MAX)return -1;
-  if (quant && (s->config.video.version != 2u || !cats_mpeg_video__valid_quant(quant, s->config.profile == 0x85u || s->config.profile == 0x82u, frames)))return -1;
-  t = *s;
-  memset(&m, 0, sizeof(m));
-  lo = t.control.q_min;
-  hi = t.control.q_max;
-  q = t.last_q;
-  if (t.control.target_bps) {
-    uint64_t numerator = (uint64_t)t.control.target_bps * frames * t.fps_den + t.phase, denom = 8ull * t.fps_num;
-    grant = numerator / denom;
-    phase = numerator % denom;
-    int64_t v = (int64_t)grant + t.balance;
-    budget = v > 0 ? (uint64_t)v : 0u;
-  } else {
-    q = t.config.video.quantiser;
-    if (q < lo)q = lo;
-    if (q > hi)q = hi;
-  }
-  for (unsigned attempt = 0; attempt < 9u; attempt++) {
-    cats_mpeg_video_config c = t.config.video;
-    cats_mpeg_video_ibp_config g = {frames, t.config.b_frames, t.config.radius, 0, 0};
-    cats_mpeg_video_vlc_stats st;
-    uint8_t *p = NULL,*rec = NULL;
-    size_t n = 0;
-    unsigned fits = 0, valid = 0;
-    c.quantiser = q;
-    tried[q] = 1;
-    trials++;
-    if (c.version == 1u)rc = cats_mpeg1_encode_ibp_v1706(src, src_bytes, frames, &c, &g, t.config.max_bitrate, t.config.vlc_mask, &p, &n, reconstructed ? &rec : NULL, &st);
-    else rc = cats_mpeg_video_encode_ibp_quant(src, src_bytes, frames, &c, &g, t.config.profile, t.config.max_bitrate, t.config.field_order, t.config.dct_policy, t.config.motion_policy, t.config.vlc_mask, NULL, 0, NULL, 0, quant, &p, &n, reconstructed ? &rec : NULL, &st);
-    if (rc && rc != -3) {
-      free(p);
-      free(rec);
-      goto fail;
-    }
-    if (!rc) {
-      const cats_mpeg_video_ibp_stats *is = &st.base.base.rate.halfpel.base;
-      if (n < 4u || memcmp(p + n - 4, "\0\0\1\267", 4)) {
-        free(p);
-        free(rec);
-        rc = -2;
-        goto fail;
-      }
-      n -= 4u;
-      valid = is->ip.max_quantiser <= t.control.q_max && is->max_b_quantiser <= t.control.q_max && (!t.control.max_gop_bytes || n <= t.control.max_gop_bytes);
-      fits = valid && (!t.control.target_bps || n <= budget);
-      if (valid && (!best || (fits && !fit_best) || (fits == fit_best && (fits ? (is->visible_sse < best_sse || (is->visible_sse == best_sse && (n < best_n||(n==best_n&&q<best_q)))) : (n < best_n || (n == best_n && (is->visible_sse < best_sse || (is->visible_sse == best_sse && q < best_q)))))))) {
-        free(best);
-        free(best_rec);
-        best = p;
-        best_rec = rec;
-        best_n = n;
-        best_q = q;
-        best_sse = is->visible_sse;
-        fit_best = fits;
-        m.coding = st;
-        p = NULL;
-        rec = NULL;
-      }
-    }
-    free(p);
-    free(rec);
-    if (!t.control.target_bps)break;
-    /* Maintain a measured monotonic bracket as a heuristic, but test both
-     * configured endpoints independently; MPEG sizes are not strictly monotonic. */
-    if (fits) {
-      if (q == 0u)break;
-      if (q - 1u < hi)hi = q - 1u;
-    } else if (q + 1u > lo)lo = q + 1u;
-    if (!tried[t.control.q_min])q = t.control.q_min;
-    else if (!tried[t.control.q_max])q = t.control.q_max;
-    else {
-      if (lo > hi)break;
-      q = lo + (hi - lo) / 2u;
-      if (tried[q]) {
-        unsigned k;
-        for (k = lo; k <= hi && tried[k]; k++) {} if (k > hi)break;
-        q = k;
-      }
-    }
-  }
-  if (!best) {
-    rc = -3;
-    goto fail;
-  }
-  if (best_n > UINT64_MAX - t.total_bytes || best_n > (size_t)INT64_MAX || !cats_mpeg2__global_time_v1704(best, best_n + 4u, t.frames, t.nominal)) {
-    rc = -2;
-    goto fail;
-  }
-  m.frame_index = t.frames;
-  m.group_index = t.groups;
-  m.frames = frames;
-  m.bytes = best_n;
-  m.q = best_q;
-  m.trials = trials;
-  m.grant_bytes = grant;
-  m.budget_bytes = budget;
-  m.over_budget = t.control.target_bps && best_n > budget;
-  t.frames += frames;
-  t.groups++;
-  t.total_bytes += best_n;
-  t.last_q = best_q;
-  t.phase = phase;
-  if (t.control.target_bps)t.balance = cats_mpeg2__clip_balance_v1704((int64_t)grant + t.balance - (int64_t)best_n, &t.control);
-  else t.balance = 0;
-  m.total_bytes = t.total_bytes;
-  m.balance_bytes = t.balance;
-  m.coding.base.base.rate.halfpel.base.ip.bytes = best_n;
-  *s = t;
-  *out = best;
-  *out_bytes = best_n;
-  if (reconstructed) * reconstructed = best_rec;
-  else free(best_rec);
-  if (meta) * meta = m;
-  return 0;
-fail: free(best);
-  free(best_rec);
-  return rc;
-}
-static inline int cats_mpeg12__stream_push_v1706(cats_mpeg2_stream_v1704 *s, const uint8_t *src, size_t src_bytes, unsigned frames, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg2_stream_packet_v1704 *meta)
-{
-  return cats_mpeg12__stream_push_quant_v1766(s, src, src_bytes, frames, NULL, out, out_bytes, reconstructed, meta);
-}
-/* v1766: measured MPEG-1/2 closed-GOP B-depth selection and MPEG-2
- * normative quantization matrix/DC precision support in fixed-Q/ABR streams.
- * No state layout change. All trials start from the same stream state.
- * Policy 0: fixed B depth (0..16); 1: no larger bytes or SSE than baseline;
- * 2: prefer soft-budget fits, then SSE + lambda*bytes, or smallest bytes
- * if none fits. Adaptive modes support configured B depth 0..3.
- * Policy 2 may rescue an infeasible baseline; policy 1 requires a baseline.
- * Quant config is borrowed only during this call, MPEG-2 only. Matrices
- * must be constant within the stream; per-GOP DC schedule is allowed.
- * Input/state/out/report must not overlap. On any failure no commit. */
-typedef struct {
-  unsigned policy, lambda_per_byte;
-} cats_mpeg12_b_options_v1766;
-typedef struct {
-  unsigned baseline_b, selected_b, tried_mask, valid_mask, eligible_mask;
-  size_t bytes[4];
-  uint64_t sse[4];
-  unsigned q[4], trials[4];
-} cats_mpeg12_b_report_v1766;
-static inline int cats_mpeg12_stream_push_adaptive_v1766(cats_mpeg12_stream_v1706 *s, const uint8_t *src, size_t src_bytes, unsigned frames, const cats_mpeg_video_quant_config *quant, const cats_mpeg12_b_options_v1766 *opt, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg12_stream_packet_v1706 *meta, cats_mpeg12_b_report_v1766 *report)
-{
-  cats_mpeg12_b_options_v1766 options = {0, 0};
-  cats_mpeg12_b_report_v1766 r;
-  cats_mpeg12_stream_v1706 best_state;
-  cats_mpeg12_stream_packet_v1706 best_meta;
-  uint8_t *best = NULL,*best_rec = NULL;
-  size_t best_n = 0;
-  uint64_t best_sse = 0;
-  unsigned max_b, policy;
-  int rc = -3;
-  if (opt)options = *opt;
-  policy = options.policy;
-  if (!s || !s->initialized || s->finished || !out || !out_bytes || out == reconstructed || policy > 2u || options.lambda_per_byte > 1000000u || (policy != 2u && options.lambda_per_byte))return -1;
-  max_b = s->config.b_frames;
-  if ((policy && max_b > 3u) || (!policy && max_b > 3u && report))return -1;
-  if (!policy && !report)return cats_mpeg12__stream_push_quant_v1766(s, src, src_bytes, frames, quant, out, out_bytes, reconstructed, meta);
-  memset(&r, 0, sizeof(r));
-  r.baseline_b = max_b;
-  for (int b = (int)max_b; b >= 0; b--) {
-    cats_mpeg12_stream_v1706 trial = *s;
-    cats_mpeg12_stream_packet_v1706 m;
-    uint8_t *p = NULL,*rec = NULL;
-    size_t n = 0;
-    uint64_t sse;
-    unsigned bit = 1u << (unsigned)b;
-    int take = 0;
-    if ((unsigned)b != max_b && (!policy || frames <= 2u || (unsigned)b >= frames - 1u))continue;
-    trial.config.b_frames = (unsigned)b;
-    r.tried_mask |= bit;
-    rc = cats_mpeg12__stream_push_quant_v1766(&trial, src, src_bytes, frames, quant, &p, &n, reconstructed ? &rec : NULL, &m);
-    if (rc) {
-      if (rc == -3 && (policy == 2u || ((unsigned)b != max_b && policy == 1u)))continue;
-      goto fail;
-    }
-    trial.config.b_frames = max_b;
-    sse = m.coding.base.base.rate.halfpel.base.visible_sse;
-    r.valid_mask |= bit;
-    r.bytes[b] = n;
-    r.sse[b] = sse;
-    r.q[b] = m.q;
-    r.trials[b] = m.trials;
-    if (policy == 1u && (n > r.bytes[max_b] || sse > r.sse[max_b])) {
-      free(p);
-      free(rec);
-      continue;
-    }
-    r.eligible_mask |= bit;
-    if (!best)take = 1;
-    else if (policy == 1u)take = n < best_n || (n == best_n && sse < best_sse);
-    else if (policy == 2u) {
-      if (m.over_budget != best_meta.over_budget)take = !m.over_budget;
-      else if (m.over_budget)take = n < best_n || (n == best_n && sse < best_sse);
-      else {
-        long double cost = (long double)sse + (long double)options.lambda_per_byte * n;
-        long double previous = (long double)best_sse + (long double)options.lambda_per_byte * best_n;
-        take = cost < previous || (cost == previous && (n < best_n || (n == best_n && sse < best_sse)));
-      }
-    }
-    if (take) {
-      free(best);
-      free(best_rec);
-      best = p;
-      best_rec = rec;
-      best_n = n;
-      best_sse = sse;
-      best_state = trial;
-      best_meta = m;
-      r.selected_b = (unsigned)b;
-    } else {
-      free(p);
-      free(rec);
-    }
-  }
-  if (!best) {
-    rc = -3;
-    goto fail;
-  }
-  *s = best_state;
-  *out = best;
-  *out_bytes = best_n;
-  if (reconstructed) * reconstructed = best_rec;
-  if (meta) * meta = best_meta;
-  if (report) * report = r;
-  return 0;
-fail: free(best);
-  free(best_rec);
-  return rc;
-}
-static inline int cats_mpeg2_stream_push_v1704(cats_mpeg2_stream_v1704 *s, const uint8_t *src, size_t src_bytes, unsigned frames, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg2_stream_packet_v1704 *meta)
-{
-  return cats_mpeg12__stream_push_v1706(s, src, src_bytes, frames, out, out_bytes, reconstructed, meta);
-}
-static inline int cats_mpeg12_stream_push_v1706(cats_mpeg12_stream_v1706 *s, const uint8_t *src, size_t src_bytes, unsigned frames, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg12_stream_packet_v1706 *meta)
-{
-  return cats_mpeg12__stream_push_v1706(s, src, src_bytes, frames, out, out_bytes, reconstructed, meta);
-}
-static inline int cats_mpeg12_stream_set_control_v1706(cats_mpeg12_stream_v1706 *s, const cats_mpeg12_stream_control_v1706 *r)
-{
-  return cats_mpeg2_stream_set_control_v1704(s, r);
-}
-static inline int cats_mpeg2_stream_finish_v1704(cats_mpeg2_stream_v1704 *s, uint8_t *out, size_t capacity)
-{
-  if (!s || !s->initialized || s->finished || !s->frames || !out || capacity < 4u || s->total_bytes > UINT64_MAX - 4u)return -1;
-  memcpy(out, "\0\0\1\267", 4);
-  s->finished = 1;
-  s->total_bytes += 4u;
-  return 0;
-}
-
-static inline int cats_mpeg12_stream_finish_v1706(cats_mpeg12_stream_v1706 *s, uint8_t *out, size_t capacity)
-{
-  return cats_mpeg2_stream_finish_v1704(s, out, capacity);
-}
 
 /* MPEG-4 Part 2 Visual (v1392), in the same family header as MPEG-1/2.
  * Progressive rectangular Simple Profile, 8-bit YCbCr 4:2:0, I/P VOPs,
@@ -2810,20 +2207,6 @@ static inline unsigned cats_mpeg4__block(cats_mpeg4__bw *b,
   return count;
 }
 
-static inline unsigned cats_mpeg4__coded_pattern(const int16_t blocks[6][64],
-    int is_intra)
-{
-  unsigned cbp = 0, block, coefficient;
-  for (block = 0; block < 6; ++block) {
-    for (coefficient = is_intra ? 1u : 0u; coefficient < 64; ++coefficient) {
-      if (blocks[block][coefficient]) {
-        cbp |= 32u >> block;
-        break;
-      }
-    }
-  }
-  return cbp;
-}
 
 /* Original MPEG-4 Visual transform and closed-loop prediction helpers.
  * Progressive rectangular 8-bit 4:2:0, quant_type=0, one MV/macroblock.
@@ -3169,23 +2552,6 @@ static inline void cats_mpeg4__quantize_candidate(cats_mpeg4__candidate *a,
                                     quant, basis, intra, rounding);
 }
 
-static inline void cats_mpeg4__make_candidate(cats_mpeg4__candidate *a,
-    const uint8_t *source,
-    const uint8_t *reference,
-    unsigned w, unsigned h,
-    unsigned mx, unsigned my,
-    unsigned quant,
-    const double *basis,
-    int intra, int dx, int dy,
-    unsigned rounding, unsigned keep)
-{
-  double coefficients[6 * 64];
-  cats_mpeg4__mb_coefficients(coefficients, source, reference, w, h, mx, my,
-                              basis, intra, dx, dy, rounding);
-  cats_mpeg4__quantize_candidate(a, coefficients, source, reference, w, h,
-                                 mx, my, quant, basis, intra, dx, dy,
-                                 rounding, keep);
-}
 
 static inline unsigned cats_mpeg4__motion_sad(const uint8_t *source,
     const uint8_t *reference,
@@ -4394,323 +3760,6 @@ static inline int cats_mpeg4_encode_mp4(const uint8_t *src, size_t src_bytes,
                             stats, 1, NULL);
 }
 
-/* v1705: native frame-at-a-time MPEG-4 Visual I/P encoder with measured ABR.
- * Fixed Q or exhaustive bounded Q search. All successful calls return owned
- * output; a failed push does not commit references, timing or rate counters.
- * Work buffers are private scratch, not part of the committed state. */
-typedef struct {
-  unsigned q_min, q_max, target_bps;
-  size_t max_packet_bytes; /* full emitted packet, including headers/container */
-  unsigned balance_limit_bytes;
-} cats_mpeg4_stream_control_v1705;
-typedef struct {
-  cats_mpeg4_config config;
-  cats_mpeg4_stream_control_v1705 control;
-  unsigned w, h, num, den, mp4, initialized, finished;
-  size_t frame_bytes, padded, mbs, scratch_bytes, prefix_bytes, codec_budget;
-  uint8_t prefix[64];
-  uint8_t *memory,*scratch,*reference;
-  cats_mpeg4__cached_mb *cache;
-  int16_t *predmem;
-  cats_mpeg4__predictors predictors;
-  double basis[64];
-  uint64_t frames, total_bytes, phase;
-  int64_t balance;
-} cats_mpeg4_stream_v1705;
-typedef struct {
-  uint64_t frame_index, ticks, total_bytes, grant_bytes, budget_bytes, sse;
-  int64_t balance_bytes;
-  size_t bytes, vop_bytes;
-  unsigned q, trials, keyframe, over_budget;
-  cats_mpeg4_stats coding;
-} cats_mpeg4_stream_packet_v1705;
-static inline int cats_mpeg4__stream_control_v1705(const cats_mpeg4_stream_control_v1705 *r)
-{
-  return r && r->q_min && r->q_min <= r->q_max && r->q_max <= 31u && r->target_bps <= 12000000u;
-}
-static inline int64_t cats_mpeg4__clip_balance_v1705(int64_t v, const cats_mpeg4_stream_control_v1705 *r)
-{
-  int64_t lim = r->balance_limit_bytes ? r->balance_limit_bytes : r->target_bps / 8u;
-  if (!lim)lim = 1;
-  return v > lim ? lim : v < -lim ? -lim : v;
-}
-static inline void cats_mpeg4_stream_free_v1705(cats_mpeg4_stream_v1705 *s)
-{
-  if (!s)return;
-  free(s->memory);
-  free(s->scratch);
-  free(s->cache);
-  free(s->predmem);
-  memset(s, 0, sizeof(*s));
-}
-/* Init into a fresh or previously freed state; do not copy an initialized state. */
-static inline int cats_mpeg4_stream_init_v1705(cats_mpeg4_stream_v1705 *s, const cats_mpeg4_config *c, const cats_mpeg4_stream_control_v1705 *r, unsigned mp4)
-{
-  cats_mpeg4_stream_v1705 t;
-  cats_mpeg4__bw bw;
-  unsigned gcd;
-  uint64_t budget;
-  if (!s || !c || !cats_mpeg4__stream_control_v1705(r) || mp4 > 1u || !cats_mpeg4_frame_bytes(c) || c->quantiser < r->q_min || c->quantiser > r->q_max)return -1;
-  memset(&t, 0, sizeof(t));
-  t.config = *c;
-  t.control = *r;
-  t.mp4 = mp4;
-  t.frame_bytes = cats_mpeg4_frame_bytes(c);
-  t.w = (c->width + 15u) & ~15u;
-  t.h = (c->height + 15u) & ~15u;
-  t.mbs = (size_t)t.w / 16u * (t.h / 16u);
-  t.padded = (size_t)t.w * t.h * 3u / 2u;
-  t.scratch_bytes = t.mbs * 1536u+16384u;
-  gcd = cats_mpeg4__gcd(c->fps_num, c->fps_den);
-  t.num = c->fps_num / gcd;
-  t.den = c->fps_den / gcd;
-  budget = UINT64_C(12000000) * t.den / t.num;
-  if (budget > UINT64_C(248) * 16384u)budget = UINT64_C(248) * 16384u;
-  t.codec_budget = (size_t)(budget / 8u);
-  bw.p = t.prefix;
-  bw.cap = sizeof(t.prefix);
-  bw.bits = 0;
-  bw.bad = 0;
-  cats_mpeg4__headers(&bw, c->width, c->height, t.num, 6);
-  if (bw.bad)return -3;
-  t.prefix_bytes = bw.bits / 8u;
-  t.memory = (uint8_t*)malloc(t.padded * 4u);
-  t.scratch = (uint8_t*)malloc(t.scratch_bytes);
-  t.cache = (cats_mpeg4__cached_mb*)malloc(t.mbs * sizeof(*t.cache));
-  t.predictors.mb_width = t.w / 16u;
-  t.predictors.mb_height = t.h / 16u;
-  t.predictors.stride[0] = t.predictors.mb_width * 2u+2u;
-  t.predictors.stride[1] = t.predictors.stride[2] = t.predictors.mb_width + 2u;
-  t.predictors.count[0] = t.predictors.stride[0] * (t.predictors.mb_height * 2u+2u);
-  t.predictors.count[1] = t.predictors.count[2] = t.predictors.stride[1] * (t.predictors.mb_height + 2u);
-  t.predmem = (int16_t*)malloc((t.predictors.count[0] + t.predictors.count[1] + t.predictors.count[2] + 2u * t.mbs) * sizeof(int16_t));
-  if (!t.memory || !t.scratch || !t.cache || !t.predmem) {
-    cats_mpeg4_stream_free_v1705(&t);
-    return -2;
-  }
-  t.reference = t.memory + t.padded;
-  memset(t.reference, 0, t.padded);
-  t.predictors.dc[0] = t.predmem;
-  t.predictors.dc[1] = t.predmem + t.predictors.count[0];
-  t.predictors.dc[2] = t.predictors.dc[1] + t.predictors.count[1];
-  t.predictors.motion = t.predictors.dc[2] + t.predictors.count[2];
-  cats_mpeg4__basis_init(t.basis);
-  t.initialized = 1;
-  *s = t;
-  return 0;
-}
-static inline int cats_mpeg4_stream_set_control_v1705(cats_mpeg4_stream_v1705 *s, const cats_mpeg4_stream_control_v1705 *r)
-{
-  if (!s || !s->initialized || s->finished || !cats_mpeg4__stream_control_v1705(r))return -1;
-  if (s->control.target_bps != r->target_bps)s->phase = 0;
-  s->balance = (!s->control.target_bps || !r->target_bps) ? 0 : cats_mpeg4__clip_balance_v1705(s->balance, r);
-  s->control = *r;
-  return 0;
-}
-/* The conventional writer's zero-sample mode emits an initialization segment. */
-static inline void cats_mpeg4__fragment_init_v1705(cats_mpeg4__mp4_buf *b, const cats_mpeg4_stream_v1705 *s)
-{
-  cats_mpeg4__mp4_layout(b, s->prefix, NULL, NULL, NULL, 0, s->prefix, (uint32_t)s->prefix_bytes, &s->config, s->num, s->den, 0, 0, 12000000u, 0, 0);
-}
-static inline void cats_mpeg4__fragment_v1705(cats_mpeg4__mp4_buf *b, const cats_mpeg4_stream_v1705 *s, const uint8_t *vop, size_t n, unsigned key)
-{
-  size_t moof, traf, a;
-  moof = cats_mpeg4__mp4_box(b, "moof");
-  a = cats_mpeg4__mp4_box(b, "mfhd");
-  cats_mpeg4__mp4_uint(b, 4, 0);
-  cats_mpeg4__mp4_uint(b, 4, s->frames + 1u);
-  cats_mpeg4__mp4_end(b, a);
-  traf = cats_mpeg4__mp4_box(b, "traf");
-  a = cats_mpeg4__mp4_box(b, "tfhd");
-  cats_mpeg4__mp4_uint(b, 4, 0x020000);
-  cats_mpeg4__mp4_uint(b, 4, 1);
-  cats_mpeg4__mp4_end(b, a);
-  a = cats_mpeg4__mp4_box(b, "tfdt");
-  cats_mpeg4__mp4_uint(b, 4, 0x01000000);
-  cats_mpeg4__mp4_uint(b, 8, s->frames * s->den);
-  cats_mpeg4__mp4_end(b, a);
-  a = cats_mpeg4__mp4_box(b, "trun");
-  cats_mpeg4__mp4_uint(b, 4, 0x701);
-  cats_mpeg4__mp4_uint(b, 4, 1);
-  cats_mpeg4__mp4_uint(b, 4, 108);
-  cats_mpeg4__mp4_uint(b, 4, s->den);
-  cats_mpeg4__mp4_uint(b, 4, n);
-  cats_mpeg4__mp4_uint(b, 4, key ? 0x02000000u : 0x01010000u);
-  cats_mpeg4__mp4_end(b, a);
-  cats_mpeg4__mp4_end(b, traf);
-  cats_mpeg4__mp4_end(b, moof);
-  if (b->n - moof != 100u) {
-    b->bad = 1;
-    return;
-  }
-  a = cats_mpeg4__mp4_box(b, "mdat");
-  cats_mpeg4__mp4_bytes(b, vop, n);
-  cats_mpeg4__mp4_end(b, a);
-}
-/* force_i is optional per-frame random-access request; fixed cadence is retained.
- * target=0 uses config Q clipped to current bounds (no implicit pruning).
- * The codec's existing Simple@L6 AU ceiling applies even in soft ABR mode. */
-static inline int cats_mpeg4_stream_push_v1705(cats_mpeg4_stream_v1705 *s, const uint8_t *src, size_t src_bytes, unsigned force_i, uint8_t **out, size_t *out_bytes, uint8_t **reconstructed, cats_mpeg4_stream_packet_v1705 *meta)
-{
-  cats_mpeg4_stream_packet_v1705 m;
-  cats_mpeg4__bw bw;
-  cats_mpeg4__mp4_buf box;
-  uint8_t *source,*current,*best_rec,*best = NULL,*result = NULL,*rec = NULL;
-  size_t overhead = 0, codec_prefix = 0, best_n = 0, emitted = 0;
-  unsigned lo, hi, best_q = 0, trials = 0, fit_best = 0, seconds, increment;
-  int is_p, rc = -4;
-  uint64_t ticks, grant = 0, phase = 0, budget = 0, best_sse = 0;
-  if (!s || !s->initialized || s->finished || !src || src_bytes != s->frame_bytes || force_i > 1u || !out || !out_bytes || reconstructed == out || s->frames >= UINT32_MAX)return -1;
-  memset(&m, 0, sizeof(m));
-  source = s->memory;
-  current = source + 2u * s->padded;
-  best_rec = current + s->padded;
-  is_p = s->frames % s->config.gop != 0u && !force_i;
-  ticks = s->frames * s->den;
-  seconds = (unsigned)(ticks / s->num - (s->frames ? (s->frames - 1u) * s->den / s->num : 0));
-  increment = (unsigned)(ticks % s->num);
-  codec_prefix = s->frames ? 0 : s->prefix_bytes;
-  if (s->mp4) {
-    box.p = NULL;
-    box.n = 0;
-    box.cap = UINT32_MAX;
-    box.bad = 0;
-    if (!s->frames)cats_mpeg4__fragment_init_v1705(&box, s);
-    if (box.bad)return -3;
-    overhead = box.n + 108u;
-  } else overhead = codec_prefix;
-  if (s->control.target_bps) {
-    uint64_t numer = (uint64_t)s->control.target_bps * s->den + s->phase, div = 8ull * s->num;
-    int64_t v;
-    grant = numer / div;
-    phase = numer % div;
-    v = (int64_t)grant + s->balance;
-    budget = v > 0 ? (uint64_t)v : 0;
-  }
-  lo = s->control.q_min;
-  hi = s->control.q_max;
-  if (!s->control.target_bps) {
-    unsigned q = s->config.quantiser;
-    if (q < lo)q = lo;
-    if (q > hi)q = hi;
-    lo = hi = q;
-  }
-  cats_mpeg4__pad_frame(source, src, s->w, s->h, s->config.width, s->config.height);
-  cats_mpeg4__cache_frame(s->cache, source, s->reference, s->w, s->h, s->basis, is_p, s->w == 16u ? 0u : s->config.motion_range);
-  bw.p = s->scratch;
-  bw.cap = s->scratch_bytes;
-  bw.bits = 0;
-  bw.bad = 0;
-  for (unsigned q = lo; q <= hi; q++) {
-    cats_mpeg4_stats st;
-    size_t n, whole;
-    uint64_t sse;
-    unsigned fits;
-    rc = cats_mpeg4__frame_trial(&bw, &s->predictors, s->cache, source, s->reference, current, s->w, s->h, s->basis, is_p, q, 64, s->num, increment, seconds, &st);
-    if (rc)goto fail;
-    trials++;
-    n = bw.bits / 8u;
-    whole = n + overhead;
-    if (n + codec_prefix > s->codec_budget || (s->control.max_packet_bytes && whole > s->control.max_packet_bytes))continue;
-    sse = cats_mpeg4__visible_sse(source, current, s->w, s->h, s->config.width, s->config.height);
-    fits = !s->control.target_bps || whole <= budget;
-    if (!best || (fits && !fit_best) || (fits == fit_best && (fits ? (sse < best_sse || (sse == best_sse && n < best_n)) : (n < best_n || (n == best_n && sse < best_sse))))) {
-      uint8_t *p = (uint8_t*)realloc(best, n);
-      if (!p) {
-        rc = -2;
-        goto fail;
-      }
-      best = p;
-      memcpy(best, s->scratch, n);
-      memcpy(best_rec, current, s->padded);
-      best_n = n;
-      best_q = q;
-      best_sse = sse;
-      fit_best = fits;
-      m.coding = st;
-    }
-  }
-  if (!best) {
-    rc = -4;
-    goto fail;
-  }
-  emitted = best_n + overhead;
-  if (emitted > UINT64_MAX - s->total_bytes) {
-    rc = -3;
-    goto fail;
-  }
-  result = (uint8_t*)malloc(emitted);
-  if (!result) {
-    rc = -2;
-    goto fail;
-  }
-  if (s->mp4) {
-    box.p = result;
-    box.n = 0;
-    box.cap = emitted;
-    box.bad = 0;
-    if (!s->frames)cats_mpeg4__fragment_init_v1705(&box, s);
-    cats_mpeg4__fragment_v1705(&box, s, best, best_n, (unsigned)!is_p);
-    if (box.bad || box.n != emitted) {
-      rc = -3;
-      goto fail;
-    }
-  } else {
-    if (codec_prefix)memcpy(result, s->prefix, codec_prefix);
-    memcpy(result + codec_prefix, best, best_n);
-  }
-  if (reconstructed) {
-    rec = (uint8_t*)malloc(s->frame_bytes);
-    if (!rec) {
-      rc = -2;
-      goto fail;
-    }
-    cats_mpeg4__crop_frame(rec, best_rec, s->w, s->h, s->config.width, s->config.height);
-  }
-  /* Commit only after all allocations and serialization succeeded. */
-  memcpy(s->reference, best_rec, s->padded);
-  m.frame_index = s->frames;
-  m.ticks = ticks;
-  s->frames++;
-  s->total_bytes += emitted;
-  s->phase = phase;
-  s->balance = s->control.target_bps ? cats_mpeg4__clip_balance_v1705((int64_t)grant + s->balance - (int64_t)emitted, &s->control) : 0;
-  m.total_bytes = s->total_bytes;
-  m.grant_bytes = grant;
-  m.budget_bytes = budget;
-  m.balance_bytes = s->balance;
-  m.bytes = emitted;
-  m.vop_bytes = best_n;
-  m.sse = best_sse;
-  m.q = best_q;
-  m.trials = trials;
-  m.keyframe = (unsigned)!is_p;
-  m.over_budget = s->control.target_bps && emitted > budget;
-  m.coding.frames = 1;
-  m.coding.bytes = best_n;
-  m.coding.i_frames = !is_p;
-  m.coding.p_frames = !!is_p;
-  m.coding.min_quantiser = m.coding.max_quantiser = best_q;
-  m.coding.min_coefficients = 64;
-  m.coding.profile_level = 6;
-  *out = result;
-  *out_bytes = emitted;
-  if (reconstructed) * reconstructed = rec;
-  if (meta) * meta = m;
-  free(best);
-  return 0;
-fail: free(best);
-  free(result);
-  free(rec);
-  return rc;
-}
-/* Neither elementary Visual nor fragmented MP4 requires a trailer. */
-static inline int cats_mpeg4_stream_finish_v1705(cats_mpeg4_stream_v1705 *s)
-{
-  if (!s || !s->initialized || s->finished || !s->frames)return -1;
-  s->finished = 1;
-  return 0;
-}
 
 /* v1393: H.263 baseline / MPEG-4 Visual short-video-header family.
  * The normal TCOEF table is shared with MPEG-4 inter coding. Intra DC and
@@ -5065,16 +4114,7 @@ static inline int cats_flv1_encode_flv(const uint8_t *src, size_t src_bytes, siz
   return cats_flv1__encode(src, src_bytes, frames, c, 1, out, out_bytes, stats);
 }
 
-/* v1397: Microsoft MPEG-4 v3 and WMV1 (Windows Media Video 7).
- * Original encoder and AVI/ASF writers, MPL-2.0. VLC assignments are format data,
- * cross-checked against FFmpeg 7.1.5's tables and published Doxygen.
- * Not WMV3 / SMPTE VC-1. */
-typedef struct {
-  unsigned width, height, quantiser, fps_num, fps_den, gop, version, motion_range;
-} cats_msvid_config;
-typedef struct {
-  size_t frames, i_frames, p_frames, skipped_mbs, residual_mbs, nonzero_coefficients, bytes, motion_mbs;
-} cats_msvid_stats;
+
 typedef struct {
   uint32_t code;
   unsigned bits;
@@ -5123,290 +4163,11 @@ static const cats_msvid__vlc cats_msvid__mb_i[64] = {
   {20, 6}, {575, 11}, {125, 9}, {24, 9}, {7, 7}, {455, 11}, {134, 9}, {25, 9},
   {21, 6}, {475, 10}, {2, 9}, {70, 9}, {13, 8}, {1811, 13}, {474, 10}, {361, 10},
 };
-static const cats_msvid__vlc cats_msvid__mb_p[128] = {
-  {64, 7}, {5065, 13}, {2557, 12}, {508, 15}, {2556, 12}, {2691, 18}, {77108, 17}, {33724, 16},
-  {2106, 12}, {2040, 17}, {1021, 16}, {1023, 16}, {121, 13}, {2690, 18}, {38557, 16}, {676, 16},
-  {2424, 12}, {1347, 17}, {16863, 15}, {2041, 17}, {4851, 13}, {154219, 18}, {155385, 18}, {1018, 16},
-  {8430, 14}, {616875, 20}, {38556, 16}, {155384, 18}, {4818, 13}, {2693, 18}, {38558, 16}, {19400, 15},
-  {61, 12}, {77695, 17}, {674, 16}, {38559, 16}, {9710, 14}, {1233749, 21}, {77693, 17}, {77694, 17},
-  {2533, 12}, {2689, 18}, {308436, 19}, {33725, 16}, {120, 13}, {38555, 16}, {1022, 16}, {677, 16},
-  {126, 13}, {2688, 18}, {675, 16}, {1019, 16}, {4214, 13}, {2692, 18}, {339, 15}, {19401, 15},
-  {85, 13}, {1233748, 21}, {19422, 15}, {9701, 14}, {603, 10}, {19276, 15}, {2411, 12}, {2410, 12},
-  {1, 2}, {0, 7}, {38, 6}, {299, 9}, {7, 3}, {527, 10}, {4, 9}, {40, 12},
-  {6, 3}, {522, 10}, {296, 9}, {43, 12}, {17, 5}, {27, 11}, {314, 9}, {1279, 11},
-  {3, 4}, {631, 10}, {262, 9}, {2105, 12}, {11, 4}, {635, 10}, {300, 9}, {1215, 11},
-  {9, 6}, {53, 12}, {638, 10}, {5064, 13}, {1, 6}, {1194, 11}, {520, 10}, {41, 12},
-  {1, 4}, {596, 10}, {302, 9}, {2104, 12}, {36, 6}, {1267, 11}, {630, 10}, {4854, 13},
-  {1, 5}, {634, 10}, {318, 9}, {62, 12}, {8, 6}, {1043, 11}, {12, 10}, {1214, 11},
-  {20, 5}, {1042, 11}, {595, 10}, {2426, 12}, {33, 6}, {1195, 11}, {523, 10}, {52, 12},
-  {21, 5}, {632, 10}, {594, 10}, {2408, 12}, {5, 5}, {11, 10}, {156, 8}, {14, 10},
-};
+
 static const uint8_t cats_msvid__scan_i[64] = {0, 8, 1, 2, 9, 16, 24, 17, 10, 3, 4, 11, 18, 25, 32, 40, 33, 48, 26, 19, 12, 5, 6, 13, 20, 27, 34, 41, 56, 49, 57, 42, 35, 28, 21, 14, 7, 15, 22, 29, 36, 43, 50, 58, 51, 59, 44, 37, 30, 23, 31, 38, 45, 52, 60, 53, 61, 46, 39, 47, 54, 62, 55, 63};
 static const uint8_t cats_msvid__scan_p[64] = {0, 8, 1, 2, 9, 16, 24, 17, 10, 3, 4, 11, 18, 25, 32, 40, 48, 56, 41, 33, 26, 19, 12, 5, 6, 13, 20, 27, 34, 49, 57, 58, 50, 42, 35, 28, 21, 14, 7, 15, 22, 29, 36, 43, 51, 59, 60, 52, 44, 37, 30, 23, 31, 38, 45, 53, 61, 62, 54, 46, 39, 47, 55, 63};
-/* WMV2 inter-only symbols (CBP table index 0). */
-static const cats_msvid__vlc cats_msvid__wmv2_p[64] = {
-  {0x1, 3}, {0x10, 8}, {0x2f, 6}, {0x4c, 10}, {0xd, 4}, {0x0, 10}, {0x6, 9}, {0x134, 12},
-  {0xc, 4}, {0x7, 10}, {0x7, 9}, {0x6e1, 12}, {0xe, 5}, {0xda, 9}, {0x22, 9}, {0x364, 11},
-  {0xf, 4}, {0x6, 10}, {0xf, 9}, {0x135, 12}, {0x14, 5}, {0xdd, 9}, {0x4, 9}, {0x15, 11},
-  {0x1a, 6}, {0x1b3, 10}, {0x5, 10}, {0x6e3, 12}, {0xc, 5}, {0xb9, 8}, {0x4, 8}, {0xdb, 9},
-  {0xe, 4}, {0xb, 10}, {0x23, 9}, {0x6cb, 12}, {0x5, 6}, {0x1b1, 10}, {0x1, 10}, {0x6e0, 12},
-  {0x11, 5}, {0xdf, 9}, {0xe, 9}, {0x373, 11}, {0x3, 5}, {0xb8, 8}, {0x6, 8}, {0x175, 9},
-  {0x15, 5}, {0x174, 9}, {0x27, 9}, {0x372, 11}, {0x10, 5}, {0xbb, 8}, {0x5, 8}, {0xde, 9},
-  {0xf, 5}, {0x1, 9}, {0x12, 8}, {0x4, 10}, {0x2, 3}, {0x16, 5}, {0x9, 4}, {0x1, 5}
-};
-static inline size_t cats_msvid_frame_bytes(const cats_msvid_config *c)
-{
-  if (!c || c->width < 2 || c->height < 2||c->width>4096||c->height>4096||(c->width&1)||(c->height&1)||!c->quantiser||c->quantiser>31||!c->fps_num||!c->fps_den||c->fps_num>1000000||c->fps_den>1000000||(uint64_t)c->fps_num>120ull * c->fps_den||!c->gop||c->gop>10000||c->motion_range>14||(c->version!=3&&c->version != 7 && c->version != 8))return 0;
-  return (size_t)c->width * c->height * 3 / 2;
-}
-/* Legacy picture rate is a 5-bit integer hint; containers carry real timing. */
-static inline unsigned cats_msvid__nominal_fps(const cats_msvid_config *c)
-{
-  unsigned fps = c->fps_num / c->fps_den;
-  return fps > 31 ? 31 : fps ? fps : 1;
-}
-static inline unsigned cats_msvid__dc_scale(unsigned q, int chroma, unsigned version)
-{
-  if (version == 3)return cats_mpeg4__dc_scale(q, chroma);
-  return chroma ? (q <= 4 ? 8 : 6 + (q + 1) / 2) : (q <= 5 ? 8 : 6 + q / 2);
-}
-static inline void cats_msvid__dc(cats_mpeg4__bw *b, int diff, int chroma)
-{
-  unsigned m = (unsigned)abs(diff), i = m < 119 ? m : 119;
-  const cats_msvid__vlc *t = chroma ? cats_msvid__dc_c : cats_msvid__dc_y;
-  if (m > 255) {
-    b->bad = 1;
-    return;
-  }
-  cats_mpeg4__put(b, t[i].bits, t[i].code);
-  if (i == 119)cats_mpeg4__put(b, 8, m);
-  if (m)cats_mpeg4__put(b, 1, diff < 0);
-}
-static inline void cats_msvid__ac(cats_mpeg4__bw *b, const int16_t *q, int intra, int chroma, unsigned version, unsigned qp, int *escaped)
-{
-  int last = 63, prev = intra ? 0 : -1;
-  unsigned table = (unsigned)(intra && !chroma);
-  while (last > prev && !q[last])--last;
-  for (int j = prev + 1; j <= last; j++)if (q[j]) {
-      unsigned m = (unsigned)abs(q[j]), run = (unsigned)(j - prev - 1), final = (unsigned)(j == last);
-      int idx = cats_mpeg4__rl_find(table, final, run, m);
-      if (idx >= 0) {
-        cats_mpeg4__vlc v = cats_mpeg4__rl_code[table][idx];
-        cats_mpeg4__put(b, v.bits, v.code);
-        cats_mpeg4__put(b, 1, q[j] < 0);
-      } else {
-        cats_mpeg4__put(b, 7, 3);
-        cats_mpeg4__put(b, 2, 0);
-        cats_mpeg4__put(b, 1, final);
-        if (version >= 7) {
-          if (!*escaped) {
-            if (qp < 8) {
-              cats_mpeg4__put(b, 3, 0);
-              cats_mpeg4__put(b, 1, 1);
-            } else cats_mpeg4__put(b, 6, 0);
-            cats_mpeg4__put(b, 2, 3);
-            *escaped = 1;
-          }
-          cats_mpeg4__put(b, 6, run);
-          cats_mpeg4__put(b, 1, q[j] < 0);
-          cats_mpeg4__put(b, qp < 8 ? 9 : 8, m);
-        } else {
-          cats_mpeg4__put(b, 6, run);
-          cats_mpeg4__put(b, 8, (unsigned)q[j] & 255);
-        }
-      }
-      prev = j;
-    }
-}
-static inline void cats_msvid__quantize(const double *co, int16_t *q, const uint8_t *scan, unsigned qp, unsigned dc, int intra, unsigned version)
-{
-  for (unsigned j = 0; j < 64; j++) {
-    int v = intra && !j ? (int)floor(co[0] / dc + 0.5) : cats_mpeg4__quant_level(co[scan[j]], qp, 0, 0);
-    int limit = intra && !j ? 255 : version == 3 ? 127 : qp < 8 ? 511 : 255;
-    if (v > limit)v = limit;
-    if (v < -limit)v = -limit;
-    q[j] = (int16_t)v;
-  }
-}
-static inline void cats_msvid__recon(const int16_t *q, const uint8_t *scan, unsigned qp, unsigned dc, int intra, const double *basis, uint8_t *dst, const uint8_t *ref, unsigned stride)
-{
-  double co[64], tmp[64];
-  for (unsigned j = 0; j < 64; j++)co[scan[j]] = intra && !j ? q[j] * (int)dc : cats_mpeg4__dequant_level(q[j], qp, 0, 0);
-  for (unsigned v = 0; v < 8; v++)for (unsigned x = 0; x < 8; x++) {
-      double z = 0;
-      for (unsigned u = 0; u < 8; u++)z += co[v * 8 + u] * basis[u * 8 + x];
-      tmp[v * 8 + x] = z;
-    }
-  for (unsigned y = 0; y < 8; y++)for (unsigned x = 0; x < 8; x++) {
-      double z = 0;
-      for (unsigned v = 0; v < 8; v++)z += tmp[v * 8 + x] * basis[v * 8 + y];
-      int value = (int)floor(z + 0.5) + (intra ? 0 : ref[(size_t)y * stride + x]);
-      dst[(size_t)y * stride + x] = (uint8_t)(value < 0 ? 0 : value > 255 ? 255 : value);
-    }
-}
-static inline int cats_msvid__picture(const uint8_t *src, const uint8_t *ref, uint8_t *rec, unsigned w, unsigned h, const cats_msvid_config *c, int intra, cats_mpeg4__bw *bw, cats_msvid_stats *st)
-{
-  unsigned mw = w / 16, mh = h / 16, lstride = 2 * mw + 1, cstride = mw + 1, qp = c->quantiser;
-  size_t ln = (size_t)lstride * (2 * mh + 1), cn = (size_t)cstride * (mh + 1);
-  uint8_t *coded = NULL;
-  int16_t *dc = NULL,*mv = NULL;
-  double basis[64];
-  int escaped = 0;
-  if (!intra) {
-    mv = (int16_t*)calloc((size_t)mw * mh * 2, sizeof(*mv));
-    if (!mv)return -1;
-  }
-  if (intra) {
-    coded = (uint8_t*)calloc(ln, 1);
-    dc = (int16_t*)malloc((ln + 2 * cn) * sizeof(*dc));
-    if (!coded || !dc) {
-      free(coded);
-      free(dc);
-      return -1;
-    }
-    for (size_t i = 0; i < ln + 2 * cn; i++)dc[i] = 1024;
-  }
-  cats_mpeg4__basis_init(basis);
-  size_t skip_pos = 0;
-  if (c->version == 8) {
-    cats_mpeg4__put(bw, 1, intra ? 0 : 1);
-    if (intra)cats_mpeg4__put(bw, 7, 0);
-    cats_mpeg4__put(bw, 5, qp);
-    if (intra) {
-      cats_mpeg4__put(bw, 2, 3);
-      cats_mpeg4__put(bw, 2, 3);
-      cats_mpeg4__put(bw, 1, 0);
-    } else {
-      /* Skip map followed by the table selector; choose the first CBP table
-       * for all three quantiser ranges. Optional sequence tools are off. */
-      cats_mpeg4__put(bw, 2, 1);
-      skip_pos = bw->bits;
-      for (size_t i = 0; i < (size_t)mw * mh; i++)cats_mpeg4__put(bw, 1, 0);
-      unsigned idx = qp <= 10 ? 0 : qp <= 20 ? 1 : 2;
-      cats_mpeg4__put(bw, idx ? 2 : 1, idx ? idx + 1 : 0);
-      cats_mpeg4__put(bw, 2, 3);
-      cats_mpeg4__put(bw, 1, 0);
-      cats_mpeg4__put(bw, 1, 0);
-    }
-  } else {
-    cats_mpeg4__put(bw, 2, intra ? 0 : 1);
-    cats_mpeg4__put(bw, 5, qp);
-    if (intra) {
-      cats_mpeg4__put(bw, 5, 0x17);
-      if (c->version == 7) {
-        cats_mpeg4__put(bw, 5, cats_msvid__nominal_fps(c));
-        cats_mpeg4__put(bw, 11, 1024);
-        cats_mpeg4__put(bw, 1, 0);
-        cats_mpeg4__put(bw, 1, 0);
-      }
-      cats_mpeg4__put(bw, 2, 3);
-      cats_mpeg4__put(bw, 2, 3);
-      cats_mpeg4__put(bw, 1, 0);
-    } else {
-      cats_mpeg4__put(bw, 1, 1);
-      if (c->version == 7)cats_mpeg4__put(bw, 1, 0);
-      cats_mpeg4__put(bw, 2, 3);
-      cats_mpeg4__put(bw, 1, 0);
-      cats_mpeg4__put(bw, 1, 0);
-    }
-  }
-  const uint8_t *scan = c->version == 3 ? cats_mpeg4__scan : (intra ? cats_msvid__scan_i : cats_msvid__scan_p);
-  for (unsigned my = 0; my < mh && !bw->bad; my++)for (unsigned mx = 0; mx < mw && !bw->bad; mx++) {
-      double coeff[6 * 64];
-      int16_t q[6][64];
-      unsigned cbp = 0, wire = 0;
-      int dx = 0, dy = 0, px = 0, py = 0;
-      size_t mi = ((size_t)my * mw + mx) * 2;
-      if (!intra) {
-        cats_mpeg4__motion_prediction(mv, mw, mx, my, &px, &py);
-        if (c->motion_range && mw > 1 && mx * 16 + 16 <= c->width && my * 16 + 16 <= c->height) {
-          int r = (int)(c->motion_range & ~1u);
-          unsigned best = cats_mpeg4__motion_sad(src, ref, w, h, mx, my, 0, 0, 0, 2);
-          for (int yy = -r; yy <= r; yy += 2)for (int xx = -r; xx <= r; xx += 2) {
-              int ddx = 2 * xx - px, ddy = 2 * yy - py;
-              if (ddx < -32 || ddx > 31 || ddy < -32 || ddy > 31 || (int)mx * 16+xx<0||(int)my * 16+yy<0||(int)mx * 16+xx+16>(int)c->width || (int)my * 16 + yy + 16 > (int)c->height)continue;
-              unsigned sad = cats_mpeg4__motion_sad(src, ref, w, h, mx, my, xx, yy, 0, 2) + (unsigned)(abs(xx) + abs(yy)) * 2;
-              if (sad < best) {
-                best = sad;
-                dx = xx;
-                dy = yy;
-              }
-            }
-        }
-      }
-      cats_mpeg4__mb_coefficients(coeff, src, ref, w, h, mx, my, basis, intra, dx, dy, 0);
-      for (unsigned k = 0; k < 6; k++) {
-        cats_msvid__quantize(coeff + k * 64, q[k], scan, qp, cats_msvid__dc_scale(qp, k >= 4, c->version), intra, c->version);
-        for (unsigned j = intra ? 1 : 0; j < 64; j++)if (q[k][j]) {
-            cbp |= 32u >> k;
-            st->nonzero_coefficients++;
-          }
-      }
-      if (intra) {
-        for (unsigned k = 0; k < 6; k++) {
-          unsigned val = (cbp >> (5 - k)) & 1u;
-          if (k < 4) {
-            size_t i = (size_t)(2 * my + k / 2 + 1) * lstride + 2 * mx + k % 2 + 1;
-            unsigned pred = coded[i - lstride - 1] == coded[i - lstride] ? coded[i - 1] : coded[i - lstride];
-            coded[i] = (uint8_t)val;
-            val ^= pred;
-          }
-          wire |= val << (5 - k);
-        }
-        cats_mpeg4__put(bw, cats_msvid__mb_i[wire].bits, cats_msvid__mb_i[wire].code);
-        cats_mpeg4__put(bw, 1, 0);
-      } else if (!cbp && !dx && !dy) {
-        if (c->version == 8) {
-          size_t b = skip_pos + (size_t)my * mw + mx;
-          if (!bw->bad && bw->p)bw->p[b / 8] |= (uint8_t)(0x80u >> (b % 8));
-        } else cats_mpeg4__put(bw, 1, 1);
-        st->skipped_mbs++;
-      } else {
-        int ddx = 2 * dx - px, ddy = 2 * dy - py;
-        if (c->version == 8)cats_mpeg4__put(bw, cats_msvid__wmv2_p[cbp].bits, cats_msvid__wmv2_p[cbp].code);
-        else {
-          cats_mpeg4__put(bw, 1, 0);
-          cats_mpeg4__put(bw, cats_msvid__mb_p[64 + cbp].bits, cats_msvid__mb_p[64 + cbp].code);
-        }
-        if (!ddx && !ddy)cats_mpeg4__put(bw, 1, 1);
-        else {
-          cats_mpeg4__put(bw, 8, 0);
-          cats_mpeg4__put(bw, 6, (unsigned)(ddx + 32));
-          cats_mpeg4__put(bw, 6, (unsigned)(ddy + 32));
-        }
-        mv[mi] = (int16_t)(2 * dx);
-        mv[mi + 1] = (int16_t)(2 * dy);
-        if (cbp)st->residual_mbs++;
-        if (dx || dy)st->motion_mbs++;
-      }
-      for (unsigned k = 0; k < 6; k++) {
-        unsigned ch = k < 4 ? 0 : k - 3, scale = cats_msvid__dc_scale(qp, ch != 0, c->version), stride = ch ? w / 2 : w;
-        size_t pos = cats_mpeg4__plane_offset(ch, w, h) + (size_t)cats_mpeg4__block_y(k, my) * stride + cats_mpeg4__block_x(k, mx);
-        if (intra) {
-          unsigned ds = ch ? cstride : lstride;
-          size_t i = ch ? ln + (ch - 1) * cn + (size_t)(my + 1) * ds + mx + 1 : (size_t)(2 * my + k / 2 + 1) * ds + 2 * mx + k % 2 + 1;
-          int a = (dc[i - 1] + scale / 2) / scale, b = (dc[i - ds - 1] + scale / 2) / scale, d = (dc[i - ds] + scale / 2) / scale;
-          int top = c->version >= 7 ? abs(a - b) < abs(b - d) : abs(a - b) <= abs(b - d);
-          cats_msvid__dc(bw, q[k][0] - (top ? d : a), ch != 0);
-          dc[i] = (int16_t)(q[k][0] * scale);
-        }
-        if (cbp & (32u >> k))cats_msvid__ac(bw, q[k], intra, ch != 0, c->version, qp, &escaped);
-        size_t rp = pos;
-        if (!intra)rp = (size_t)((ptrdiff_t)pos + (ptrdiff_t)(dy / (ch ? 2 : 1)) * stride + dx / (ch ? 2 : 1));
-        cats_msvid__recon(q[k], scan, qp, scale, intra, basis, rec + pos, intra ? NULL : ref + rp, stride);
-      }
-    }
-  if (intra && c->version == 3) {
-    cats_mpeg4__put(bw, 5, cats_msvid__nominal_fps(c));
-    cats_mpeg4__put(bw, 11, 1024);
-    cats_mpeg4__put(bw, 1, 0);
-  }
-  cats_mpeg4__put(bw, (unsigned)((8 - bw->bits % 8) % 8), 0);
-  free(coded);
-  free(dc);
-  free(mv);
-  return bw->bad ? -1 : 0;
-}
+
+
 /* Bounded classic AVI 1.0 writer. All sizes/offsets fit 32 bits. */
 typedef struct {
   uint8_t *p;
@@ -5454,139 +4215,8 @@ static inline void cats_msvid__patch(cats_msvid__buf *b, size_t off, uint32_t v)
   }
   for (unsigned i = 0; i < 4; i++)b->p[off + i] = (uint8_t)(v >> (8 * i));
 }
-static inline size_t cats_msvid__chunk(cats_msvid__buf *b, const char *id)
-{
-  cats_msvid__append(b, id, 4);
-  size_t off = b->n;
-  cats_msvid__u32(b, 0);
-  return off;
-}
-static inline void cats_msvid__close(cats_msvid__buf *b, size_t off)
-{
-  if (b->bad || off > b->n || b->n - off < 4) {
-    b->bad = 1;
-    return;
-  }
-  size_t n = b->n - off - 4;
-  cats_msvid__patch(b, off, (uint32_t)n);
-  if (n & 1)cats_msvid__append(b, "\0", 1);
-}
-static inline void cats_msvid__wmv2_extra(cats_msvid__buf *b, const cats_msvid_config *c)
-{
-  unsigned n = (cats_msvid__nominal_fps(c) << 11) | 1024u;
-  uint8_t x[4] = {(uint8_t)(n >> 8), (uint8_t)n, 0, 128};
-  cats_msvid__append(b, x, 4);
-}
-static inline int cats_msvid_encode_avi(const uint8_t *src, size_t src_bytes, size_t frames, const cats_msvid_config *c, uint8_t **out, size_t *out_bytes, cats_msvid_stats *stats)
-{
-  size_t fb = cats_msvid_frame_bytes(c);
-  if (!fb || !src || !frames || frames > 1000000 || frames > SIZE_MAX / fb || src_bytes != frames * fb || !out || !out_bytes)return -1;
-  unsigned w = (c->width + 15) & ~15u, h = (c->height + 15) & ~15u;
-  size_t pad = (size_t)w * h * 3 / 2, pcap = (size_t)w * h * 8 + 128;
-  uint8_t *padded = (uint8_t*)malloc(pad),*prev = (uint8_t*)malloc(pad),*next = (uint8_t*)malloc(pad),*packet = (uint8_t*)malloc(pcap);
-  cats_msvid__buf b = {NULL, 0, 0, 0}, idx = {NULL, 0, 0, 0};
-  cats_msvid_stats st = {0, 0, 0, 0, 0, 0, 0, 0};
-  int rc = -1;
-  if (!padded || !prev || !next || !packet)goto done;
-  {
-    const char *fcc = c->version == 8 ? "WMV2" : c->version == 7 ? "WMV1" : "MP43";
-    size_t riff = cats_msvid__chunk(&b, "RIFF");
-    cats_msvid__append(&b, "AVI ", 4);
-    size_t hdrl = cats_msvid__chunk(&b, "LIST");
-    cats_msvid__append(&b, "hdrl", 4);
-    size_t avih = cats_msvid__chunk(&b, "avih");
-    uint64_t us = (1000000ull * c->fps_den + c->fps_num / 2) / c->fps_num;
-    if (us > UINT32_MAX)goto done;
-    cats_msvid__u32(&b, (uint32_t)us);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, 0x10);
-    cats_msvid__u32(&b, (uint32_t)frames);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, 1);
-    size_t avbuf = b.n;
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, c->width);
-    cats_msvid__u32(&b, c->height);
-    for (int j = 0; j < 4; j++)cats_msvid__u32(&b, 0);
-    cats_msvid__close(&b, avih);
-    size_t strl = cats_msvid__chunk(&b, "LIST");
-    cats_msvid__append(&b, "strl", 4);
-    size_t strh = cats_msvid__chunk(&b, "strh");
-    cats_msvid__append(&b, "vids", 4);
-    cats_msvid__append(&b, fcc, 4);
-    for (int j = 0; j < 3; j++)cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, c->fps_den);
-    cats_msvid__u32(&b, c->fps_num);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, (uint32_t)frames);
-    size_t strbuf = b.n;
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, UINT32_MAX);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, c->width | (c->height << 16));
-    cats_msvid__close(&b, strh);
-    size_t strf = cats_msvid__chunk(&b, "strf");
-    cats_msvid__u32(&b, 40);
-    cats_msvid__u32(&b, c->width);
-    cats_msvid__u32(&b, c->height);
-    cats_msvid__u32(&b, 0x180001);
-    cats_msvid__append(&b, fcc, 4);
-    cats_msvid__u32(&b, (uint32_t)fb);
-    for (int j = 0; j < 4; j++)cats_msvid__u32(&b, 0);
-    if (c->version == 8)cats_msvid__wmv2_extra(&b, c);
-    cats_msvid__close(&b, strf);
-    cats_msvid__close(&b, strl);
-    cats_msvid__close(&b, hdrl);
-    size_t movi = cats_msvid__chunk(&b, "LIST"), origin = b.n;
-    cats_msvid__append(&b, "movi", 4);
-    uint32_t maxpacket = 0;
-    for (size_t f = 0; f < frames; f++) {
-      int intra = (f % c->gop) == 0;
-      cats_mpeg4__bw bw = {packet, pcap, 0, 0};
-      cats_flv1__pad(padded, src + f * fb, c->width, c->height, w, h);
-      if (cats_msvid__picture(padded, prev, next, w, h, c, intra, &bw, &st))goto done;
-      uint32_t size = (uint32_t)(bw.bits / 8);
-      if (size > maxpacket)maxpacket = size;
-      cats_msvid__append(&idx, "00dc", 4);
-      cats_msvid__u32(&idx, intra ? 0x10 : 0);
-      cats_msvid__u32(&idx, (uint32_t)(b.n - origin));
-      cats_msvid__u32(&idx, size);
-      size_t chunk = cats_msvid__chunk(&b, "00dc");
-      cats_msvid__append(&b, packet, size);
-      cats_msvid__close(&b, chunk);
-      if (b.bad || idx.bad)goto done;
-      uint8_t *swap = prev;
-      prev = next;
-      next = swap;
-      st.frames++;
-      if (intra)st.i_frames++;
-      else st.p_frames++;
-    }
-    cats_msvid__close(&b, movi);
-    size_t ix = cats_msvid__chunk(&b, "idx1");
-    cats_msvid__append(&b, idx.p, idx.n);
-    cats_msvid__close(&b, ix);
-    cats_msvid__patch(&b, avbuf, maxpacket);
-    cats_msvid__patch(&b, strbuf, maxpacket);
-    cats_msvid__close(&b, riff);
-    if (b.bad)goto done;
-    st.bytes = b.n;
-    *out = b.p;
-    *out_bytes = b.n;
-    if (stats) * stats = st;
-    b.p = NULL;
-    rc = 0;
-  }
-done: free(padded);
-  free(prev);
-  free(next);
-  free(packet);
-  free(b.p);
-  free(idx.p);
-  return rc;
-}
+
+
 /* ASF video-only fixed-size packet writer. Each payload is one media object
  * or a fragment thereof; all frames have an independent timestamp. */
 static inline void cats_msvid__u16(cats_msvid__buf *b, unsigned v)
@@ -5627,327 +4257,7 @@ static const uint8_t cats_msvid__asf_stream[16] = {0x91, 0x07, 0xdc, 0xb7, 0xb7,
 static const uint8_t cats_msvid__asf_video[16] = {0xc0, 0xef, 0x19, 0xbc, 0x4d, 0x5b, 0xcf, 0x11, 0xa8, 0xfd, 0, 0x80, 0x5f, 0x5c, 0x44, 0x2b};
 static const uint8_t cats_msvid__asf_nocorrection[16] = {0, 0x57, 0xfb, 0x20, 0x55, 0x5b, 0xcf, 0x11, 0xa8, 0xfd, 0, 0x80, 0x5f, 0x5c, 0x44, 0x2b};
 static const uint8_t cats_msvid__asf_data[16] = {0x36, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0, 0xaa, 0, 0x62, 0xce, 0x6c};
-/* The optional codec list and seek index are deliberately omitted. */
-static inline int cats_msvid_encode_asf(const uint8_t *src, size_t src_bytes, size_t frames, const cats_msvid_config *c, uint8_t **out, size_t *out_bytes, cats_msvid_stats *stats)
-{
-  enum {PKT = 3200, HEAD = 28, PREROLL = 1000};
-  size_t fb = cats_msvid_frame_bytes(c);
-  if (!fb || !src || !frames || frames > 1000000 || frames > SIZE_MAX / fb || src_bytes != frames * fb || !out || !out_bytes)return -1;
-  uint64_t duration = (uint64_t)frames * c->fps_den * 10000000ull / c->fps_num;
-  if (duration / 10000 > UINT32_MAX - PREROLL || ((uint64_t)c->fps_den * 1000 / c->fps_num) > 65534)return -1;
-  unsigned w = (c->width + 15) & ~15u, h = (c->height + 15) & ~15u;
-  size_t pad = (size_t)w * h * 3 / 2, pcap = (size_t)w * h * 8 + 128;
-  uint8_t *padded = (uint8_t*)malloc(pad),*prev = (uint8_t*)malloc(pad),*next = (uint8_t*)malloc(pad),*packet = (uint8_t*)malloc(pcap);
-  cats_msvid__buf b = {NULL, 0, 0, 0};
-  cats_msvid_stats st = {0, 0, 0, 0, 0, 0, 0, 0};
-  int rc = -1;
-  uint8_t zeros[PKT] = {0}, id[16];
-  if (!padded || !prev || !next || !packet)goto done;
-  {
-    /* Deterministic file ID derived from input; UUID version/variant bits. */
-    uint64_t h1 = 14695981039346656037ull, h2 = 1099511628211ull;
-    for (size_t i = 0; i < src_bytes; i++) {
-      h1 = (h1 ^ src[i]) * 1099511628211ull;
-      h2 = (h2 ^ src[i]) * 0x9e3779b185ebca87ull;
-    }
-    h1 ^= ((uint64_t)c->width << 32) | c->height;
-    h2 ^= ((uint64_t)c->version << 48)|((uint64_t)c->quantiser << 32) | c->fps_num;
-    h1 = (h1 ^ c->fps_den) * 1099511628211ull;
-    h2 = (h2 ^ ((uint64_t)c->gop << 16)^c->motion_range) * 0x9e3779b185ebca87ull;
-    for (unsigned i = 0; i < 8; i++) {
-      id[i] = (uint8_t)(h1 >> (i * 8));
-      id[i + 8] = (uint8_t)(h2 >> (i * 8));
-    }
-    id[7] = (uint8_t)((id[7] & 15) | 0x40);
-    id[8] = (uint8_t)((id[8] & 63) | 0x80);
-    const char *fcc = c->version == 8 ? "WMV2" : c->version == 7 ? "WMV1" : "MP43";
-    size_t head = cats_msvid__object(&b, cats_msvid__asf_header);
-    cats_msvid__u32(&b, 3);
-    cats_msvid__append(&b, "\1\2", 2);
-    size_t fprop = cats_msvid__object(&b, cats_msvid__asf_file);
-    cats_msvid__append(&b, id, 16);
-    size_t filesize = b.n;
-    cats_msvid__u64(&b, 0);
-    cats_msvid__u64(&b, 0);
-    size_t np = b.n;
-    cats_msvid__u64(&b, 0);
-    cats_msvid__u64(&b, duration + PREROLL * 10000ull);
-    cats_msvid__u64(&b, duration);
-    cats_msvid__u64(&b, PREROLL);
-    cats_msvid__u32(&b, 2);
-    cats_msvid__u32(&b, PKT);
-    cats_msvid__u32(&b, PKT);
-    size_t rate = b.n;
-    cats_msvid__u32(&b, 0);
-    cats_msvid__object_end(&b, fprop);
-    size_t ext = cats_msvid__object(&b, cats_msvid__asf_ext);
-    cats_msvid__append(&b, cats_msvid__asf_reserved, 16);
-    cats_msvid__u16(&b, 6);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__object_end(&b, ext);
-    size_t sp = cats_msvid__object(&b, cats_msvid__asf_stream);
-    cats_msvid__append(&b, cats_msvid__asf_video, 16);
-    cats_msvid__append(&b, cats_msvid__asf_nocorrection, 16);
-    cats_msvid__u64(&b, 0);
-    cats_msvid__u32(&b, c->version == 8 ? 55 : 51);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u16(&b, 1);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, c->width);
-    cats_msvid__u32(&b, c->height);
-    cats_msvid__append(&b, "\2", 1);
-    cats_msvid__u16(&b, c->version == 8 ? 44 : 40);
-    cats_msvid__u32(&b, c->version == 8 ? 44 : 40);
-    cats_msvid__u32(&b, c->width);
-    cats_msvid__u32(&b, c->height);
-    cats_msvid__u32(&b, 0x180001);
-    cats_msvid__append(&b, fcc, 4);
-    cats_msvid__u32(&b, (uint32_t)fb);
-    for (int j = 0; j < 4; j++)cats_msvid__u32(&b, 0);
-    if (c->version == 8)cats_msvid__wmv2_extra(&b, c);
-    cats_msvid__object_end(&b, sp);
-    cats_msvid__object_end(&b, head);
-    size_t data = cats_msvid__object(&b, cats_msvid__asf_data);
-    cats_msvid__append(&b, id, 16);
-    size_t dp = b.n;
-    cats_msvid__u64(&b, 0);
-    cats_msvid__append(&b, "\1\1", 2);
-    uint64_t packets = 0, max_frame_wire = 0;
-    for (size_t f = 0; f < frames; f++) {
-      int intra = (f % c->gop) == 0;
-      cats_mpeg4__bw bw = {packet, pcap, 0, 0};
-      cats_flv1__pad(padded, src + f * fb, c->width, c->height, w, h);
-      if (cats_msvid__picture(padded, prev, next, w, h, c, intra, &bw, &st))goto done;
-      uint32_t size = (uint32_t)(bw.bits / 8), time = (uint32_t)((uint64_t)f * c->fps_den * 1000 / c->fps_num), endtime = (uint32_t)((uint64_t)(f + 1) * c->fps_den * 1000 / c->fps_num);
-      uint64_t frame_packets = 0;
-      for (uint32_t off = 0; off < size;) {
-        unsigned n = size - off;
-        if (n > PKT - HEAD)n = PKT - HEAD;
-        unsigned padding = PKT - HEAD - n;
-        cats_msvid__append(&b, "\202\0\0\20\135", 5);
-        cats_msvid__u16(&b, padding);
-        cats_msvid__u32(&b, time);
-        cats_msvid__u16(&b, endtime - time);
-        uint8_t idnum[2] = {(uint8_t)(intra ? 0x81 : 0x01), (uint8_t)(f + 1)};
-        cats_msvid__append(&b, idnum, 2);
-        cats_msvid__u32(&b, off);
-        cats_msvid__append(&b, "\10", 1);
-        cats_msvid__u32(&b, size);
-        cats_msvid__u32(&b, time + PREROLL);
-        cats_msvid__append(&b, packet + off, n);
-        cats_msvid__append(&b, zeros, padding);
-        if (b.bad)goto done;
-        off += n;
-        packets++;
-        frame_packets++;
-      }
-      if (frame_packets * PKT > max_frame_wire)max_frame_wire = frame_packets * PKT;
-      uint8_t *swap = prev;
-      prev = next;
-      next = swap;
-      st.frames++;
-      if (intra)st.i_frames++;
-      else st.p_frames++;
-    }
-    cats_msvid__object_end(&b, data);
-    cats_msvid__patch64(&b, filesize, b.n);
-    cats_msvid__patch64(&b, np, packets);
-    cats_msvid__patch64(&b, dp, packets);
-    uint64_t br = (max_frame_wire * 8 * c->fps_num + c->fps_den - 1) / c->fps_den;
-    cats_msvid__patch(&b, rate, (uint32_t)(br > UINT32_MAX ? UINT32_MAX : br));
-    if (b.bad)goto done;
-    st.bytes = b.n;
-    *out = b.p;
-    *out_bytes = b.n;
-    if (stats) * stats = st;
-    b.p = NULL;
-    rc = 0;
-  }
-done: free(padded);
-  free(prev);
-  free(next);
-  free(packet);
-  free(b.p);
-  return rc;
-}
 
-/* v1398: ITU-T H.261 (picture, GOB and macroblock syntax, Tables 1-5).
- * QCIF/CIF progressive YCbCr 4:2:0, I/P scheduling, unfiltered integer
- * motion compensation and reconstructed references. No transport framing.
- * Even luma displacements avoid ambiguous chroma rounding. Original MPL-2.0
- * encoder; common DCT, quantisation and VLC assignments shared above. */
-typedef struct {
-  unsigned width, height, quantiser, tr_step, gop, motion_range;
-} cats_h261_config;
-typedef struct {
-  size_t frames, bytes, i_frames, p_frames, skipped_mbs, motion_mbs, residual_mbs, nonzero_coefficients;
-} cats_h261_stats;
-static inline size_t cats_h261_frame_bytes(const cats_h261_config *c)
-{
-  if (!c || !((c->width == 176 && c->height == 144) || (c->width == 352 && c->height == 288)) || !c->quantiser || c->quantiser > 31 || !c->tr_step || c->tr_step > 31 || !c->gop || c->gop > 132 || c->motion_range > 14)return 0;
-  return (size_t)c->width * c->height * 3 / 2;
-}
-static inline void cats_h261__mba(cats_mpeg_video__bw *b, unsigned d)
-{
-  static const uint8_t code[33] = {1, 3, 2, 3, 2, 3, 2, 7, 6, 11, 10, 9, 8, 7, 6, 23, 22, 21, 20, 19, 18, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24};
-  static const uint8_t len[33] = {1, 3, 3, 4, 4, 5, 5, 7, 7, 8, 8, 8, 8, 8, 8, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11};
-  cats_mpeg_video__put(b, len[d - 1], code[d - 1]);
-}
-static inline void cats_h261__mvd(cats_mpeg_video__bw *b, int delta)
-{
-  static const uint8_t code[17] = {1, 1, 1, 1, 3, 5, 4, 3, 11, 10, 9, 17, 16, 15, 14, 13, 12};
-  static const uint8_t len[17] = {1, 2, 3, 4, 6, 7, 7, 7, 9, 9, 9, 10, 10, 10, 10, 10, 10};
-  if (delta > 15)delta -= 32;
-  if (delta < -16)delta += 32;
-  unsigned mag = (unsigned)abs(delta);
-  cats_mpeg_video__put(b, len[mag], code[mag]);
-  if (mag)cats_mpeg_video__put(b, 1, delta < 0);
-}
-static inline void cats_h261__coeffs(cats_mpeg_video__bw *b, const int16_t *q, int intra)
-{
-  unsigned start = 0, run = 0;
-  if (intra) {
-    unsigned dc = (unsigned)q[0];
-    cats_mpeg_video__put(b, 8, dc == 128 ? 255 : dc);
-    start = 1;
-  } else if (q[0] == 1 || q[0] == -1) {
-    cats_mpeg_video__put(b, 2, q[0] < 0 ? 3 : 2);
-    start = 1;
-  }
-  for (unsigned j = start; j < 64; j++) {
-    if (q[j]) {
-      cats_mpeg_video__ac(b, run, q[j], 1);
-      run = 0;
-    } else run++;
-  }
-  cats_mpeg_video__put(b, 2, 2);
-}
-static inline void cats_h261__picture(cats_mpeg_video__bw *b, const uint8_t *src, const uint8_t *ref, uint8_t *rec, const cats_h261_config *c, size_t frame, int intra, const double *basis, cats_h261_stats *st)
-{
-  unsigned w = c->width, h = c->height, qp = c->quantiser, cols = w / 176, rows = h / 48;
-  cats_mpeg_video__put(b, 20, 16);
-  cats_mpeg_video__put(b, 5, (unsigned)((frame & 31u)*c->tr_step) & 31u);
-  cats_mpeg_video__put(b, 2, 0);
-  cats_mpeg_video__put(b, 1, (unsigned)intra);
-  cats_mpeg_video__put(b, 1, cols == 2);
-  cats_mpeg_video__put(b, 2, 3);
-  cats_mpeg_video__put(b, 1, 0);
-  for (unsigned gy = 0; gy < rows && !b->bad; gy++)for (unsigned gx = 0; gx < cols && !b->bad; gx++) {
-      unsigned last = 0;
-      int prevx = 0, prevy = 0;
-      cats_mpeg_video__put(b, 16, 1);
-      cats_mpeg_video__put(b, 4, 1 + 2 * gy + gx);
-      cats_mpeg_video__put(b, 5, qp);
-      cats_mpeg_video__put(b, 1, 0);
-      for (unsigned mb = 0; mb < 33 && !b->bad; mb++) {
-        unsigned mx = gx * 11 + mb % 11, my = gy * 3 + mb / 11, cbp = 0;
-        int dx = 0, dy = 0;
-        double coeff[384];
-        int16_t q[6][64];
-        if (!intra && c->motion_range) {
-          int r = (int)(c->motion_range & ~1u);
-          unsigned best = cats_mpeg4__motion_sad(src, ref, w, h, mx, my, 0, 0, 0, 2);
-          for (int yy = -r; yy <= r; yy += 2)for (int xx = -r; xx <= r; xx += 2) {
-              if ((int)mx * 16 + xx < 0 || (int)my * 16 + yy < 0||(int)mx * 16+xx+16>(int)w || (int)my * 16 + yy + 16 > (int)h)continue;
-              unsigned sad = cats_mpeg4__motion_sad(src, ref, w, h, mx, my, xx, yy, 0, 2) + (unsigned)(abs(xx) + abs(yy)) * 2;
-              if (sad < best) {
-                best = sad;
-                dx = xx;
-                dy = yy;
-              }
-            }
-        }
-        cats_mpeg4__mb_coefficients(coeff, src, ref, w, h, mx, my, basis, intra, dx, dy, 0);
-        for (unsigned k = 0; k < 6; k++) {
-          for (unsigned j = 0; j < 64; j++) {
-            int v = intra && !j ? (int)floor(coeff[k * 64] / 8.0 + 0.5) : cats_mpeg4__quant_level(coeff[k * 64 + cats_mpeg4__scan[j]], qp, 0, 0);
-            if (intra && !j)v = v < 1 ? 1 : v > 254 ? 254 : v;
-            else {
-              v = v < -127 ? -127 : v > 127 ? 127 : v;
-              if (v) {
-                cbp |= 32u >> k;
-                st->nonzero_coefficients++;
-              }
-            }
-            q[k][j] = (int16_t)v;
-          }
-        }
-        if (!intra && !cbp && !dx && !dy) {
-          st->skipped_mbs++;
-        } else {
-          unsigned diff = mb + 1 - last;
-          cats_h261__mba(b, diff);
-          if (intra) {
-            cats_mpeg_video__put(b, 4, 1);
-            prevx = prevy = 0;
-          } else if (dx || dy) {
-            cats_mpeg_video__put(b, cbp ? 8 : 9, 1);
-            if (mb % 11 == 0 || diff != 1)prevx = prevy = 0;
-            cats_h261__mvd(b, dx - prevx);
-            cats_h261__mvd(b, dy - prevy);
-            prevx = dx;
-            prevy = dy;
-            st->motion_mbs++;
-          } else {
-            cats_mpeg_video__put(b, 1, 1);
-            prevx = prevy = 0;
-          }
-          if (!intra && cbp) {
-            cats_mpeg_video__cbp(b, cbp);
-            st->residual_mbs++;
-          }
-          for (unsigned k = 0; k < 6; k++)if (intra || (cbp & (32u >> k)))cats_h261__coeffs(b, q[k], intra);
-          last = mb + 1;
-        }
-        for (unsigned k = 0; k < 6; k++) {
-          unsigned ch = k < 4 ? 0 : k - 3, stride = ch ? w / 2 : w;
-          size_t pos = cats_mpeg4__plane_offset(ch, w, h) + (size_t)cats_mpeg4__block_y(k, my) * stride + cats_mpeg4__block_x(k, mx);
-          size_t rp = pos;
-          if (!intra)rp = (size_t)((ptrdiff_t)pos + (ptrdiff_t)(dy / (ch ? 2 : 1)) * stride + dx / (ch ? 2 : 1));
-          cats_msvid__recon(q[k], cats_mpeg4__scan, qp, 8, intra, basis, rec + pos, intra ? NULL : ref + rp, stride);
-        }
-      }
-    }
-  /* Byte-aligned pictures for elementary-stream demuxers. MBA stuffing and
-   * GOB start-code zero fill are both legal between pictures. */
-  if (b->bits % 8)cats_mpeg_video__put(b, (unsigned)(8 - b->bits % 8), 0);
-}
-static inline int cats_h261_encode(const uint8_t *src, size_t src_bytes, size_t frames, const cats_h261_config *c, uint8_t **out, size_t *out_bytes, cats_h261_stats *stats)
-{
-  size_t fb = cats_h261_frame_bytes(c);
-  if (!fb || !src || !frames || frames > 1000000 || frames > SIZE_MAX / fb || src_bytes != frames * fb || !out || !out_bytes)return -1;
-  uint8_t *prev = (uint8_t*)malloc(fb),*next = (uint8_t*)malloc(fb);
-  cats_mpeg_video__bw b = {NULL, 0, 0, 0};
-  cats_h261_stats st = {0, 0, 0, 0, 0, 0, 0, 0};
-  double basis[64];
-  if (!prev || !next) {
-    free(prev);
-    free(next);
-    return -2;
-  }
-  cats_mpeg4__basis_init(basis);
-  for (size_t f = 0; f < frames && !b.bad; f++) {
-    int intra = f % c->gop == 0;
-    cats_h261__picture(&b, src + f * fb, prev, next, c, f, intra, basis, &st);
-    uint8_t *swap = prev;
-    prev = next;
-    next = swap;
-    st.frames++;
-    if (intra)st.i_frames++;
-    else st.p_frames++;
-  }
-  free(prev);
-  free(next);
-  if (b.bad) {
-    free(b.p);
-    return -2;
-  }
-  st.bytes = b.bits / 8;
-  *out = b.p;
-  *out_bytes = st.bytes;
-  if (stats) * stats = st;
-  return 0;
-}
 
 /* Normative numeric VLC assignments (SMPTE 421M VC-1 tables). */
 typedef struct {
@@ -6176,75 +4486,7 @@ static inline void cats_vc1__padbits(cats_mpeg_video__bw *b)
 {
   cats_mpeg_video__put(b, (unsigned)((8 - b->bits % 8) % 8), 0);
 }
-static inline void cats_vc1__unit(cats_msvid__buf *out, unsigned type, cats_mpeg_video__bw *b)
-{
-  uint8_t start[4] = {0, 0, 1, (uint8_t)type};
-  unsigned zeros = 0;
-  cats_vc1__padbits(b);
-  if (b->bad) {
-    out->bad = 1;
-    return;
-  }
-  cats_msvid__append(out, start, 4);
-  for (size_t i = 0; i < b->bits / 8; i++) {
-    uint8_t v = b->p[i];
-    if (zeros >= 2 && v <= 3) {
-      uint8_t esc = 3;
-      cats_msvid__append(out, &esc, 1);
-      zeros = 0;
-    }
-    cats_msvid__append(out, &v, 1);
-    zeros = v ? 0 : zeros + 1;
-  }
-  b->bits = 0;
-}
-static inline void cats_vc1__sequence(cats_msvid__buf *out, cats_mpeg_video__bw *b, const cats_vc1_config *c)
-{
-  cats_mpeg_video__put(b, 2, 3);
-  cats_mpeg_video__put(b, 3, 4);
-  cats_mpeg_video__put(b, 2, 1);
-  cats_mpeg_video__put(b, 3, 7);
-  cats_mpeg_video__put(b, 5, 31);
-  cats_mpeg_video__put(b, 1, 0);
-  cats_mpeg_video__put(b, 12, c->width / 2 - 1);
-  cats_mpeg_video__put(b, 12, c->height / 2 - 1);
-  cats_mpeg_video__put(b, 4, 0);
-  cats_mpeg_video__put(b, 1, 1);
-  cats_mpeg_video__put(b, 1, 0);
-  cats_mpeg_video__put(b, 1, 1);
-  cats_mpeg_video__put(b, 14, c->width - 1);
-  cats_mpeg_video__put(b, 14, c->height - 1);
-  cats_mpeg_video__put(b, 1, 1);
-  cats_mpeg_video__put(b, 4, 1);
-  cats_mpeg_video__put(b, 1, 1);
-  unsigned fps = (unsigned)(((uint64_t)c->fps_num * 32 + c->fps_den / 2) / c->fps_den);
-  if (!fps)fps = 1;
-  static const unsigned nr[7] = {24, 25, 30, 50, 60, 48, 72};
-  unsigned match = 0, den = 0;
-  for (unsigned i = 0; i < 7; i++)for (unsigned d = 1000; d <= 1001; d++)if ((uint64_t)c->fps_num * d == (uint64_t)nr[i] * 1000 * c->fps_den) {
-        match = i + 1;
-        den = d - 999;
-      }
-  if (match) {
-    cats_mpeg_video__put(b, 1, 0);
-    cats_mpeg_video__put(b, 8, match);
-    cats_mpeg_video__put(b, 4, den);
-  } else {
-    cats_mpeg_video__put(b, 1, 1);
-    cats_mpeg_video__put(b, 16, fps - 1);
-  }
-  cats_mpeg_video__put(b, 1, 0);
-  cats_mpeg_video__put(b, 1, 0);
-  cats_vc1__unit(out, 0x0f, b);
-  /* closed entry, uniform quantizer, no optional filtering/overlap. */
-  cats_mpeg_video__put(b, 2, 1);
-  cats_mpeg_video__put(b, 3, 0);
-  cats_mpeg_video__put(b, 1, 1);
-  cats_mpeg_video__put(b, 5, 0);
-  cats_mpeg_video__put(b, 2, 3);
-  cats_mpeg_video__put(b, 3, 0);
-  cats_vc1__unit(out, 0x0e, b);
-}
+
 static inline int cats_vc1__picture(cats_mpeg_video__bw *b, const uint8_t *src, uint8_t *rec, unsigned w, unsigned h, const cats_vc1_config *c, int adv, double basis[8][8], cats_vc1_stats *st)
 {
   unsigned mw = w / 16, mh = h / 16, ls = 2 * mw + 1, cs = mw + 1, qp = c->quantiser, esc = 0;
@@ -6542,11 +4784,7 @@ static inline int cats_vc1__p_picture_rnd(cats_mpeg_video__bw *b, const uint8_t 
   free(mv);
   return b->bad ? -2 : 0;
 }
-/* Historical internal test entry: first P after I uses RND=0 for Main. */
-static inline int cats_vc1__p_picture(cats_mpeg_video__bw *b, const uint8_t *src, const uint8_t *ref, uint8_t *rec, unsigned w, unsigned h, const cats_vc1_config *c, int adv, int repeat, double basis[8][8], cats_vc1_stats *st)
-{
-  return cats_vc1__p_picture_rnd(b, src, ref, rec, w, h, c, adv, repeat, basis, st, adv ? 1 : 0);
-}
+
 static inline int cats_vc1__repeat(const uint8_t *a, const uint8_t *p, size_t n, unsigned threshold)
 {
   for (size_t i = 0; i < n; i++)if (abs((int)a[i] - p[i]) > (int)threshold)return 0;
@@ -6678,79 +4916,7 @@ static inline int cats_vc1__select(cats_vc1__rate *r, cats_mpeg_video__bw *b, co
   if (r->trace)r->trace[f] = (uint8_t)chosen;
   return 0;
 }
-static inline int cats_vc1__encode(const uint8_t *src, size_t src_bytes, size_t frames, const cats_vc1_config *c, uint8_t **out, size_t *out_bytes, cats_vc1_stats *stats, cats_vc1__rate *rate)
-{
-  size_t fb = cats_vc1_frame_bytes(c);
-  if (!fb || !src || !frames || frames > 1000000 || frames > SIZE_MAX / fb || src_bytes != frames * fb || !out || !out_bytes)return -1;
-  unsigned w = (c->width + 15) & ~15u, h = (c->height + 15) & ~15u;
-  size_t pn = (size_t)w * h * 3 / 2;
-  uint8_t *pad = (uint8_t*)malloc(pn),*ref = (uint8_t*)malloc(pn),*rec = (uint8_t*)malloc(pn);
-  cats_msvid__buf dst = {NULL, 0, 0, 0};
-  cats_mpeg_video__bw b = {NULL, 0, 0, 0};
-  cats_vc1_stats st = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-  double basis[8][8];
-  cats_vc1__basis(basis);
-  size_t anchor = 0;
-  if (!pad || !ref || !rec) {
-    free(pad);
-    free(ref);
-    free(rec);
-    return -2;
-  }
-  cats_vc1__sequence(&dst, &b, c);
-  int rc = -2;
-  if (rate)rate->used = dst.n + 4;
-  for (size_t f = 0; f < frames && !dst.bad; f++) {
-    int intra = f % c->gop == 0, repeat = !intra && cats_vc1__repeat(src + anchor * fb, src + f * fb, fb, c->repeat_threshold);
-    if (rate) {
-      if (!repeat)cats_mpeg4__pad_frame(pad, src + f * fb, w, h, c->width, c->height);
-      int r = cats_vc1__select(rate, &b, pad, ref, rec, w, h, c, intra, repeat, basis, &st, f, frames);
-      if (r) {
-        rc = r;
-        dst.bad = 1;
-        break;
-      }
-    } else if (repeat)cats_mpeg_video__put(&b, 4, 15);
-    else {
-      cats_mpeg4__pad_frame(pad, src + f * fb, w, h, c->width, c->height);
-      int r = intra ? cats_vc1__picture(&b, pad, rec, w, h, c, 1, basis, &st) : cats_vc1__p_picture(&b, pad, ref, rec, w, h, c, 1, 0, basis, &st);
-      if (r) {
-        dst.bad = 1;
-        break;
-      }
-    }
-    if (repeat)st.repeat_frames++;
-    else {
-      uint8_t *swap = ref;
-      ref = rec;
-      rec = swap;
-      anchor = f;
-    }
-    if (intra)st.i_frames++;
-    else st.p_frames++;
-    cats_vc1__unit(&dst, 0x0d, &b);
-    st.frames++;
-  }
-  if (!dst.bad)cats_msvid__append(&dst, "\0\0\1\12", 4);
-  free(b.p);
-  free(pad);
-  free(ref);
-  free(rec);
-  if (dst.bad) {
-    free(dst.p);
-    return rc;
-  }
-  if (rate && dst.n != rate->used) {
-    free(dst.p);
-    return -2;
-  }
-  st.bytes = dst.n;
-  st.max_quantiser = rate ? rate->st.max_qp : c->quantiser;
-  *out = dst.p;
-  *out_bytes = dst.n;
-  if (stats) * stats = st;
-  return 0;
-}
+
 
 /* Main-profile decoder configuration, 32 bits (WMV3 private data). */
 static inline void cats_vc1__wmv3_extra(cats_msvid__buf *b)
@@ -6764,130 +4930,7 @@ static inline int cats_vc1__main_frame(cats_mpeg_video__bw *bw, const uint8_t *s
   cats_mpeg4__pad_frame(padded, src, w, h, c->width, c->height);
   return intra ? cats_vc1__picture(bw, padded, rec, w, h, c, 0, basis, st) : cats_vc1__p_picture_rnd(bw, padded, ref, rec, w, h, c, 0, repeat, basis, st, rnd);
 }
-static inline int cats_vc1__encode_wmv3_avi(const uint8_t *src, size_t src_bytes, size_t frames, const cats_vc1_config *c, uint8_t **out, size_t *out_bytes, cats_vc1_stats *stats, cats_vc1__rate *rate)
-{
-  size_t fb = cats_vc1_frame_bytes(c);
-  if (!fb || !src || !frames || frames > 1000000 || frames > SIZE_MAX / fb || src_bytes != frames * fb || !out || !out_bytes)return -1;
-  unsigned w = (c->width + 15) & ~15u, h = (c->height + 15) & ~15u;
-  size_t pad = (size_t)w * h * 3 / 2;
-  uint8_t *padded = (uint8_t*)malloc(pad),*prev = (uint8_t*)malloc(pad),*next = (uint8_t*)malloc(pad);
-  cats_msvid__buf b = {NULL, 0, 0, 0}, idx = {NULL, 0, 0, 0};
-  cats_vc1_stats st = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-  cats_mpeg_video__bw bw = {NULL, 0, 0, 0};
-  double basis[8][8];
-  cats_vc1__basis(basis);
-  size_t anchor = 0;
-  int rc = -2;
-  if (!padded || !prev || !next)goto done;
-  {
-    const char *fcc = "WMV3";
-    size_t riff = cats_msvid__chunk(&b, "RIFF");
-    cats_msvid__append(&b, "AVI ", 4);
-    size_t hdrl = cats_msvid__chunk(&b, "LIST");
-    cats_msvid__append(&b, "hdrl", 4);
-    size_t avih = cats_msvid__chunk(&b, "avih");
-    uint64_t us = (1000000ull * c->fps_den + c->fps_num / 2) / c->fps_num;
-    if (us > UINT32_MAX)goto done;
-    cats_msvid__u32(&b, (uint32_t)us);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, 0x10);
-    cats_msvid__u32(&b, (uint32_t)frames);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, 1);
-    size_t avbuf = b.n;
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, c->width);
-    cats_msvid__u32(&b, c->height);
-    for (int j = 0; j < 4; j++)cats_msvid__u32(&b, 0);
-    cats_msvid__close(&b, avih);
-    size_t strl = cats_msvid__chunk(&b, "LIST");
-    cats_msvid__append(&b, "strl", 4);
-    size_t strh = cats_msvid__chunk(&b, "strh");
-    cats_msvid__append(&b, "vids", 4);
-    cats_msvid__append(&b, fcc, 4);
-    for (int j = 0; j < 3; j++)cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, c->fps_den);
-    cats_msvid__u32(&b, c->fps_num);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, (uint32_t)frames);
-    size_t strbuf = b.n;
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, UINT32_MAX);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, 0);
-    cats_msvid__u32(&b, c->width | (c->height << 16));
-    cats_msvid__close(&b, strh);
-    size_t strf = cats_msvid__chunk(&b, "strf");
-    cats_msvid__u32(&b, 44);
-    cats_msvid__u32(&b, c->width);
-    cats_msvid__u32(&b, c->height);
-    cats_msvid__u32(&b, 0x180001);
-    cats_msvid__append(&b, fcc, 4);
-    cats_msvid__u32(&b, (uint32_t)fb);
-    for (int j = 0; j < 4; j++)cats_msvid__u32(&b, 0);
-    cats_vc1__wmv3_extra(&b);
-    cats_msvid__close(&b, strf);
-    cats_msvid__close(&b, strl);
-    cats_msvid__close(&b, hdrl);
-    size_t movi = cats_msvid__chunk(&b, "LIST"), origin = b.n;
-    cats_msvid__append(&b, "movi", 4);
-    uint32_t maxpacket = 0;
-    if (b.bad)goto done;
-    if (rate)rate->used = b.n + 8;
-    for (size_t f = 0; f < frames; f++) {
-      int intra = (f % c->gop) == 0, repeat = !intra && cats_vc1__repeat(src + anchor * fb, src + f * fb, fb, c->repeat_threshold);
-      if (rate) {
-        cats_mpeg4__pad_frame(padded, src + f * fb, w, h, c->width, c->height);
-        int r = cats_vc1__select(rate, &bw, padded, prev, next, w, h, c, intra, repeat, basis, &st, f, frames);
-        if (r) {
-          rc = r;
-          goto done;
-        }
-      } else if (cats_vc1__main_frame(&bw, src + f * fb, padded, prev, next, w, h, c, intra, repeat, basis, &st, !(f % c->gop & 1u)))goto done;
-      if (repeat)st.repeat_frames++;
-      else anchor = f;
-      uint32_t size = (uint32_t)(bw.bits / 8);
-      if (size > maxpacket)maxpacket = size;
-      cats_msvid__append(&idx, "00dc", 4);
-      cats_msvid__u32(&idx, intra ? 0x10 : 0);
-      cats_msvid__u32(&idx, (uint32_t)(b.n - origin));
-      cats_msvid__u32(&idx, size);
-      size_t chunk = cats_msvid__chunk(&b, "00dc");
-      cats_msvid__append(&b, bw.p, size);
-      cats_msvid__close(&b, chunk);
-      if (b.bad || idx.bad)goto done;
-      uint8_t *swap = prev;
-      prev = next;
-      next = swap;
-      st.frames++;
-      if (intra)st.i_frames++;
-      else st.p_frames++;
-    }
-    cats_msvid__close(&b, movi);
-    size_t ix = cats_msvid__chunk(&b, "idx1");
-    cats_msvid__append(&b, idx.p, idx.n);
-    cats_msvid__close(&b, ix);
-    cats_msvid__patch(&b, avbuf, maxpacket);
-    cats_msvid__patch(&b, strbuf, maxpacket);
-    cats_msvid__close(&b, riff);
-    if (b.bad || (rate && b.n != rate->used))goto done;
-    st.max_quantiser = rate ? rate->st.max_qp : c->quantiser;
-    st.bytes = b.n;
-    *out = b.p;
-    *out_bytes = b.n;
-    if (stats) * stats = st;
-    b.p = NULL;
-    rc = 0;
-  }
-done: free(padded);
-  free(prev);
-  free(next);
-  free(bw.p);
-  free(b.p);
-  free(idx.p);
-  return rc;
-}
+
 static inline int cats_vc1__encode_wmv3_asf(const uint8_t *src, size_t src_bytes, size_t frames, const cats_vc1_config *c, uint8_t **out, size_t *out_bytes, cats_vc1_stats *stats, cats_vc1__rate *rate)
 {
   enum {MAX_PKT = 3200, HEAD = 28, PREROLL = 1000};
@@ -7047,74 +5090,12 @@ done: free(padded);
   return rc;
 }
 
-static inline int cats_vc1_encode(const uint8_t *src, size_t src_bytes, size_t frames, const cats_vc1_config *c, uint8_t **out, size_t *out_bytes, cats_vc1_stats *stats)
-{
-  return cats_vc1__encode(src, src_bytes, frames, c, out, out_bytes, stats, NULL);
-}
-static inline int cats_vc1_encode_wmv3_avi(const uint8_t *src, size_t src_bytes, size_t frames, const cats_vc1_config *c, uint8_t **out, size_t *out_bytes, cats_vc1_stats *stats)
-{
-  return cats_vc1__encode_wmv3_avi(src, src_bytes, frames, c, out, out_bytes, stats, NULL);
-}
+
 static inline int cats_vc1_encode_wmv3_asf(const uint8_t *src, size_t src_bytes, size_t frames, const cats_vc1_config *c, uint8_t **out, size_t *out_bytes, cats_vc1_stats *stats)
 {
   return cats_vc1__encode_wmv3_asf(src, src_bytes, frames, c, out, out_bytes, stats, NULL);
 }
-/* Internal trace is optional and test-only; public outputs are transactional. */
-static inline int cats_vc1__encode_rate(const uint8_t *src, size_t src_bytes, size_t frames, const cats_vc1_config *c, const cats_vc1_rate_config *cfg, unsigned fmt, uint8_t **out, size_t *out_bytes, cats_vc1_stats *stats, cats_vc1_rate_stats *rs, uint8_t *trace)
-{
-  size_t fb = cats_vc1_frame_bytes(c);
-  if (!fb || !src || !frames || frames > 1000000 || frames > SIZE_MAX / fb || src_bytes != frames * fb || !out || !out_bytes || !cfg || !cfg->target_bps || cfg->target_bps > 1000000000u || !cfg->min_qp || cfg->min_qp > cfg->max_qp || cfg->max_qp > 31 || fmt > 2 || (cfg->asf_packet_bytes && (fmt != 2 || cfg->asf_packet_bytes < 128 || cfg->asf_packet_bytes > 3200)))return -1;
-  uint64_t budget = cats_vc1__budget(frames, cfg->target_bps, c);
-  size_t trials = 0;
-  unsigned floor = cfg->min_qp;
-  for (unsigned pass = 1; pass <= 6; pass++) {
-    cats_vc1__rate r;
-    memset(&r, 0, sizeof(r));
-    r.cfg = cfg;
-    r.floor = floor;
-    r.format = fmt;
-    r.trace = trace;
-    r.st.budget_bytes = budget > 0x7fffffffu ? 0x7fffffffu : budget;
-    uint8_t *p = NULL;
-    size_t n = 0;
-    cats_vc1_stats st;
-    int rc = (fmt == 0 ? cats_vc1__encode : fmt == 1 ? cats_vc1__encode_wmv3_avi : cats_vc1__encode_wmv3_asf)(src, src_bytes, frames, c, &p, &n, &st, &r);
-    trials += r.st.trials;
-    if (!rc) {
-      if (n > r.st.budget_bytes || n != r.used) {
-        free(p);
-        return -2;
-      }
-      r.st.wire_bytes = n;
-      r.st.budget_bytes = budget;
-      r.st.trials = trials;
-      r.st.passes = pass;
-      *out = p;
-      *out_bytes = n;
-      if (stats) * stats = st;
-      if (rs) * rs = r.st;
-      return 0;
-    }
-    free(p);
-    if (rc != -4)return rc;
-    if (floor == cfg->max_qp)break;
-    unsigned step = (cfg->max_qp - floor + 1) / 2;
-    floor = pass == 5 ? cfg->max_qp : floor + step;
-  }
-  return -4;
-}
-static inline int cats_vc1_encode_rate(const uint8_t *src, size_t src_bytes, size_t frames, const cats_vc1_config *c, const cats_vc1_rate_config *cfg, uint8_t **out, size_t *out_bytes, cats_vc1_stats *stats, cats_vc1_rate_stats *rs)
-{
-  return cats_vc1__encode_rate(src, src_bytes, frames, c, cfg, 0, out, out_bytes, stats, rs, NULL);
-}
-static inline int cats_vc1_encode_wmv3_rate_avi(const uint8_t *src, size_t src_bytes, size_t frames, const cats_vc1_config *c, const cats_vc1_rate_config *cfg, uint8_t **out, size_t *out_bytes, cats_vc1_stats *stats, cats_vc1_rate_stats *rs)
-{
-  return cats_vc1__encode_rate(src, src_bytes, frames, c, cfg, 1, out, out_bytes, stats, rs, NULL);
-}
-static inline int cats_vc1_encode_wmv3_rate_asf(const uint8_t *src, size_t src_bytes, size_t frames, const cats_vc1_config *c, const cats_vc1_rate_config *cfg, uint8_t **out, size_t *out_bytes, cats_vc1_stats *stats, cats_vc1_rate_stats *rs)
-{
-  return cats_vc1__encode_rate(src, src_bytes, frames, c, cfg, 2, out, out_bytes, stats, rs, NULL);
-}
+
 
 #ifdef __cplusplus
 }
@@ -7374,6 +5355,7 @@ static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t
 #ifndef CATS_MPEG_VIDEO_API_V1
 #define CATS_MPEG_VIDEO_API_V1
 
+/* All encoders below take 8-bit 4:2:0 (BT.601) from RGBA and need even sizes. There is no decoder for these formats. */
 static inline int cats_mpeg_video_video_decode(const uint8_t *src, size_t n, cats_video *out)
 {
   (void)src;
@@ -7384,13 +5366,71 @@ static inline int cats_mpeg_video_video_decode(const uint8_t *src, size_t n, cat
   return CATS_ERR_UNSUPPORTED;
 }
 
+enum { CATS__MPEG1, CATS__MPEG2, CATS__MPEG4, CATS__WMV3, CATS__FLV1 };
+static inline int cats_mpeg_video__encode(const cats_video *in, const cats_options *opt, int kind, uint8_t **out, size_t *out_n)
+{
+  static const unsigned rn[8] = {24000, 24, 25, 30000, 30, 50, 60000, 60}, rd[8] = {1001, 1, 1, 1001, 1, 1, 1001, 1};
+  int q = opt && opt->quality > 0 ? opt->quality : 85, rc = -1;
+  if (!in || !in->rgba || !in->width || !in->height || !in->frames || !out || !out_n) return CATS_ERR_ARG;
+  if ((in->width | in->height) & 1) return CATS_ERR_UNSUPPORTED;
+  if (q > 100) q = 100;
+  unsigned quant = 1 + (unsigned)(100 - q) * 30 / 99, num = 25, den = 1, code = 0;
+  if (in->fps_num && in->fps_den) {
+    num = in->fps_num;
+    den = in->fps_den;
+  }
+  for (unsigned i = 0; i < 8; i++) if ((uint64_t)num * rd[i] == (uint64_t)rn[i] * den) code = i + 1;
+  if (kind <= CATS__MPEG2 && !code) return CATS_ERR_UNSUPPORTED; /* only the standard rates can be written */
+  size_t px = (size_t)in->width * in->height, one = px * 3 / 2, n = one * in->frames;
+  uint8_t *yuv = in->frames > SIZE_MAX / one ? NULL : (uint8_t *)malloc(n);
+  if (!yuv) return CATS_ERR_NOMEM;
+  for (size_t f = 0; f < in->frames; f++) cats__rgba_to_i420(in->rgba + f * px * 4, in->width, in->height, yuv + f * one);
+  if (kind <= CATS__MPEG2) {
+    cats_mpeg_video_config c = {kind == CATS__MPEG1 ? 1u : 2u, in->width, in->height, code, quant};
+    cats_mpeg_video_ibp_config b = {12, 2, 8, 0, 0};
+    cats_mpeg_video_ibp_stats st;
+    rc = cats_mpeg_video_encode_ibp(yuv, n, in->frames, &c, &b, NULL, 0, out, out_n, NULL, &st);
+  } else if (kind == CATS__MPEG4) {
+    cats_mpeg4_config c = {in->width, in->height, quant, num, den, 12, 7};
+    cats_mpeg4_stats st;
+    rc = cats_mpeg4_encode_mp4(yuv, n, in->frames, &c, out, out_n, &st);
+  } else if (kind == CATS__WMV3) {
+    cats_vc1_config c = {in->width, in->height, quant, num, den, 12, 0, 0};
+    cats_vc1_stats st;
+    rc = cats_vc1_encode_wmv3_asf(yuv, n, in->frames, &c, out, out_n, &st);
+  } else {
+    cats_flv1_config c = {in->width, in->height, quant, num, den, 12, 7};
+    cats_flv1_stats st;
+    rc = cats_flv1_encode_flv(yuv, n, in->frames, &c, out, out_n, &st);
+  }
+  free(yuv);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
+}
+/* MPEG-1 and MPEG-2 elementary streams (standard frame rates only), MPEG-4 part 2 in MP4, WMV 9 in ASF, Sorenson H.263 in FLV. */
+static inline int cats_mpeg1_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  return cats_mpeg_video__encode(in, opt, CATS__MPEG1, out, out_n);
+}
+static inline int cats_mpeg2_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  return cats_mpeg_video__encode(in, opt, CATS__MPEG2, out, out_n);
+}
+static inline int cats_mpeg4_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  return cats_mpeg_video__encode(in, opt, CATS__MPEG4, out, out_n);
+}
+static inline int cats_wmv_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  return cats_mpeg_video__encode(in, opt, CATS__WMV3, out, out_n);
+}
+static inline int cats_flv_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  return cats_mpeg_video__encode(in, opt, CATS__FLV1, out, out_n);
+}
+/* The common name of this header writes MPEG-2. */
 static inline int cats_mpeg_video_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
-  (void)in;
-  (void)opt;
-  (void)out;
-  (void)out_n;
-  return CATS_ERR_UNSUPPORTED;
+  return cats_mpeg_video__encode(in, opt, CATS__MPEG2, out, out_n);
 }
 #endif /* CATS_MPEG_VIDEO_API_V1 */
 

@@ -169,19 +169,7 @@ typedef struct {
   unsigned mode, denom[2];
   int weight[2][3], offset[2][3];
 } cats_hevc_weight_frame_v1535;
-static inline int cats_hevc_weight_frame_identity_v1535(cats_hevc_weight_frame_v1535 *w, unsigned y, unsigned c)
-{
-  unsigned r, k;
-  if (!w || y > 7 || c > 7)return 0;
-  w->mode = CATS_HEVC_WEIGHT_FORCE;
-  w->denom[0] = y;
-  w->denom[1] = c;
-  for (r = 0; r < 2; r++)for (k = 0; k < 3; k++) {
-      w->weight[r][k] = 1 << w->denom[k != 0];
-      w->offset[r][k] = 0;
-    }
-  return 1;
-}
+
 static inline int cats_hevc_weight_frame_valid_v1535(const cats_hevc_weight_frame_v1535 *w)
 {
   unsigned r, k;
@@ -199,12 +187,7 @@ static inline int cats_hevc_weight_frame_valid_v1535(const cats_hevc_weight_fram
     }
   return 1;
 }
-/* Explicit denominators are log2 values, each 0..7. Zero return means invalid.
- * OR the result with WEIGHTED_P and/or WEIGHTED_B (and their prerequisites). */
-static inline unsigned cats_hevc_weight_denom_flags(unsigned luma, unsigned chroma)
-{
-  return luma <= 7 && chroma <= 7 ? CATS_HEVC_SEARCH_WP_FIXED_DENOM | (luma << 25) | (chroma << 28) : 0u;
-}
+
 /* OR CATS_HEVC_SEARCH_INTRA with any valid motion search to enable all 35
  * luma intra modes, all five chroma choices and per-CU reconstruction/rate
  * comparison (luma search with DC chroma, then chroma refinement). */
@@ -471,10 +454,7 @@ static inline void cats_hevc__ptl_format(cats_hevc__buf *b, unsigned level, unsi
   cats_hevc__bits(b, level, 8);
 }
 
-static inline void cats_hevc__ptl_depth(cats_hevc__buf *b, unsigned level, unsigned tier, unsigned depth)
-{
-  cats_hevc__ptl_format(b, level, tier, depth, 0);
-}
+
 /* v1530: general PTL applies to each sublayer; no separately signalled
  * sublayer profile or level. Reserved_zero_2bits complete the 16-bit field.
  * Conservative common DPB capacity; per-layer reordering bounds tighten for
@@ -512,24 +492,6 @@ static inline void cats_hevc__vps_layers_v1530(cats_hevc__buf *b, unsigned level
   cats_hevc__trail(b);
 }
 
-static inline void cats_hevc__vps_reorder_v1527(cats_hevc__buf *b, unsigned level, unsigned tier, unsigned depth, unsigned inter, unsigned format, unsigned reorder)
-{
-  cats_hevc__vps_layers_v1530(b, level, tier, depth, inter, format, reorder, 0);
-}
-
-static inline void cats_hevc__vps_format(cats_hevc__buf *b, unsigned level, unsigned tier, unsigned depth, unsigned inter, unsigned format)
-{
-  cats_hevc__vps_reorder_v1527(b, level, tier, depth, inter, format, 0);
-}
-
-static inline void cats_hevc__vps_depth(cats_hevc__buf *b, unsigned level, unsigned tier, unsigned depth, unsigned inter)
-{
-  cats_hevc__vps_format(b, level, tier, depth, inter, 0);
-}
-static inline void cats_hevc__vps(cats_hevc__buf *b, unsigned level, unsigned tier)
-{
-  cats_hevc__vps_depth(b, level, tier, 8, 0);
-}
 
 /* v1541: one NAL CPB, one temporal sublayer, fixed picture interval.
  * Annex B CPB counts start codes; MP4 CPB counts NAL bytes only. */
@@ -667,17 +629,6 @@ static inline void cats_hevc__sps_layers_v1574(cats_hevc__buf *b, const cats_hev
   cats_hevc__trail(b);
 }
 
-static inline void cats_hevc__sps_layers_v1541(cats_hevc__buf *b, const cats_hevc_config *cfg,
-    unsigned level, unsigned tier, unsigned depth, unsigned inter, unsigned format, const cats_hevc_color_config *color, unsigned sao, unsigned reorder, unsigned max_tid, unsigned rdpcm, const cats_hevc__hrd_v1541 *hrd)
-{
-  cats_hevc__sps_layers_v1574(b, cfg, level, tier, depth, inter, format, color, sao, reorder, max_tid, rdpcm, hrd, 32);
-}
-
-static inline void cats_hevc__sps_layers_v1538(cats_hevc__buf *b, const cats_hevc_config *cfg,
-    unsigned level, unsigned tier, unsigned depth, unsigned inter, unsigned format, const cats_hevc_color_config *color, unsigned sao, unsigned reorder, unsigned max_tid, unsigned rdpcm)
-{
-  cats_hevc__sps_layers_v1541(b, cfg, level, tier, depth, inter, format, color, sao, reorder, max_tid, rdpcm, NULL);
-}
 
 /* Buffering period and picture timing, H.265 D.2.2 / D.2.3. All lengths
  * fixed by write_hrd: 24-bit initial, 32-bit AU, 8-bit DPB. A BP starts
@@ -724,30 +675,8 @@ static inline void cats_hevc__filler_v1541(cats_hevc__buf *out, size_t bytes)
   for (bytes -= 3; bytes && !out->bad; --bytes)cats_hevc__byte(out, 255);
   cats_hevc__byte(out, 128);
 }
-static inline void cats_hevc__sps_layers_v1530(cats_hevc__buf *b, const cats_hevc_config *cfg,
-    unsigned level, unsigned tier, unsigned depth, unsigned inter, unsigned format, const cats_hevc_color_config *color, unsigned sao, unsigned reorder, unsigned max_tid)
-{
-  cats_hevc__sps_layers_v1538(b, cfg, level, tier, depth, inter, format, color, sao, reorder, max_tid, 0);
-}
 
-static inline void cats_hevc__sps_reorder_v1527(cats_hevc__buf *b, const cats_hevc_config *cfg, unsigned level, unsigned tier, unsigned depth, unsigned inter, unsigned format, const cats_hevc_color_config *color, unsigned sao, unsigned reorder)
-{
-  cats_hevc__sps_layers_v1530(b, cfg, level, tier, depth, inter, format, color, sao, reorder, 0);
-}
 
-static inline void cats_hevc__sps_color_sao(cats_hevc__buf *b, const cats_hevc_config *cfg, unsigned level, unsigned tier, unsigned depth, unsigned inter, unsigned format, const cats_hevc_color_config *color, unsigned sao)
-{
-  cats_hevc__sps_reorder_v1527(b, cfg, level, tier, depth, inter, format, color, sao, 0);
-}
-static inline void cats_hevc__sps_color(cats_hevc__buf *b, const cats_hevc_config *cfg,
-                                        unsigned level, unsigned tier, unsigned depth, unsigned inter, unsigned format, const cats_hevc_color_config *color)
-{
-  cats_hevc__sps_color_sao(b, cfg, level, tier, depth, inter, format, color, 0);
-}
-static inline void cats_hevc__sps_format(cats_hevc__buf *b, const cats_hevc_config *cfg, unsigned level, unsigned tier, unsigned depth, unsigned inter, unsigned format)
-{
-  cats_hevc__sps_color(b, cfg, level, tier, depth, inter, format, NULL);
-}
 /* Prefix SEI at each IDR. Payload 137 (MDCV) and 144 (CLLI).
  * The same values are written into the MP4 sample description. */
 static inline void cats_hevc__static_sei(cats_hevc__buf *out, cats_hevc__buf *b, const cats_hevc_color_config *color)
@@ -777,15 +706,7 @@ static inline void cats_hevc__static_sei(cats_hevc__buf *out, cats_hevc__buf *b,
   b->n = 0;
   b->used = 0;
 }
-static inline void cats_hevc__sps_depth(cats_hevc__buf *b, const cats_hevc_config *cfg, unsigned level, unsigned tier, unsigned depth, unsigned inter)
-{
-  cats_hevc__sps_format(b, cfg, level, tier, depth, inter, 0);
-}
-static inline void cats_hevc__sps(cats_hevc__buf *b, const cats_hevc_config *cfg,
-                                  unsigned level, unsigned tier)
-{
-  cats_hevc__sps_depth(b, cfg, level, tier, 8, 0);
-}
+
 
 static inline void cats_hevc__pps_filter_qp_wp_v1537(cats_hevc__buf *b, unsigned qp, unsigned deblock, unsigned adapt, int cb, int cr, unsigned slice_offsets, unsigned low_delay_b, unsigned weighted_b, unsigned weighted_p, unsigned transform_skip)
 {
@@ -826,20 +747,6 @@ static inline void cats_hevc__pps_filter_qp_wp_v1537(cats_hevc__buf *b, unsigned
   cats_hevc__trail(b);
 }
 
-static inline void cats_hevc__pps_filter_qp_wp_v1532(cats_hevc__buf *b, unsigned qp, unsigned deblock, unsigned adapt, int cb, int cr, unsigned slice_offsets, unsigned low_delay_b, unsigned weighted_b, unsigned weighted_p)
-{
-  cats_hevc__pps_filter_qp_wp_v1537(b, qp, deblock, adapt, cb, cr, slice_offsets, low_delay_b, weighted_b, weighted_p, 0);
-}
-
-static inline void cats_hevc__pps_filter_qp_b_v1531(cats_hevc__buf *b, unsigned qp, unsigned deblock, unsigned adapt, int cb, int cr, unsigned slice_offsets, unsigned low_delay_b, unsigned weighted_b)
-{
-  cats_hevc__pps_filter_qp_wp_v1532(b, qp, deblock, adapt, cb, cr, slice_offsets, low_delay_b, weighted_b, 0);
-}
-
-static inline void cats_hevc__pps_filter_qp_b_v1524(cats_hevc__buf *b, unsigned qp, unsigned deblock, unsigned adapt, int cb, int cr, unsigned slice_offsets, unsigned low_delay_b)
-{
-  cats_hevc__pps_filter_qp_b_v1531(b, qp, deblock, adapt, cb, cr, slice_offsets, low_delay_b, 0);
-}
 
 /* Explicit weighted prediction: independent luma/chroma log2 denominators.
  * Offsets are in the ordinary 8-bit signalling domain. H.265 7.3.6.3/7.4.7.3.
@@ -906,15 +813,6 @@ static inline void cats_hevc__wp_table_l0_two_v1533(cats_hevc__buf *b, unsigned 
   }
 }
 
-static inline void cats_hevc__wp_table_v1531(cats_hevc__buf *b, unsigned format, const cats_hevc__wp_v1531 *wp)
-{
-  cats_hevc__wp_table_v1532(b, format, wp, 2);
-}
-
-static inline void cats_hevc__pps_filter_qp_v1502(cats_hevc__buf *b, unsigned qp, unsigned deblock, unsigned adapt, int cb, int cr, unsigned slice_offsets)
-{
-  cats_hevc__pps_filter_qp_b_v1524(b, qp, deblock, adapt, cb, cr, slice_offsets, 0);
-}
 
 /* P at POC 1, then low-delay reference B pictures. RPS retains POC-1
  * and POC-2. List 0 uses the first, list 1 explicitly selects the second.
@@ -960,22 +858,8 @@ static inline void cats_hevc__ld_slice_header_v1532_v1582(cats_hevc__buf *b, uns
   cats_hevc__slice_db(b, adapt, choice);
   cats_hevc__trail(b);
 }
-static inline void cats_hevc__ld_slice_header_v1532_v1579(cats_hevc__buf *b, unsigned poc, int delta, unsigned is_b, unsigned sao, unsigned enabled, unsigned format, unsigned slice_offsets, int cb, int cr, unsigned adapt, unsigned choice, const cats_hevc__wp_v1531 *wp, unsigned max_merge)
-{
-  cats_hevc__ld_slice_header_v1532_v1582(b, poc, delta, is_b, sao, enabled, format, slice_offsets, cb, cr, adapt, choice, wp, max_merge, 0);
-}
-static inline void cats_hevc__ld_slice_header_v1532(cats_hevc__buf *b, unsigned poc, int delta, unsigned is_b, unsigned sao, unsigned enabled, unsigned format, unsigned slice_offsets, int cb, int cr, unsigned adapt, unsigned choice, const cats_hevc__wp_v1531 *wp)
-{
-  cats_hevc__ld_slice_header_v1532_v1579(b, poc, delta, is_b, sao, enabled, format, slice_offsets, cb, cr, adapt, choice, wp, 1);
-}
-static inline void cats_hevc__ld_slice_header_v1531(cats_hevc__buf *b, unsigned poc, int delta, unsigned is_b, unsigned sao, unsigned enabled, unsigned format, unsigned slice_offsets, int cb, int cr, unsigned adapt, unsigned choice, const cats_hevc__wp_v1531 *wp)
-{
-  cats_hevc__ld_slice_header_v1532(b, poc, delta, is_b, sao, enabled, format, slice_offsets, cb, cr, adapt, choice, is_b ? wp : NULL);
-}
-static inline void cats_hevc__ld_slice_header_v1526(cats_hevc__buf *b, unsigned poc, int delta, unsigned is_b, unsigned sao, unsigned enabled, unsigned format, unsigned slice_offsets, int cb, int cr, unsigned adapt, unsigned choice)
-{
-  cats_hevc__ld_slice_header_v1531(b, poc, delta, is_b, sao, enabled, format, slice_offsets, cb, cr, adapt, choice, NULL);
-}
+
+
 /* Closed GOP: I P B P B ... in decoding order. B is TRAIL_N, with
  * short-term POC-1 and POC+1 references; anchors are TRAIL_R. */
 static inline void cats_hevc__future_slice_header_v1532_v1582(cats_hevc__buf *b, unsigned poc, int delta, unsigned is_b, unsigned distance, unsigned forward_distance, unsigned keep_forward, unsigned sao, unsigned enabled, unsigned format, unsigned slice_offsets, int cb, int cr, unsigned adapt, unsigned choice, const cats_hevc__wp_v1531 *wp, unsigned max_merge, unsigned tmvp_future)
@@ -1024,41 +908,7 @@ static inline void cats_hevc__future_slice_header_v1532_v1582(cats_hevc__buf *b,
   cats_hevc__slice_db(b, adapt, choice);
   cats_hevc__trail(b);
 }
-static inline void cats_hevc__future_slice_header_v1532_v1579(cats_hevc__buf *b, unsigned poc, int delta, unsigned is_b, unsigned distance, unsigned forward_distance, unsigned keep_forward, unsigned sao, unsigned enabled, unsigned format, unsigned slice_offsets, int cb, int cr, unsigned adapt, unsigned choice, const cats_hevc__wp_v1531 *wp, unsigned max_merge)
-{
-  cats_hevc__future_slice_header_v1532_v1582(b, poc, delta, is_b, distance, forward_distance, keep_forward, sao, enabled, format, slice_offsets, cb, cr, adapt, choice, wp, max_merge, 0);
-}
-static inline void cats_hevc__future_slice_header_v1532(cats_hevc__buf *b, unsigned poc, int delta, unsigned is_b, unsigned distance, unsigned forward_distance, unsigned keep_forward, unsigned sao, unsigned enabled, unsigned format, unsigned slice_offsets, int cb, int cr, unsigned adapt, unsigned choice, const cats_hevc__wp_v1531 *wp)
-{
-  cats_hevc__future_slice_header_v1532_v1579(b, poc, delta, is_b, distance, forward_distance, keep_forward, sao, enabled, format, slice_offsets, cb, cr, adapt, choice, wp, 1);
-}
-static inline void cats_hevc__future_slice_header_v1531(cats_hevc__buf *b, unsigned poc, int delta, unsigned is_b, unsigned distance, unsigned forward_distance, unsigned keep_forward, unsigned sao, unsigned enabled, unsigned format, unsigned slice_offsets, int cb, int cr, unsigned adapt, unsigned choice, const cats_hevc__wp_v1531 *wp)
-{
-  cats_hevc__future_slice_header_v1532(b, poc, delta, is_b, distance, forward_distance, keep_forward, sao, enabled, format, slice_offsets, cb, cr, adapt, choice, is_b ? wp : NULL);
-}
-static inline void cats_hevc__future_slice_header_v1527(cats_hevc__buf *b, unsigned poc, int delta, unsigned is_b, unsigned distance, unsigned forward_distance, unsigned keep_forward, unsigned sao, unsigned enabled, unsigned format, unsigned slice_offsets, int cb, int cr, unsigned adapt, unsigned choice)
-{
-  cats_hevc__future_slice_header_v1531(b, poc, delta, is_b, distance, forward_distance, keep_forward, sao, enabled, format, slice_offsets, cb, cr, adapt, choice, NULL);
-}
-static inline void cats_hevc__ld_slice_header_v1524(cats_hevc__buf *b, unsigned poc, int delta, unsigned is_b, unsigned sao, unsigned enabled, unsigned format, unsigned slice_offsets, int cb, int cr)
-{
-  cats_hevc__ld_slice_header_v1526(b, poc, delta, is_b, sao, enabled, format, slice_offsets, cb, cr, 0, 0);
-}
 
-static inline void cats_hevc__pps_filter_adapt(cats_hevc__buf *b, unsigned qp, unsigned deblock, unsigned adapt)
-{
-  cats_hevc__pps_filter_qp_v1502(b, qp, deblock, adapt, 0, 0, 0);
-}
-
-static inline void cats_hevc__pps_filter(cats_hevc__buf *b, unsigned qp, unsigned deblock)
-{
-  cats_hevc__pps_filter_adapt(b, qp, deblock, 0);
-}
-
-static inline void cats_hevc__pps(cats_hevc__buf *b, unsigned qp)
-{
-  cats_hevc__pps_filter(b, qp, 0);
-}
 
 /* H.265 7.3.6.1: default PPS, disable, and four independent beta/tC pairs.
  * Values are offset_div2, so the table indices are shifted by twice these. */
@@ -1097,18 +947,7 @@ static inline void cats_hevc__slice_header_qp_v1502(cats_hevc__buf *b, int delta
   cats_hevc__trail(b);  /* byte_alignment(), before CABAC starts */
 }
 
-static inline void cats_hevc__slice_header_filters(cats_hevc__buf *b, int delta, unsigned sao, unsigned enabled, unsigned format, unsigned adapt, unsigned choice)
-{
-  cats_hevc__slice_header_qp_v1502(b, delta, sao, enabled, format, adapt, choice, 0, 0, 0);
-}
-static inline void cats_hevc__slice_header_sao(cats_hevc__buf *b, int delta, unsigned sao, unsigned enabled, unsigned format)
-{
-  cats_hevc__slice_header_filters(b, delta, sao, enabled, format, 0, 0);
-}
-static inline void cats_hevc__slice_header(cats_hevc__buf *b, int delta)
-{
-  cats_hevc__slice_header_sao(b, delta, 0, 0, 0);
-}
+
 static inline void cats_hevc__p_slice_header_qp_v1532_v1579(cats_hevc__buf *b, unsigned poc, int delta, unsigned distance, unsigned sao, unsigned enabled, unsigned format, unsigned adapt, unsigned choice, unsigned slice_offsets, int cb, int cr, const cats_hevc__wp_v1531 *wp, unsigned max_merge, unsigned tmvp)
 {
   cats_hevc__bit(b, 1); /* first slice, TRAIL_R */
@@ -1148,31 +987,7 @@ static inline void cats_hevc__p_slice_header_qp_v1532_v1579(cats_hevc__buf *b, u
   cats_hevc__slice_db(b, adapt, choice);
   cats_hevc__trail(b);
 }
-static inline void cats_hevc__p_slice_header_qp_v1532(cats_hevc__buf *b, unsigned poc, int delta, unsigned distance, unsigned sao, unsigned enabled, unsigned format, unsigned adapt, unsigned choice, unsigned slice_offsets, int cb, int cr, const cats_hevc__wp_v1531 *wp)
-{
-  cats_hevc__p_slice_header_qp_v1532_v1579(b, poc, delta, distance, sao, enabled, format, adapt, choice, slice_offsets, cb, cr, wp, 1, 0);
-}
-static inline void cats_hevc__p_slice_header_qp_v1502(cats_hevc__buf *b, unsigned poc, int delta, unsigned distance, unsigned sao, unsigned enabled, unsigned format, unsigned adapt, unsigned choice, unsigned slice_offsets, int cb, int cr)
-{
-  cats_hevc__p_slice_header_qp_v1532(b, poc, delta, distance, sao, enabled, format, adapt, choice, slice_offsets, cb, cr, NULL);
-}
-static inline void cats_hevc__p_slice_header_ref_filters(cats_hevc__buf *b, unsigned poc, int delta, unsigned distance, unsigned sao, unsigned enabled, unsigned format, unsigned adapt, unsigned choice)
-{
-  cats_hevc__p_slice_header_qp_v1502(b, poc, delta, distance, sao, enabled, format, adapt, choice, 0, 0, 0);
-}
-static inline void cats_hevc__p_slice_header_ref_sao(cats_hevc__buf *b, unsigned poc, int delta, unsigned distance, unsigned sao, unsigned enabled, unsigned format)
-{
-  cats_hevc__p_slice_header_ref_filters(b, poc, delta, distance, sao, enabled, format, 0, 0);
-}
 
-static inline void cats_hevc__p_slice_header_ref(cats_hevc__buf *b, unsigned poc, int delta, unsigned distance)
-{
-  cats_hevc__p_slice_header_ref_sao(b, poc, delta, distance, 0, 0, 0);
-}
-static inline void cats_hevc__p_slice_header(cats_hevc__buf *b, unsigned poc, int delta)
-{
-  cats_hevc__p_slice_header_ref(b, poc, delta, 0);
-}
 
 /* Normative probability range and state-transition tables, H.265 9-46/9-47. */
 static const uint8_t cats_hevc__lps[64][4] = {
@@ -1350,20 +1165,7 @@ static inline void cats_hevc__slice_nal_parts_tid(cats_hevc__buf *out, const cat
   }
 }
 
-static inline void cats_hevc__slice_nal_parts(cats_hevc__buf *out, const cats_hevc__buf *header, const cats_hevc__buf *rbsp, size_t bins, unsigned cw, unsigned ch, unsigned depth, unsigned type, unsigned format)
-{
-  cats_hevc__slice_nal_parts_tid(out, header, rbsp, bins, cw, ch, depth, type, format, 0);
-}
 
-static inline void cats_hevc__slice_nal_format(cats_hevc__buf *out, const cats_hevc__buf *rbsp, size_t bins, unsigned cw, unsigned ch, unsigned depth, unsigned type, unsigned format)
-{
-  cats_hevc__slice_nal_parts(out, NULL, rbsp, bins, cw, ch, depth, type, format);
-}
-
-static inline void cats_hevc__slice_nal(cats_hevc__buf *out, const cats_hevc__buf *rbsp, size_t bins, unsigned cw, unsigned ch, unsigned depth, unsigned type)
-{
-  cats_hevc__slice_nal_format(out, rbsp, bins, cw, ch, depth, type, 0);
-}
 /* H.265 (08/2021) Annex A.4, Tables A.8-A.10. The emitted RExt PTL
  * has lower_bit_rate_constraint_flag=1, so HbrFactor=1. Main422 8-bit
  * is signalled as Main422 10. FormatCapabilityFactor is in eighths;
@@ -1468,10 +1270,6 @@ static inline int cats_hevc__choose_level_format(unsigned width, unsigned height
   return cats_hevc__choose_level_format_v1541(width, height, fps_num, fps_den, peak_au_bytes, level, tier, depth, format, 0, 0);
 }
 
-static inline int cats_hevc__choose_level(unsigned width, unsigned height, unsigned fps_num, unsigned fps_den, size_t peak_au_bytes, unsigned *level, unsigned *tier)
-{
-  return cats_hevc__choose_level_format(width, height, fps_num, fps_den, peak_au_bytes, level, tier, 8, 0);
-}
 
 /* Original 4x4 HEVC residual encoder, diagonal scan, Main profile syntax.
  * Normative tables: ITU-T H.265 (07/2024), clauses 9.3.2 and 9.3.3.
@@ -1780,16 +1578,6 @@ static inline unsigned cats_hevc__residual8_v1575(cats_hevc__cabac *c, cats_hevc
   return cats_hevc__residual_big_v1575(c, s, coeff, chroma, 8);
 }
 
-static inline unsigned cats_hevc__residual_scan(cats_hevc__cabac *c, cats_hevc__resctx *s,
-    const int coeff[16], int chroma, unsigned direction)
-{
-  return cats_hevc__residual_scan_v1540(c, s, coeff, chroma, direction, 0);
-}
-
-static inline unsigned cats_hevc__residual(cats_hevc__cabac *c, cats_hevc__resctx *s, const int coeff[16], int chroma)
-{
-  return cats_hevc__residual_scan(c, s, coeff, chroma, 0);
-}
 
 /* The integer transform matrices and inverse scaling follow H.265 8.6.
  * Forward quantization is this encoder's choice; decoder reconstruction is
@@ -3023,10 +2811,7 @@ static inline int cats_hevc__wp_uni_v1531(int a, int w, int o, unsigned depth)
 {
   return cats_hevc__wp_uni_v1534(a, w, o, depth, 5);
 }
-static inline int cats_hevc__wp_bi_v1531(int a, int b, int w0, int w1, int o0, int o1, unsigned depth)
-{
-  return cats_hevc__wp_bi_v1534(a, b, w0, w1, o0, o1, depth, 5);
-}
+
 static inline void cats_hevc__wp_identity_v1534(cats_hevc__wp_v1531 *wp, unsigned y, unsigned c)
 {
   unsigned l, k;
@@ -6839,10 +6624,7 @@ static inline size_t cats_hevc_format_frame_samples(unsigned width, unsigned hei
       ((format == CATS_HEVC_420 || format == CATS_HEVC_422) && (width & 1u)) || (format == CATS_HEVC_420 && (height & 1u)))return 0;
   return (size_t)width * height * cats_hevc__blocks(format) / 4u;
 }
-static inline size_t cats_hevc_frame_samples(unsigned width, unsigned height)
-{
-  return cats_hevc_format_frame_samples(width, height, 0);
-}
+
 
 /* Source-only scene detector: area-weighted 16x16 luma block means.
  * Compare absolute mean change to 20% of full range, and require at least
@@ -8063,10 +7845,7 @@ static inline cats_hevc__hier_slot_v1529 cats_hevc__hier_slot(size_t frame, size
   }
   return h;
 }
-static inline size_t cats_hevc__future_display_v1527(size_t frame, size_t frames, unsigned gop)
-{
-  return cats_hevc__future_slot(frame, frames, gop, 1).display;
-}
+
 static inline unsigned cats_hevc__future_reorder_v1528(size_t frames, unsigned gop, unsigned count)
 {
   size_t n = frames < gop ? frames : gop;
@@ -8825,13 +8604,7 @@ static inline int cats_hevc__encode_annexb_rate_color_v1541(const void *yuv, siz
   return -4;
 }
 
-static inline int cats_hevc__encode_annexb_color_once_v1537(const void *yuv, size_t samples,
-    size_t frames, const cats_hevc_config *cfg, uint8_t **out, size_t *bytes,
-    cats_hevc_stats *stats, unsigned depth, unsigned gop, unsigned search,
-    const cats_hevc_rate_config *rate, cats_hevc_rate_stats *rate_stats, size_t *work, unsigned format, const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options, cats_hevc_quality_stats_v1502 *quality, const cats_hevc_weight_frame_v1535 *weights, size_t weight_count, unsigned transform_skip)
-{
-  return cats_hevc__encode_annexb_color_once_v1541(yuv, samples, frames, cfg, out, bytes, stats, depth, gop, search, rate, rate_stats, work, format, color, options, quality, weights, weight_count, transform_skip, NULL);
-}
+
 static inline int cats_hevc__encode_annexb_rate_color_v1537(const void *yuv, size_t samples,
     size_t frames, const cats_hevc_config *cfg, uint8_t **out, size_t *bytes,
     cats_hevc_stats *stats, unsigned depth, unsigned gop, unsigned search,
@@ -9453,410 +9226,7 @@ static inline int cats_hevc_encode_ip_mp4(const uint8_t *yuv, size_t samples,
 {
   return cats_hevc__encode_mp4_depth(yuv, samples, frames, cfg, out, bytes, stats, 8, gop, search);
 }
-static inline int cats_hevc_encode_main10_ip_mp4(const uint16_t *yuv, size_t samples,
-    size_t frames, const cats_hevc_config *cfg, unsigned gop, unsigned search, uint8_t **out, size_t *bytes, cats_hevc_stats *stats)
-{
-  return cats_hevc__encode_mp4_depth(yuv, samples, frames, cfg, out, bytes, stats, 10, gop, search);
-}
 
-/* Byte-budgeted Main/Main10 I/P. Output and both statistics are atomic.
- * The final target is floor(frames*target_bps*fps_den/(8*fps_num)).
- * Every prefix is bounded by its rational allowance + burst_bytes, clipped
- * to the final target. Up to seven passes retry with stricter QP floors.
- * No filler, no HRD/VBV signaling, no lookahead. Nonmonotonic sizes and
- * greedy prior-frame decisions mean failure (-4)
- * is not proof that every possible QP schedule is infeasible. */
-static inline int cats_hevc_encode_ip_rate_annexb(const uint8_t *yuv, size_t samples, size_t frames,
-    const cats_hevc_config *cfg, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs)
-{
-  return rate ? cats_hevc__encode_annexb_rate_depth(yuv, samples, frames, cfg, out, bytes, stats, 8, gop, search, rate, rs) : -1;
-}
-static inline int cats_hevc_encode_main10_ip_rate_annexb(const uint16_t *yuv, size_t samples, size_t frames,
-    const cats_hevc_config *cfg, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs)
-{
-  return rate ? cats_hevc__encode_annexb_rate_depth(yuv, samples, frames, cfg, out, bytes, stats, 10, gop, search, rate, rs) : -1;
-}
-static inline int cats_hevc_encode_ip_rate_mp4(const uint8_t *yuv, size_t samples, size_t frames,
-    const cats_hevc_config *cfg, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs)
-{
-  return rate ? cats_hevc__encode_mp4_rate_depth(yuv, samples, frames, cfg, out, bytes, stats, 8, gop, search, rate, rs) : -1;
-}
-static inline int cats_hevc_encode_main10_ip_rate_mp4(const uint16_t *yuv, size_t samples, size_t frames,
-    const cats_hevc_config *cfg, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs)
-{
-  return rate ? cats_hevc__encode_mp4_rate_depth(yuv, samples, frames, cfg, out, bytes, stats, 10, gop, search, rate, rs) : -1;
-}
-
-/* v1445/v1446 native format API. Samples are tightly packed planar Y,U,V
- * (only Y for CATS_HEVC_400),
- * uint8_t for depth 8, right-aligned host uint16_t for depth 10/12.
- * rate=NULL selects fixed QP (including cfg.lossless); non-NULL selects
- * the same measured ES-only budget as the existing Main/Main10 APIs. */
-static inline int cats_hevc_encode_format_annexb(const void *yuv, size_t samples, size_t frames,
-    const cats_hevc_config *cfg, unsigned format, unsigned depth, unsigned gop, unsigned search,
-    const cats_hevc_rate_config *rate, uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs)
-{
-  return cats_hevc__encode_annexb_rate_format(yuv, samples, frames, cfg, out, bytes, stats, depth, gop, search, rate, rs, format);
-}
-static inline int cats_hevc_encode_format_mp4(const void *yuv, size_t samples, size_t frames,
-    const cats_hevc_config *cfg, unsigned format, unsigned depth, unsigned gop, unsigned search,
-    const cats_hevc_rate_config *rate, uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs)
-{
-  return cats_hevc__encode_mp4_rate_format(yuv, samples, frames, cfg, out, bytes, stats, depth, gop, search, rate, rs, format);
-}
-
-/* v1446: optional static metadata, same sample and rate semantics as format API.
- * Caller owns the metadata; no input pixels are rescaled or colour-converted.
- * NULL color preserves the existing output exactly. ES rate includes SEI. */
-static inline int cats_hevc_encode_color_annexb(const void *yuv, size_t samples, size_t frames,
-    const cats_hevc_config *cfg, unsigned format, unsigned depth, unsigned gop, unsigned search,
-    const cats_hevc_rate_config *rate, const cats_hevc_color_config *color, uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs)
-{
-  return cats_hevc__encode_annexb_rate_color(yuv, samples, frames, cfg, out, bytes, stats, depth, gop, search, rate, rs, format, color);
-}
-static inline int cats_hevc_encode_color_mp4(const void *yuv, size_t samples, size_t frames,
-    const cats_hevc_config *cfg, unsigned format, unsigned depth, unsigned gop, unsigned search,
-    const cats_hevc_rate_config *rate, const cats_hevc_color_config *color, uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs)
-{
-  return cats_hevc__encode_mp4_rate_color(yuv, samples, frames, cfg, out, bytes, stats, depth, gop, search, rate, rs, format, color);
-}
-/* v1502: standard I/P encoder, optional PPS/slice chroma QP, explicit
- * frame QP, quality stats and exact output ceiling. The rate argument is
- * still the original elementary-stream rate mode; max_output_bytes is an
- * additional final output ceiling (including container for MP4), zero=off.
- * Return -4 if the rate/size ceiling is missed; no outputs/stats on failure. */
-static inline int cats_hevc__encode_qp_v1537(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options, size_t max_output_bytes,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs, cats_hevc_quality_stats_v1502 *quality, unsigned mp4, const cats_hevc_weight_frame_v1535 *weights, size_t weight_count, unsigned transform_skip)
-{
-  uint8_t *p = NULL;
-  size_t n = 0;
-  cats_hevc_stats st;
-  cats_hevc_rate_stats r;
-  cats_hevc_quality_stats_v1502 q;
-  int rc;
-  if (!out || !bytes)return -1;
-  *out = NULL;
-  *bytes = 0;
-  rc = mp4 ? cats_hevc__encode_mp4_rate_color_v1537(yuv, samples, frames, cfg, &p, &n, stats ? &st : NULL, depth, gop, search, rate, &r, format, color, options, quality ? &q : NULL, weights, weight_count, transform_skip) :
-       cats_hevc__encode_annexb_rate_color_v1537(yuv, samples, frames, cfg, &p, &n, stats ? &st : NULL, depth, gop, search, rate, &r, format, color, options, quality ? &q : NULL, weights, weight_count, transform_skip);
-  if (rc)return rc;
-  if (max_output_bytes && n > max_output_bytes) {
-    free(p);
-    return -4;
-  }
-  *out = p;
-  *bytes = n;
-  if (stats) * stats = st;
-  if (rate && rs) * rs = r;
-  if (quality) * quality = q;
-  return 0;
-}
-static inline int cats_hevc_encode_qp_annexb_v1502(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options, size_t max_output_bytes,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs, cats_hevc_quality_stats_v1502 *quality)
-{
-  return cats_hevc__encode_qp_v1537(yuv, samples, frames, cfg, format, depth, gop, search, rate, color, options, max_output_bytes, out, bytes, stats, rs, quality, 0, NULL, 0, 0);
-}
-static inline int cats_hevc_encode_qp_mp4_v1502(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options, size_t max_output_bytes,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs, cats_hevc_quality_stats_v1502 *quality)
-{
-  return cats_hevc__encode_qp_v1537(yuv, samples, frames, cfg, format, depth, gop, search, rate, color, options, max_output_bytes, out, bytes, stats, rs, quality, 1, NULL, 0, 0);
-}
-/* v1535: exact per-display-picture tables; NULL/0 is the legacy path.
- * Same output ceilings, QP options, quality stats and rate semantics as v1502.
- * mp4 selects Annex B (0) or MP4 (1). */
-static inline int cats_hevc_encode_weight_plan_v1535(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options,
-    const cats_hevc_weight_frame_v1535 *weights, size_t weight_count, size_t max_output_bytes,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs, cats_hevc_quality_stats_v1502 *quality, unsigned mp4)
-{
-  if (mp4 > 1) {
-    if (out) * out = NULL;
-    if (bytes) * bytes = 0;
-    return -1;
-  }
-  return cats_hevc__encode_qp_v1537(yuv, samples, frames, cfg, format, depth, gop, search, rate, color, options, max_output_bytes, out, bytes, stats, rs, quality, mp4, weights, weight_count, 0);
-}
-/* v1537: optional standard 4x4 transform skip, measured whole-CU search.
- * transform_skip=0 is exactly v1535/v1536 behavior; 1 enables CU_RD and
- * PPS transform skip for lossy clips. Lossless keeps bypass and no TS flags.
- * All previous public signatures and struct layouts are unchanged. */
-static inline int cats_hevc_encode_transform_skip_v1537(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options,
-    const cats_hevc_weight_frame_v1535 *weights, size_t weight_count, size_t max_output_bytes,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs, cats_hevc_quality_stats_v1502 *quality, unsigned mp4, unsigned transform_skip)
-{
-  if (mp4 > 1 || transform_skip > 1) {
-    if (out) * out = NULL;
-    if (bytes) * bytes = 0;
-    return -1;
-  }
-  return cats_hevc__encode_qp_v1537(yuv, samples, frames, cfg, format, depth, gop, search, rate, color, options, max_output_bytes, out, bytes, stats, rs, quality, mp4, weights, weight_count, transform_skip);
-}
-/* v1538: mode 0=legacy, 1=standard TS, 2=TS + explicit inter RDPCM
- * (signals Main 4:4:4 RExt at 8/10/12 bits, preserves input chroma format).
- * Lossless mode 2 selects directional
- * residuals in transquant bypass, without transform-skip flags. */
-static inline int cats_hevc_encode_rdpcm_v1538(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options,
-    const cats_hevc_weight_frame_v1535 *weights, size_t weight_count, size_t max_output_bytes,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs, cats_hevc_quality_stats_v1502 *quality, unsigned mp4, unsigned mode)
-{
-  if (mp4 > 1 || mode > 2) {
-    if (out) * out = NULL;
-    if (bytes) * bytes = 0;
-    return -1;
-  }
-  return cats_hevc__encode_qp_v1537(yuv, samples, frames, cfg, format, depth, gop, search, rate, color, options, max_output_bytes, out, bytes, stats, rs, quality, mp4, weights, weight_count, mode);
-}
-/* v1539: mode 3 enables both intra and inter RDPCM with conservative
- * lossless candidate restrictions for older FFmpeg decoders. Mode 4
- * enables unrestricted normative candidate selection. Both apply the
- * specified angular boundary-filter bypass for lossless intra.
- * Modes 0..2 retain the preceding API behavior and bitstream. */
-static inline int cats_hevc_encode_rdpcm_v1539(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options,
-    const cats_hevc_weight_frame_v1535 *weights, size_t weight_count, size_t max_output_bytes,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs, cats_hevc_quality_stats_v1502 *quality, unsigned mp4, unsigned mode)
-{
-  if (mp4 > 1 || mode > 4) {
-    if (out) * out = NULL;
-    if (bytes) * bytes = 0;
-    return -1;
-  }
-  return cats_hevc__encode_qp_v1537(yuv, samples, frames, cfg, format, depth, gop, search, rate, color, options, max_output_bytes, out, bytes, stats, rs, quality, mp4, weights, weight_count, mode);
-}
-/* v1540: 0..4 preserve v1539; 5 uses dedicated significance contexts,
- * 6 persistent Rice, 7 both; 8 intra TS rotation, 9 all three. Modes 8/9
- * are lossy only. Mode 10 chooses the smallest actual stream among the
- * compatible candidates without increasing any plane SSE versus mode 3
- * when that baseline meets the requested budget. New modes include conservative RDPCM.
- * All entropy histories live in the snapshot-able slice CABAC context. */
-static inline int cats_hevc_encode_rext_entropy_v1540(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options,
-    const cats_hevc_weight_frame_v1535 *weights, size_t weight_count, size_t max_output_bytes,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs, cats_hevc_quality_stats_v1502 *quality, unsigned mp4, unsigned mode)
-{
-  unsigned large_cu = mode & 4294967280u;
-  mode &= ~4294967280u;
-  if (mp4 > 1 || mode > 10) {
-    if (out) * out = NULL;
-    if (bytes) * bytes = 0;
-    return -1;
-  }
-  if (mode != 10)return cats_hevc__encode_qp_v1537(yuv, samples, frames, cfg, format, depth, gop, search, rate, color, options, max_output_bytes, out, bytes, stats, rs, quality, mp4, weights, weight_count, mode | large_cu);
-  /* Sequence-wide tools are signalled in the SPS. Compare complete
-   * streams, not incompatible per-CU switches. Keep the baseline if a
-   * candidate increases any plane SSE, even when its stream is smaller.
-   * If mode 3 cannot meet the budget (-4), select among successful
-   * candidates instead. Other errors are propagated transactionally. */
-  {
-    static const unsigned modes[6] = {3, 5, 6, 7, 8, 9};
-    uint8_t *best = NULL;
-    size_t best_n = 0;
-    unsigned i, k, limit, have_baseline = 0;
-    cats_hevc_stats best_st;
-    cats_hevc_rate_stats best_rs;
-    cats_hevc_quality_stats_v1502 best_q, baseline_q;
-    if (out) * out = NULL;
-    if (bytes) * bytes = 0;
-    if (!out || !bytes || !cfg)return -1;
-    limit = cfg->lossless ? 4u : 6u;
-    for (i = 0; i < limit; i++) {
-      uint8_t *trial = NULL;
-      size_t n = 0;
-      cats_hevc_stats st;
-      cats_hevc_rate_stats r;
-      cats_hevc_quality_stats_v1502 q;
-      int rc = cats_hevc__encode_qp_v1537(yuv, samples, frames, cfg, format, depth, gop, search, rate, color, options, max_output_bytes, &trial, &n, &st, rate ? &r : NULL, &q, mp4, weights, weight_count, modes[i] | large_cu);
-      unsigned admissible = 1;
-      if (rc == -4)continue;
-      if (rc) {
-        free(best);
-        return rc;
-      }
-      if (!i) {
-        baseline_q = q;
-        have_baseline = 1;
-      }
-      if (have_baseline)for (k = 0; k < 3; k++)if (q.sse[k] > baseline_q.sse[k])admissible = 0;
-      if (admissible && (!best || n < best_n || (n == best_n &&
-                         q.sse[0] + q.sse[1] + q.sse[2] < best_q.sse[0] + best_q.sse[1] + best_q.sse[2]))) {
-        free(best);
-        best = trial;
-        best_n = n;
-        best_st = st;
-        best_q = q;
-        if (rate)best_rs = r;
-      } else free(trial);
-    }
-    if (!best)return -4;
-    *out = best;
-    *bytes = best_n;
-    if (stats) * stats = best_st;
-    if (rate && rs) * rs = best_rs;
-    if (quality) * quality = best_q;
-    return 0;
-  }
-}
-/* v1541 native NAL-HRD CBR. rate->target_bps must be a multiple of 64,
- * burst_bytes=0; max_au_bytes counts Annex B bytes or MP4 NAL bytes.
- * fps rational 1..240, components <= 1000000. One temporal sublayer,
- * one CPB, regular or reordered GOPs; lossy mode 0..7, 8/9 intra only.
- * No DU/HRD extraction.
- * The exact rational byte clock distributes fractional bytes across AUs.
- * A two-picture CPB and a one-picture-plus-byte initial delay avoid
- * underflow even on random access at subsequent IDR buffering periods.
- * rate_stats.target_bytes/coded_bytes/peak_au_bytes count the same;
- * stats.bytes and max_output_bytes count final serialized file bytes. */
-static inline int cats_hevc_encode_hrd_cbr_v1541(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options,
-    const cats_hevc_weight_frame_v1535 *weights, size_t weight_count, size_t max_output_bytes,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs, cats_hevc_quality_stats_v1502 *quality, unsigned mp4, unsigned mode)
-{
-  cats_hevc__hrd_v1541 h;
-  cats_hevc_stats st;
-  cats_hevc_rate_stats rr;
-  cats_hevc_quality_stats_v1502 q;
-  uint64_t total, step, rem, den, slot;
-  uint8_t *p = NULL;
-  size_t n = 0;
-  int rc;
-  unsigned level, tier;
-  if (out) * out = NULL;
-  if (bytes) * bytes = 0;
-  if (!out || !bytes || !cfg || !rate || !frames || !gop || mp4 > 1 || (mode & ~4294967280u) > 9 || ((mode & ~4294967280u) >= 8 && gop != 1) || cfg->lossless || rate->burst_bytes ||
-      !rate->target_bps || (rate->target_bps & 63u) || !cfg->fps_num || !cfg->fps_den || cfg->fps_num > 1000000u || cfg->fps_den > cfg->fps_num ||
-      (uint64_t)cfg->fps_num > (uint64_t)cfg->fps_den * 240u || !cats_hevc_search_valid(search) || (depth != 8 && depth != 10 && depth != 12) ||
-      (search & CATS_HEVC_SEARCH_TEMPORAL_LAYERS) || !cats_hevc_format_frame_samples(cfg->width, cfg->height, format) ||
-      !cats_hevc__rate_budget(cfg, rate, frames, &total, &step, &rem, &den))return -1;
-  slot = step + (rem != 0);
-  if (step < 128u || slot > UINT32_MAX - 64u || total > SIZE_MAX)return -4;
-  if ((rate->max_au_bytes && slot > rate->max_au_bytes) || (max_output_bytes && total > max_output_bytes))return -4;
-  if (!cats_hevc__choose_level_format_v1541((cfg->width + 7u) & ~7u, (cfg->height + 7u) & ~7u, cfg->fps_num, cfg->fps_den,
-      (size_t)slot + 64u, &level, &tier, depth, format, rate->target_bps, slot * 16u))return -3;
-  h.vbr = 0;
-  h.prefix_cap = NULL;
-  h.byte_stream = !mp4;
-  h.bps = rate->target_bps;
-  h.cpb_units = (uint32_t)slot;
-  h.level = level;
-  h.tier = tier;
-  h.max_output = max_output_bytes;
-  h.initial_delay = (uint32_t)(((uint64_t)90000u * cfg->fps_den + cfg->fps_num - 1u) / cfg->fps_num +
-                               (UINT64_C(720000) + h.bps - 1u) / h.bps);
-  rc = mp4 ? cats_hevc__encode_mp4_rate_color_v1541(yuv, samples, frames, cfg, &p, &n, &st, depth, gop, search, rate, &rr, format, color, options, quality ? &q : NULL, weights, weight_count, mode, &h) :
-       cats_hevc__encode_annexb_rate_color_v1541(yuv, samples, frames, cfg, &p, &n, &st, depth, gop, search, rate, &rr, format, color, options, quality ? &q : NULL, weights, weight_count, mode, &h);
-  if (rc)return rc;
-  if (max_output_bytes && n > max_output_bytes) {
-    free(p);
-    return -4;
-  }
-  *out = p;
-  *bytes = n;
-  if (stats) * stats = st;
-  if (rs) * rs = rr;
-  if (quality) * quality = q;
-  return 0;
-}
-/* v1542: NAL-HRD capped VBR. Separate average sequence budget and peak
- * transfer rate; CPB bytes must be positive/even (16-bit granularity).
- * No filler. burst_bytes allows average-budget prefix overshoot, clipped
- * to total target; unused bytes remain available to later frames. The
- * independently tracked CPB credit enforces each AU's arrival deadline.
- * Full CPB startup delay (rounded down to 90 kHz); BP resignal at IDR.
- * Same restrictions as CBR for temporal layers, lossy and rotation.
- * peak_bps is a multiple of 64 and >= rate->target_bps. max_au_bytes
- * and rate_stats count Annex B or MP4 NAL bytes, not the MP4 wrapper. */
-static inline int cats_hevc__encode_hrd_vbr_v1543(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options,
-    const cats_hevc_weight_frame_v1535 *weights, size_t weight_count, size_t max_output_bytes,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs, cats_hevc_quality_stats_v1502 *quality, unsigned mp4, unsigned mode,
-    uint32_t peak_bps, uint32_t cpb_bytes, const uint64_t *prefix_cap)
-{
-  cats_hevc__hrd_v1541 h;
-  cats_hevc_stats st;
-  cats_hevc_rate_stats rr;
-  cats_hevc_quality_stats_v1502 q;
-  uint64_t total, step, rem, den, full, limit;
-  uint8_t *p = NULL;
-  size_t n = 0;
-  int rc;
-  unsigned level, tier;
-  if (out) * out = NULL;
-  if (bytes) * bytes = 0;
-  if (!out || !bytes || !cfg || !rate || !frames || !gop || mp4 > 1 || (mode & ~4294967280u) > 9 || ((mode & ~4294967280u) >= 8 && gop != 1) || cfg->lossless ||
-      !rate->target_bps || !peak_bps || (peak_bps & 63u) || peak_bps < rate->target_bps || !cpb_bytes || (cpb_bytes & 1u) ||
-      !cfg->fps_num || !cfg->fps_den || cfg->fps_num > 1000000u || cfg->fps_den > cfg->fps_num ||
-      (uint64_t)cfg->fps_num > (uint64_t)cfg->fps_den * 240u || !cats_hevc_search_valid(search) || (depth != 8 && depth != 10 && depth != 12) ||
-      (search & CATS_HEVC_SEARCH_TEMPORAL_LAYERS) || !cats_hevc_format_frame_samples(cfg->width, cfg->height, format) ||
-      !cats_hevc__rate_budget(cfg, rate, frames, &total, &step, &rem, &den))return -1;
-  full = (uint64_t)cpb_bytes * 8u * 90000u / peak_bps;
-  if (!full || full > 0xffffffu)return -1;
-  if (!total || total > SIZE_MAX)return -4;
-  /* Select a level capable of all AUs allowed by the CPB and average
-   * cap, including the temporary start codes used for MP4 assembly. */
-  limit = cpb_bytes;
-  if (limit > total)limit = total;
-  if (rate->max_au_bytes && limit > rate->max_au_bytes)limit = rate->max_au_bytes;
-  limit += 64u;
-  {
-    uint64_t cap = cats_hevc__max_au_budget(cfg->fps_num, cfg->fps_den, depth, format);
-    if (limit > cap)limit = cap;
-  }
-  if (limit > SIZE_MAX || !cats_hevc__choose_level_format_v1541((cfg->width + 7u) & ~7u, (cfg->height + 7u) & ~7u, cfg->fps_num, cfg->fps_den,
-      (size_t)limit, &level, &tier, depth, format, peak_bps, (uint64_t)cpb_bytes * 8u))return -3;
-  h.vbr = 1;
-  h.prefix_cap = prefix_cap;
-  h.byte_stream = !mp4;
-  h.bps = peak_bps;
-  h.cpb_units = cpb_bytes / 2u;
-  h.level = level;
-  h.tier = tier;
-  h.max_output = max_output_bytes;
-  h.initial_delay = (uint32_t)full;
-  rc = mp4 ? cats_hevc__encode_mp4_rate_color_v1541(yuv, samples, frames, cfg, &p, &n, &st, depth, gop, search, rate, &rr, format, color, options, quality ? &q : NULL, weights, weight_count, mode, &h) :
-       cats_hevc__encode_annexb_rate_color_v1541(yuv, samples, frames, cfg, &p, &n, &st, depth, gop, search, rate, &rr, format, color, options, quality ? &q : NULL, weights, weight_count, mode, &h);
-  if (rc)return rc;
-  if (max_output_bytes && n > max_output_bytes) {
-    free(p);
-    return -4;
-  }
-  *out = p;
-  *bytes = n;
-  if (stats) * stats = st;
-  if (rs) * rs = rr;
-  if (quality) * quality = q;
-  return 0;
-}
-
-
-/* Legacy VBR entry point, with no lookahead ceiling. */
-static inline int cats_hevc_encode_hrd_vbr_v1542(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options,
-    const cats_hevc_weight_frame_v1535 *weights, size_t weight_count, size_t max_output_bytes,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs, cats_hevc_quality_stats_v1502 *quality, unsigned mp4, unsigned mode,
-    uint32_t peak_bps, uint32_t cpb_bytes)
-{
-  return cats_hevc__encode_hrd_vbr_v1543(yuv, samples, frames, cfg, format, depth, gop, search, rate, color, options, weights, weight_count, max_output_bytes, out, bytes, stats, rs, quality, mp4, mode, peak_bps, cpb_bytes, NULL);
-}
 
 /* v1543: fixed-QP pilot followed by actual HRD encodes with decode-order
  * weighted prefix budgets. All legacy average, burst, peak, CPB and AU
@@ -9864,2143 +9234,18 @@ static inline int cats_hevc_encode_hrd_vbr_v1542(const void *yuv, size_t samples
  * temper measured picture complexity; final exact byte budget is shared
  * via quotient/remainder arithmetic, not floating point. */
 enum { CATS_HEVC_LOOKAHEAD_BALANCED = 1, CATS_HEVC_LOOKAHEAD_COMPLEXITY = 2, CATS_HEVC_LOOKAHEAD_AUTO = 3 };
-typedef struct {
-  unsigned pilot_qp, selected_policy, successful_mask; /* bit 0 baseline, bits 1/2 planned */
-  uint64_t pilot_bytes;
-  size_t pilot_frames;
-} cats_hevc_lookahead_stats_v1543;
-static inline unsigned cats_hevc__lookahead_weight_v1543(size_t n, size_t maximum, unsigned policy)
-{
-  /* Normalize without multiplying a potentially huge size_t. Actual
-   * encoder AU limit is far smaller; rounding is conservative. */
-  uint64_t a = n, b = maximum;
-  while (b > UINT64_MAX / 1024u) {
-    a >>= 1;
-    b >>= 1;
-  }
-  return (policy == 1 ? 256u : 64u) + (unsigned)(a * (policy == 1 ? 768u : 960u) / b);
-}
-static inline int cats_hevc__lookahead_caps_v1543(const size_t *sizes, size_t frames, uint64_t total, unsigned policy, uint64_t *caps)
-{
-  size_t i, maximum = 0;
-  uint64_t sum = 0, rem = 0, prefix = 0, whole, part;
-  if (!sizes || !caps || !frames || frames > UINT32_MAX || !total || (policy != 1 && policy != 2))return 0;
-  for (i = 0; i < frames; i++)if (sizes[i] > maximum)maximum = sizes[i];
-  if (!maximum)return 0;
-  for (i = 0; i < frames; i++)sum += cats_hevc__lookahead_weight_v1543(sizes[i], maximum, policy);
-  whole = total / sum;
-  part = total % sum;
-  /* sum <= 1024 * UINT32_MAX, so remainder times weight + carry
-   * fits uint64_t. Prefix never exceeds total. */
-  for (i = 0; i < frames; i++) {
-    unsigned w = cats_hevc__lookahead_weight_v1543(sizes[i], maximum, policy);
-    uint64_t fraction = part * w + rem;
-    prefix += whole * w + fraction / sum;
-    rem = fraction % sum;
-    caps[i] = prefix;
-  }
-  return prefix == total && rem == 0;
-}
-/* Full-clip native lookahead: policy 1 or 2 forces the respective plan;
- * policy 3 compares baseline and both plans, returning a successful
- * candidate with no higher SSE in any plane than baseline if available.
- * Prefer lower total SSE, then smaller serialized size. When baseline
- * fails with -4, the successful plans compete without baseline constraint.
- * Allocation/invalid errors propagate; no statistics or partial output
- * are published on failure. Rate stats describe the selected stream only. */
-static inline int cats_hevc_encode_hrd_vbr_lookahead_v1543(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_rate_config *rate,
-    const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options,
-    const cats_hevc_weight_frame_v1535 *weights, size_t weight_count, size_t max_output_bytes,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_rate_stats *rs, cats_hevc_quality_stats_v1502 *quality, unsigned mp4, unsigned mode,
-    uint32_t peak_bps, uint32_t cpb_bytes, unsigned policy, cats_hevc_lookahead_stats_v1543 *lookahead)
-{
-  cats_hevc_lookahead_stats_v1543 ls = {0, 0, 0, 0, 0};
-  cats_hevc_quality_stats_v1502 bq, baseq, q;
-  cats_hevc_stats bst, st;
-  cats_hevc_rate_stats brs, rr;
-  cats_hevc_config pilot;
-  uint8_t *best = NULL,*trial = NULL;
-  size_t best_n = 0, n = 0, fs,*sizes = NULL;
-  uint64_t *caps = NULL, total, step, rem, den;
-  unsigned k, p, first, last;
-  int rc, have_base = 0;
-  if (out) * out = NULL;
-  if (bytes) * bytes = 0;
-  if (!out || !bytes || !cfg || !rate || !yuv || !frames || !gop || policy < 1 || policy > 3 || mp4 > 1 || (mode & ~4294967280u) > 9 || ((mode & ~4294967280u) >= 8 && gop != 1) || cfg->lossless || cfg->qp > 51 ||
-      !rate->target_bps || !peak_bps || (peak_bps & 63u) || peak_bps < rate->target_bps || !cpb_bytes || (cpb_bytes & 1u) ||
-      !cfg->fps_num || !cfg->fps_den || cfg->fps_num > 1000000u || cfg->fps_den > cfg->fps_num || (uint64_t)cfg->fps_num > (uint64_t)cfg->fps_den * 240u ||
-      !cats_hevc_search_valid(search) || (search & CATS_HEVC_SEARCH_TEMPORAL_LAYERS) || (depth != 8 && depth != 10 && depth != 12) ||
-      !cats_hevc_color_valid(color, format) || !cats_hevc__qp_options_valid_v1502(options, frames, format, 0, 1) ||
-      !(fs = cats_hevc_format_frame_samples(cfg->width, cfg->height, format)) || frames > SIZE_MAX / fs || samples != frames * fs ||
-      frames > SIZE_MAX / sizeof(*sizes) || frames > SIZE_MAX / sizeof(*caps) ||
-      samples > UINT64_MAX / ((UINT64_C(1) << depth) -1) / ((UINT64_C(1) << depth) -1) ||
-      !cats_hevc__rate_budget(cfg, rate, frames, &total, &step, &rem, &den))return -1;
-  if (!total || total > SIZE_MAX)return -4;
-  {
-    uint64_t delay = (uint64_t)cpb_bytes * 8u * 90000u / peak_bps;
-    if (!delay || delay > 0xffffffu)return -1;
-  }
-  /* Baseline before pilot: even if the pilot exceeds the supported level,
-   * an already successful baseline remains usable in AUTO mode. */
-  if (policy == 3) {
-    rc = cats_hevc__encode_hrd_vbr_v1543(yuv, samples, frames, cfg, format, depth, gop, search, rate, color, options, weights, weight_count, max_output_bytes, &best, &best_n, &bst, &brs, &bq, mp4, mode, peak_bps, cpb_bytes, NULL);
-    if (rc && rc != -4)return rc;
-    if (!rc) {
-      have_base = 1;
-      baseq = bq;
-      ls.successful_mask = 1;
-    }
-  }
-  sizes = (size_t*)malloc(frames * sizeof(*sizes));
-  caps = (uint64_t*)malloc(frames * sizeof(*caps));
-  if (!sizes || !caps) {
-    rc = -2;
-    goto done;
-  }
-  pilot = *cfg;
-  if (pilot.qp < rate->min_qp)pilot.qp = rate->min_qp;
-  if (pilot.qp > rate->max_qp)pilot.qp = rate->max_qp;
-  rc = cats_hevc__encode_annexb_color_once_v1543(yuv, samples, frames, &pilot, &trial, &n, NULL, depth, gop, search, NULL, NULL, NULL, format, color, options, NULL, weights, weight_count, mode, NULL, sizes);
-  if (rc == -3 && pilot.qp != rate->max_qp) {
-    pilot.qp = rate->max_qp;
-    rc = cats_hevc__encode_annexb_color_once_v1543(yuv, samples, frames, &pilot, &trial, &n, NULL, depth, gop, search, NULL, NULL, NULL, format, color, options, NULL, weights, weight_count, mode, NULL, sizes);
-  }
-  if (rc) {
-    if (rc == -3 && have_base)goto publish;
-    goto done;
-  }
-  ls.pilot_bytes = n;
-  ls.pilot_frames = frames;
-  ls.pilot_qp = pilot.qp;
-  free(trial);
-  trial = NULL;
-  first = policy == 3 ? 1u : policy;
-  last = policy == 3 ? 2u : policy;
-  for (p = first; p <= last; p++) {
-    unsigned admissible = 1;
-    if (!cats_hevc__lookahead_caps_v1543(sizes, frames, total, p, caps)) {
-      rc = -1;
-      goto done;
-    }
-    rc = cats_hevc__encode_hrd_vbr_v1543(yuv, samples, frames, cfg, format, depth, gop, search, rate, color, options, weights, weight_count, max_output_bytes, &trial, &n, &st, &rr, &q, mp4, mode, peak_bps, cpb_bytes, caps);
-    if (rc == -4)continue;
-    if (rc)goto done;
-    ls.successful_mask |= 1u << p;
-    if (have_base)for (k = 0; k < 3; k++)if (q.sse[k] > baseq.sse[k])admissible = 0;
-    if (admissible && (!best || q.sse[0] + q.sse[1] + q.sse[2] < bq.sse[0] + bq.sse[1] + bq.sse[2] ||
-                       (q.sse[0] + q.sse[1] + q.sse[2] == bq.sse[0] + bq.sse[1] + bq.sse[2] && n < best_n))) {
-      free(best);
-      best = trial;
-      trial = NULL;
-      best_n = n;
-      bst = st;
-      brs = rr;
-      bq = q;
-      ls.selected_policy = p;
-    }
-    free(trial);
-    trial = NULL;
-  }
-  if (!best) {
-    rc = -4;
-    goto done;
-  }
-publish:
-  *out = best;
-  *bytes = best_n;
-  best = NULL;
-  if (stats) * stats = bst;
-  if (rs) * rs = brs;
-  if (quality) * quality = bq;
-  if (lookahead) * lookahead = ls;
-  rc = 0;
-done:
-  free(trial);
-  free(best);
-  free(sizes);
-  free(caps);
-  return rc;
-}
 
-/* v1572: measured finite-clip, closed-loop QP portfolio. This is NOT HRD.
- * Every candidate is an ordinary native HEVC bitstream; reordering,
- * reference reconstruction, weights, filters and chroma offsets are retained.
- * All constraints apply to actual serialized bytes, not estimates. */
-typedef struct {
-  size_t max_output_bytes, max_au_bytes; /* required output cap; optional AU cap in Annex B bytes */
-  unsigned min_qp, max_qp, trial_limit; /* inclusive QP bounds; 0 trials = 32, otherwise 3..256 (mode 10: 8..256) */
-  const uint8_t *importance; /* optional display-order weights 1..255 */
-  size_t importance_count;
-} cats_hevc_measured_config_v1572;
-typedef struct {
-  unsigned trials, feasible_trials, variable_qp, selected_mode;
-  size_t peak_annexb_au_bytes, initial_bytes;
-  uint64_t weighted_sse, initial_weighted_sse;
-  unsigned initial_feasible;
-} cats_hevc_measured_stats_v1572;
-/* Exact complete-file bytes for a rational constant frame rate. */
-static inline int cats_hevc_measured_bitrate_bytes_v1572(uint32_t bps, unsigned fps_num, unsigned fps_den, size_t frames, size_t *bytes)
-{
-  cats_hevc_config c;
-  cats_hevc_rate_config r;
-  uint64_t total, step, rem, den;
-  if (!bytes || !fps_num || !fps_den || !frames)return 0;
-  memset(&c, 0, sizeof(c));
-  memset(&r, 0, sizeof(r));
-  c.fps_num = fps_num;
-  c.fps_den = fps_den;
-  r.target_bps = bps;
-  r.max_qp = 51;
-  if (!cats_hevc__rate_budget(&c, &r, frames, &total, &step, &rem, &den) || !total || total > SIZE_MAX)return 0;
-  *bytes = (size_t)total;
-  return 1;
-}
-typedef struct {
-  const void *yuv;
-  size_t samples, frames;
-  const cats_hevc_config *cfg;
-  unsigned format, depth, gop, search, mp4, mode, limit;
-  const cats_hevc_color_config *color;
-  const cats_hevc_weight_frame_v1535 *weights;
-  size_t weight_count;
-  const cats_hevc_measured_config_v1572 *control;
-  cats_hevc_qp_options_v1502 opts;
-  cats_hevc_frame_qp_v1502 *plan,*best_plan;
-  cats_hevc_frame_measure_v1572 *trace,*best_trace;
-  uint8_t *best;
-  size_t best_bytes;
-  cats_hevc_stats best_stats;
-  cats_hevc_quality_stats_v1502 best_quality;
-  cats_hevc_measured_stats_v1572 report;
-} cats_hevc__measured_search_v1572;
-static inline uint64_t cats_hevc__measured_error_v1572(const cats_hevc__measured_search_v1572 *s, const cats_hevc_frame_measure_v1572 *m, size_t i)
-{
-  return (m[i].sse[0] + m[i].sse[1] + m[i].sse[2]) * (s->control->importance ? s->control->importance[i] : 1u);
-}
-/* 1 fitting candidate, 0 infeasible, negative invalid/allocation error.
- * The first measured candidate is retained as a diagnostic even if it misses
- * the output cap. A level overflow is treated as an infeasible candidate. */
-static inline int cats_hevc__measured_try_v1572(cats_hevc__measured_search_v1572 *s)
-{
-  uint8_t *data = NULL;
-  size_t n = 0, i, peak = 0;
-  uint64_t error = 0, sum[3] = {0, 0, 0};
-  unsigned k, fit;
-  cats_hevc_stats st;
-  cats_hevc_quality_stats_v1502 quality;
-  int rc;
-  if (s->report.trials >= s->limit)return 0;
-  ++s->report.trials;
-  rc = s->mp4 ? cats_hevc__encode_mp4_rate_color_v1572(s->yuv, s->samples, s->frames, s->cfg, &data, &n, &st, s->depth, s->gop, s->search, NULL, NULL, s->format, s->color, &s->opts, &quality, s->weights, s->weight_count, s->mode, NULL, s->trace) :
-       cats_hevc__encode_annexb_color_once_v1572(s->yuv, s->samples, s->frames, s->cfg, &data, &n, &st, s->depth, s->gop, s->search, NULL, NULL, NULL, s->format, s->color, &s->opts, &quality, s->weights, s->weight_count, s->mode, NULL, NULL, s->trace);
-  if (rc) {
-    free(data);
-    return rc == -3 || rc == -4 ? 0 : rc;
-  }
-  for (i = 0; i < s->frames; i++) {
-    if (s->trace[i].annexb_au_bytes > peak)peak = s->trace[i].annexb_au_bytes;
-    error += cats_hevc__measured_error_v1572(s, s->trace, i);
-    for (k = 0; k < 3; k++)sum[k] += s->trace[i].sse[k];
-  }
-  /* Verify display-order per-picture accounting against full-clip quality. */
-  for (k = 0; k < 3; k++)if (sum[k] != quality.sse[k]) {
-      free(data);
-      return -2;
-    }
-  fit = n <= s->control->max_output_bytes && (!s->control->max_au_bytes || peak <= s->control->max_au_bytes);
-  if (s->report.trials == 1) {
-    s->report.initial_bytes = n;
-    s->report.initial_weighted_sse = error;
-    s->report.initial_feasible = fit;
-  }
-  if (fit) {
-    ++s->report.feasible_trials;
-    if (!s->best || error < s->report.weighted_sse || (error == s->report.weighted_sse && n < s->best_bytes)) {
-      free(s->best);
-      s->best = data;
-      data = NULL;
-      s->best_bytes = n;
-      s->best_stats = st;
-      s->best_quality = quality;
-      s->report.weighted_sse = error;
-      s->report.peak_annexb_au_bytes = peak;
-      s->report.selected_mode = s->mode;
-      memcpy(s->best_plan, s->plan, s->frames * sizeof(*s->plan));
-      memcpy(s->best_trace, s->trace, s->frames * sizeof(*s->trace));
-    }
-  }
-  free(data);
-  return (int)fit;
-}
-static inline void cats_hevc__measured_uniform_v1572(cats_hevc__measured_search_v1572 *s, unsigned qp)
-{
-  size_t i;
-  for (i = 0; i < s->frames; i++)s->plan[i].qp = qp;
-}
-/* Full clip cap includes MP4 headers/sample tables when mp4=1. max_au
- * independently caps Annex B AU bytes in both containers. options->schedule
- * can seed QP and supplies chroma deltas, which are held fixed in all trials.
- * Optional selected_plan/selected_measure each have 'frames' entries.
- * On failure *out=NULL,*bytes=0; all other caller outputs are untouched.
- * Mode 10 additionally compares sequence-wide RExt entropy modes 3/5/6/7
- * (8/9 also for all-intra), within the same complete-encode trial budget.
- * Bounded heuristic, not an exhaustive feasibility proof or HRD signal. */
-static inline int cats_hevc_encode_measured_v1572(const void *yuv, size_t samples, size_t frames, const cats_hevc_config *cfg,
-    unsigned format, unsigned depth, unsigned gop, unsigned search, const cats_hevc_color_config *color, const cats_hevc_qp_options_v1502 *options,
-    const cats_hevc_weight_frame_v1535 *weights, size_t weight_count, const cats_hevc_measured_config_v1572 *control, unsigned mp4, unsigned mode,
-    uint8_t **out, size_t *bytes, cats_hevc_stats *stats, cats_hevc_quality_stats_v1502 *quality, cats_hevc_measured_stats_v1572 *measured,
-    cats_hevc_frame_qp_v1502 *selected_plan, cats_hevc_frame_measure_v1572 *selected_measure)
-{
-  cats_hevc__measured_search_v1572 s;
-  size_t i, fs;
-  unsigned lo, hi, initial, uniform = 1, step, pass, total_limit, seen_q[52] = {0};
-  int rc;
-  uint8_t *visited = NULL;
-  unsigned large_cu = mode & 4294967280u;
-  mode &= ~4294967280u;
-  if (out) * out = NULL;
-  if (bytes) * bytes = 0;
-  if (!out || !bytes || !cfg || !control || !yuv || !frames || !gop || mp4 > 1 || mode > 10 || ((mode == 8 || mode == 9) && gop != 1) || cfg->lossless || cfg->qp > 51 ||
-      !cfg->fps_num || !cfg->fps_den || (uint64_t)cfg->fps_num > (uint64_t)cfg->fps_den * 240u ||
-      (depth != 8 && depth != 10 && depth != 12) || !cats_hevc_search_valid(search) || !cats_hevc_color_valid(color, format) ||
-      !control->max_output_bytes || control->min_qp > control->max_qp || control->max_qp > 51 ||
-      (control->trial_limit && (control->trial_limit < (mode == 10 ? 8u : 3u) || control->trial_limit > 256)) ||
-      (control->importance ? control->importance_count != frames : control->importance_count != 0) ||
-      !cats_hevc__qp_options_valid_v1502(options, frames, format, 0, 0) ||
-      !(fs = cats_hevc_format_frame_samples(cfg->width, cfg->height, format)) || frames > UINT32_MAX || frames > SIZE_MAX / fs || samples != frames * fs ||
-      frames > SIZE_MAX / sizeof(cats_hevc_frame_qp_v1502) || frames > SIZE_MAX / sizeof(cats_hevc_frame_measure_v1572) ||
-      samples > UINT64_MAX / ((UINT64_C(1) << depth) -1) / ((UINT64_C(1) << depth) -1) / (control->importance ? 255u : 1u))return -1;
-  if (control->importance)for (i = 0; i < frames; i++)if (!control->importance[i])return -1;
-  memset(&s, 0, sizeof(s));
-  s.yuv = yuv;
-  s.samples = samples;
-  s.frames = frames;
-  s.cfg = cfg;
-  s.format = format;
-  s.depth = depth;
-  s.gop = gop;
-  s.search = search;
-  s.mp4 = mp4;
-  s.mode = (mode == 10 ? 3u : mode) | large_cu;
-  s.color = color;
-  s.weights = weights;
-  s.weight_count = weight_count;
-  s.control = control;
-  total_limit = control->trial_limit ? control->trial_limit : 32u;
-  s.limit = total_limit;
-  /* Reserve a trial for each additional legal entropy mode, even if the
-   * initial uniform-QP proposal misses the cap. */
-  if (mode == 10)s.limit -= gop == 1 ? 5u : 3u;
-  if (options)s.opts = *options;
-  s.plan = (cats_hevc_frame_qp_v1502*)malloc(frames * sizeof(*s.plan));
-  s.best_plan = (cats_hevc_frame_qp_v1502*)malloc(frames * sizeof(*s.plan));
-  s.trace = (cats_hevc_frame_measure_v1572*)malloc(frames * sizeof(*s.trace));
-  s.best_trace = (cats_hevc_frame_measure_v1572*)malloc(frames * sizeof(*s.trace));
-  visited = (uint8_t*)malloc(frames);
-  if (!s.plan || !s.best_plan || !s.trace || !s.best_trace || !visited) {
-    rc = -2;
-    goto done;
-  }
-  lo = control->min_qp;
-  hi = control->max_qp;
-  initial = cfg->qp < lo ? lo : cfg->qp > hi ? hi : cfg->qp;
-  for (i = 0; i < frames; i++) {
-    unsigned q = options && options->schedule ? options->schedule[i].qp : initial;
-    s.plan[i].qp = q < lo ? lo : q > hi ? hi : q;
-    s.plan[i].cb_delta = options && options->schedule ? options->schedule[i].cb_delta : 0;
-    s.plan[i].cr_delta = options && options->schedule ? options->schedule[i].cr_delta : 0;
-    if (s.plan[i].qp != s.plan[0].qp)uniform = 0;
-  }
-  s.opts.schedule = s.plan;
-  s.opts.schedule_count = frames;
-  rc = cats_hevc__measured_try_v1572(&s);
-  if (rc < 0)goto done;
-  if (uniform)seen_q[s.plan[0].qp] = rc ? 2u : 1u;
-  /* Always attempt both configured endpoints (unless already measured). */
-  if (!seen_q[control->max_qp]) {
-    cats_hevc__measured_uniform_v1572(&s, control->max_qp);
-    rc = cats_hevc__measured_try_v1572(&s);
-    if (rc < 0)goto done;
-    seen_q[control->max_qp] = rc ? 2u : 1u;
-  }
-  if (!seen_q[lo]) {
-    cats_hevc__measured_uniform_v1572(&s, lo);
-    rc = cats_hevc__measured_try_v1572(&s);
-    if (rc < 0)goto done;
-    seen_q[lo] = rc ? 2u : 1u;
-  }
-  /* Uniform search is a proposal only: HEVC size is not strictly monotonic.
-   * Use previously measured endpoints/seed rather than stopping on a duplicate. */
-  for (hi = lo; hi <= control->max_qp && seen_q[hi] != 2u; hi++) {}
-  if (hi <= control->max_qp) {
-    for (i = lo; i < hi; i++)if (seen_q[i] == 1u)lo = (unsigned)i;
-    for (pass = 0; pass < 6 && hi > lo + 1 && s.report.trials < s.limit; pass++) {
-      unsigned q = lo + (hi - lo) / 2;
-      cats_hevc__measured_uniform_v1572(&s, q);
-      rc = cats_hevc__measured_try_v1572(&s);
-      if (rc < 0)goto done;
-      seen_q[q] = rc ? 2u : 1u;
-      if (rc)hi = q;
-      else lo = q;
-    }
-  }
-  if (!s.best) { /* nonmonotonic fallback: sample remaining uniform QPs */
-    for (i = control->max_qp + 1u; i > control->min_qp && s.report.trials < s.limit; i--) {
-      unsigned q = (unsigned)i - 1u;
-      if (seen_q[q])continue;
-      cats_hevc__measured_uniform_v1572(&s, q);
-      rc = cats_hevc__measured_try_v1572(&s);
-      if (rc < 0)goto done;
-      if (s.best)break;
-    }
-  }
-  s.limit = total_limit;
-  if (mode == 10) {
-    static const unsigned modes[5] = {5, 6, 7, 8, 9};
-    unsigned nm = gop == 1 ? 5u : 3u;
-    for (pass = 0; pass < nm && s.report.trials < s.limit; pass++) {
-      if (s.best)memcpy(s.plan, s.best_plan, frames * sizeof(*s.plan));
-      else cats_hevc__measured_uniform_v1572(&s, control->max_qp);
-      s.mode = modes[pass] | large_cu;
-      rc = cats_hevc__measured_try_v1572(&s);
-      if (rc < 0)goto done;
-    }
-  }
-  if (!s.best) {
-    rc = -4;
-    goto done;
-  }
-  s.mode = s.report.selected_mode;
-  /* Prioritize high weighted error pictures. Try lowering their QP, then
-   * exchange bits with a low-error picture if the direct move cannot fit.
-   * Re-encode the ENTIRE clip for every move, including reference effects. */
-  for (pass = 0; pass < 5 && s.report.trials < s.limit; pass++) {
-    uint64_t before_pass = s.report.weighted_sse;
-    size_t before_bytes = s.best_bytes;
-    step = pass ? 1u : 3u;
-    memset(visited, 0, frames);
-    for (i = 0; i < frames && s.report.trials < s.limit; i++) {
-      size_t j, focus = frames, donor = frames, prior_bytes = s.best_bytes;
-      uint64_t high = 0, low = UINT64_MAX, prior_error = s.report.weighted_sse;
-      for (j = 0; j < frames; j++)if (!visited[j] && s.best_plan[j].qp > control->min_qp) {
-          uint64_t e = cats_hevc__measured_error_v1572(&s, s.best_trace, j);
-          if (focus == frames || e > high) {
-            focus = j;
-            high = e;
-          }
-        }
-      if (focus == frames)break;
-      visited[focus] = 1;
-      memcpy(s.plan, s.best_plan, frames * sizeof(*s.plan));
-      s.plan[focus].qp = s.plan[focus].qp - control->min_qp > step ? s.plan[focus].qp - step : control->min_qp;
-      rc = cats_hevc__measured_try_v1572(&s);
-      if (rc < 0)goto done;
-      if (s.report.weighted_sse != prior_error || s.best_bytes != prior_bytes || s.report.trials >= s.limit)continue;
-      for (j = 0; j < frames; j++)if (j != focus && s.best_plan[j].qp < control->max_qp) {
-          uint64_t e = cats_hevc__measured_error_v1572(&s, s.best_trace, j) / (s.best_trace[j].annexb_au_bytes ? s.best_trace[j].annexb_au_bytes : 1u);
-          if (donor == frames || e < low || (e == low && s.best_trace[j].annexb_au_bytes > s.best_trace[donor].annexb_au_bytes)) {
-            donor = j;
-            low = e;
-          }
-        }
-      if (donor == frames)continue;
-      s.plan[donor].qp = control->max_qp - s.plan[donor].qp > step ? s.plan[donor].qp + step : control->max_qp;
-      rc = cats_hevc__measured_try_v1572(&s);
-      if (rc < 0)goto done;
-    }
-    if (pass && before_pass == s.report.weighted_sse && before_bytes == s.best_bytes)break;
-  }
-  if (mode == 10) {
-    static const unsigned modes[6] = {3, 5, 6, 7, 8, 9};
-    unsigned nm = gop == 1 ? 6u : 4u;
-    for (pass = 0; pass < nm && s.report.trials < s.limit; pass++) {
-      if ((modes[pass] | large_cu) == s.report.selected_mode)continue;
-      memcpy(s.plan, s.best_plan, frames * sizeof(*s.plan));
-      s.mode = modes[pass] | large_cu;
-      rc = cats_hevc__measured_try_v1572(&s);
-      if (rc < 0)goto done;
-    }
-  }
-  for (i = 1; i < frames; i++)if (s.best_plan[i].qp != s.best_plan[0].qp)s.report.variable_qp = 1;
-  *out = s.best;
-  *bytes = s.best_bytes;
-  s.best = NULL;
-  if (stats) * stats = s.best_stats;
-  if (quality) * quality = s.best_quality;
-  if (measured) * measured = s.report;
-  if (selected_plan)memcpy(selected_plan, s.best_plan, frames * sizeof(*s.best_plan));
-  if (selected_measure)memcpy(selected_measure, s.best_trace, frames * sizeof(*s.best_trace));
-  rc = 0;
-done:
-  free(s.best);
-  free(s.plan);
-  free(s.best_plan);
-  free(s.trace);
-  free(s.best_trace);
-  free(visited);
-  return rc;
-}
 
 /* v1643: bounded closed-GOP native Annex B encoder (MPL-2.0).
  * Independent IDR groups retain the full native I/P/B coding tools within
  * each group. No references cross group boundaries. This is not NAL HRD. */
 #define CATS_HEVC_STREAM_MAX_GOP_V1643 64u
 #define CATS_HEVC_STREAM_MAX_INPUT_V1643 (256u*1024u*1024u)
-typedef struct {
-  unsigned max_qp, qp_step; /* inclusive limit; 1..51 step, last trial is max_qp */
-  uint32_t target_bps; /* 0 disables rational GOP byte clock */
-  size_t max_group_bytes, max_au_bytes, credit_bytes; /* 0 disables each */
-} cats_hevc_stream_control_v1643;
-typedef struct {
-  cats_hevc_config codec;
-  unsigned format, depth, gop, search, mode; /* mode: existing native RExt/CU flags */
-  unsigned color_present;
-  cats_hevc_color_config color;
-  cats_hevc_stream_control_v1643 control;
-} cats_hevc_stream_config_v1643;
-/* v1780: GOP-local chroma QP offsets, independent Cb/Cr. */
-typedef struct {
-  int cb, cr;
-} cats_hevc_chroma_delta_v1780;
+
+
 #define CATS_HEVC_CHROMA_CANDIDATES_V1780 11u
 #define CATS_HEVC_CHROMA_MASK_V1780 1023u
-typedef struct {
-  cats_hevc_stream_config_v1643 config;
-  uint8_t *input;
-  size_t frame_samples, frame_bytes, pending;
-  uint64_t frames, groups, bytes, rate_granted, fraction, credit;
-  unsigned finished;
-  unsigned adaptive_min_qp, adaptive_trial_limit, adaptive_use_budget; /* v1724; zero limit disables */
-  unsigned avoid_mono12_pcm_v1764; /* opt-in old-decoder compatible exact coding */
-  int chroma_cb_v1780, chroma_cr_v1780;
-  unsigned chroma_mask_v1780, chroma_pattern_v1780;
-  cats_hevc_chroma_delta_v1780 chroma_delta_v1780[CATS_HEVC_STREAM_MAX_GOP_V1643];
-} cats_hevc_stream_v1643;
-typedef struct {
-  uint64_t first_frame, total_frames, group_index, total_bytes, rate_granted, credit;
-  size_t frames, bytes, peak_au_bytes;
-  uint64_t byte_cap; /* UINT64_MAX means unlimited */
-  unsigned trials, qp, final_packet;
-  cats_hevc_stats coding;
-  cats_hevc_quality_stats_v1502 quality;
-  cats_hevc_frame_measure_v1572 measure[CATS_HEVC_STREAM_MAX_GOP_V1643];
-  size_t adaptive_baseline_bytes;
-  uint64_t adaptive_baseline_sse, adaptive_byte_cap;
-  unsigned adaptive_trials, adaptive_accepted;
-  /* At selected uniform luma QP, BEFORE optional v1724 refinement.
-   * bit 0 is baseline, bits 1..10 correspond to candidate offsets. */
-  int chroma_cb_v1780, chroma_cr_v1780;
-  unsigned chroma_selected_v1780, chroma_evaluated_v1780, chroma_eligible_v1780, chroma_failed_v1780;
-  size_t chroma_bytes_v1780[CATS_HEVC_CHROMA_CANDIDATES_V1780];
-  uint64_t chroma_sse_v1780[CATS_HEVC_CHROMA_CANDIDATES_V1780];
-} cats_hevc_stream_packet_v1643;
-static inline int cats_hevc__stream_control_valid_v1643(const cats_hevc_config *c, const cats_hevc_stream_control_v1643 *r)
-{
-  return r && r->max_qp >= c->qp && r->max_qp <= 51 && r->qp_step >= 1 && r->qp_step <= 51 &&
-         (!c->lossless || r->max_qp == c->qp) && (!r->credit_bytes || r->target_bps);
-}
-/* Init only a fresh/destroyed object; output state unchanged on failure.
- * Heap storage is owned by state; do not shallow-copy it. Destroy after use. */
-static inline int cats_hevc_stream_init_v1643(cats_hevc_stream_v1643 *s, const cats_hevc_stream_config_v1643 *c)
-{
-  cats_hevc_stream_v1643 t;
-  size_t fs, b;
-  if (!s || !c || !c->gop || c->gop > CATS_HEVC_STREAM_MAX_GOP_V1643 || c->codec.qp > 51 || c->codec.lossless > 1 ||
-      !c->codec.fps_num || !c->codec.fps_den || c->codec.fps_den > 1000000u || c->codec.fps_num > 240000000u ||
-      (uint64_t)c->codec.fps_num > (uint64_t)c->codec.fps_den * 240u ||
-      (c->depth != 8 && c->depth != 10 && c->depth != 12) || !cats_hevc_search_valid(c->search) ||
-      ((c->search & CATS_HEVC_SEARCH_LOW_DELAY_B) && c->gop < 3) ||
-      (c->mode & 15u) > 9u || ((c->mode & 15u) >= 8u && c->codec.lossless) ||
-      ((c->mode & CATS_HEVC_MODE_LOSSLESS_RECT_V1596) && !c->codec.lossless) ||
-      c->color_present > 1 || !cats_hevc_color_valid(c->color_present ? &c->color : NULL, c->format) ||
-      !cats_hevc__stream_control_valid_v1643(&c->codec, &c->control))return -1;
-  fs = cats_hevc_format_frame_samples(c->codec.width, c->codec.height, c->format);
-  if (!fs || fs > SIZE_MAX / (c->depth == 8 ? 1u : 2u))return -1;
-  b = fs * (c->depth == 8 ? 1u : 2u);
-  if (b > CATS_HEVC_STREAM_MAX_INPUT_V1643 / c->gop)return -1;
-  memset(&t, 0, sizeof(t));
-  t.config = *c;
-  t.frame_samples = fs;
-  t.frame_bytes = b;
-  t.input = (uint8_t*)malloc(b * c->gop);
-  if (!t.input)return -2;
-  *s = t;
-  return 0;
-}
-static inline void cats_hevc_stream_destroy_v1643(cats_hevc_stream_v1643 *s)
-{
-  if (s) {
-    free(s->input);
-    memset(s, 0, sizeof(*s));
-  }
-}
-/* New policy applies to the next emitted group, including buffered frames.
- * When switching between rate-controlled and unlimited, reset credit and
- * fractional clock. Changing a nonzero rate keeps the fractional remainder. */
-static inline int cats_hevc_stream_set_control_v1643(cats_hevc_stream_v1643 *s, const cats_hevc_stream_control_v1643 *c)
-{
-  if (!s || !s->input || s->finished || !cats_hevc__stream_control_valid_v1643(&s->config.codec, c))return -1;
-  if (!c->target_bps || !s->config.control.target_bps) {
-    s->fraction = 0;
-    s->credit = 0;
-  }
-  if (s->credit > c->credit_bytes)s->credit = c->credit_bytes;
-  s->config.control = *c;
-  return 0;
-}
-/* v1780: set the requested PPS offsets and optional display-order GOP
- * pattern (exactly gop entries, copied; short groups use its prefix).
- * Changes apply to all pending pictures of the next emitted group. A scene
- * cut starts a fresh pattern. 0 mask disables measured selection. Bit i of
- * mask enables candidate i+1 from the table below. Offsets, deltas and their
- * sums must each be in [-12,12]. Nonzero controls require lossy color input.
- * No new allocation; failed calls preserve state. Recompile state users. */
-static inline int cats_hevc__chroma_pair_valid_v1780(int cb, int cr,
-    const cats_hevc_chroma_delta_v1780 *pattern, size_t count)
-{
-  size_t i;
-  if (cb < -12 || cb > 12 || cr < -12 || cr > 12)return 0;
-  if (!pattern)return !count;
-  for (i = 0; i < count; i++) {
-    int a = pattern[i].cb, b = pattern[i].cr;
-    if (a < -12 || a > 12 || b < -12 || b > 12 || cb + a < -12 || cb + a > 12 || cr + b < -12 || cr + b > 12) return 0;
-  }
-  return 1;
-}
-static inline int cats_hevc_stream_set_chroma_v1780(cats_hevc_stream_v1643 *s,
-    int cb, int cr, const cats_hevc_chroma_delta_v1780 *pattern, size_t count, unsigned mask)
-{
-  cats_hevc_chroma_delta_v1780 copy[CATS_HEVC_STREAM_MAX_GOP_V1643];
-  if (!s || !s->input || s->finished || mask > CATS_HEVC_CHROMA_MASK_V1780 ||
-      (pattern ? count != s->config.gop : count != 0) ||
-      ((cb || cr || pattern || mask) && (s->config.codec.lossless || s->config.format == CATS_HEVC_400)) ||
-      !cats_hevc__chroma_pair_valid_v1780(cb, cr, pattern, count))return -1;
-  memset(copy, 0, sizeof(copy));
-  if (pattern)memcpy(copy, pattern, count * sizeof(*pattern));
-  s->chroma_cb_v1780 = cb;
-  s->chroma_cr_v1780 = cr;
-  s->chroma_pattern_v1780 = pattern != NULL;
-  s->chroma_mask_v1780 = mask;
-  memcpy(s->chroma_delta_v1780, copy, sizeof(copy));
-  return 0;
-}
-/* Relative to the requested PPS offsets; baseline is index 0. */
-static inline int cats_hevc_chroma_candidate_v1780(unsigned index, int *cb, int *cr)
-{
-  static const int pairs[11][2] = {{0, 0}, {-3, -3}, {3, 3}, {-6, -6}, {6, 6}, {-3, 3}, {3, -3}, {-3, 0}, {0, -3}, {3, 0}, {0, 3}};
-  if (index >= CATS_HEVC_CHROMA_CANDIDATES_V1780 || !cb || !cr)return -1;
-  *cb = pairs[index][0];
-  *cr = pairs[index][1];
-  return 0;
-}
-static inline void cats_hevc__chroma_options_v1780(const cats_hevc_stream_v1643 *s, size_t count, unsigned q,
-    int cb, int cr, cats_hevc_frame_qp_v1502 *plan, cats_hevc_qp_options_v1502 *o)
-{
-  size_t i;
-  memset(o, 0, sizeof(*o));
-  o->cb_offset = cb;
-  o->cr_offset = cr;
-  o->legacy_decoder_compat = s->avoid_mono12_pcm_v1764;
-  if (q != s->config.codec.qp || s->chroma_pattern_v1780) {
-    for (i = 0; i < count; i++) {
-      plan[i].qp = q;
-      plan[i].cb_delta = s->chroma_delta_v1780[i].cb;
-      plan[i].cr_delta = s->chroma_delta_v1780[i].cr;
-    }
-    o->schedule = plan;
-    o->schedule_count = count;
-  }
-}
-/* v1724: bounded, actual-bitstream GOP QP allocation. The uniform-QP
- * hard-cap result remains a feasible fallback. Conservative policy never
- * exceeds baseline bytes; budget policy may use the actual finite cap.
- * Neither policy increases aggregate visible SSE. All QPs are 0..51.
- * trial_limit=0,min_qp=0,use_budget=0 disables; applies to pending GOP.
- * This is not a perceptual metric, HRD, or exhaustive optimization. */
-static inline int cats_hevc_stream_set_adaptive_v1724(cats_hevc_stream_v1643 *s,
-    unsigned min_qp, unsigned trial_limit, unsigned use_budget)
-{
-  if (!s || !s->input || s->finished || trial_limit > 64u || use_budget > 1u ||
-      (!trial_limit && (min_qp || use_budget)) || (trial_limit && (s->config.codec.lossless || min_qp > s->config.codec.qp)))return -1;
-  s->adaptive_min_qp = min_qp;
-  s->adaptive_trial_limit = trial_limit;
-  s->adaptive_use_budget = use_budget;
-  return 0;
-}
-static inline uint64_t cats_hevc__gop_sse_v1724(const cats_hevc_quality_stats_v1502 *q)
-{
-  return q->sse[0] + q->sse[1] + q->sse[2];
-}
-/* Compare actual same-QP encodes. Require non-increasing visible SSE and
- * elementary bytes, plus both hard caps. Minimize SSE then bytes; ties keep
- * earlier candidate. A cap-exceeding baseline may be rescued by a legal
- * alternative. Baseline encoder errors still return to the QP loop.
- * Optional trial failures do not invalidate a known-good baseline. */
-static inline void cats_hevc__chroma_select_v1780(const cats_hevc_stream_v1643 *s, size_t count, unsigned q, uint64_t cap,
-    cats_hevc_stream_packet_v1643 *m, uint8_t **data, size_t *n)
-{
-  unsigned j;
-  size_t base_n = *n;
-  uint64_t base_e = cats_hevc__gop_sse_v1724(&m->quality), best_e = base_e;
-  int have = (uint64_t) * n <= cap && (!s->config.control.max_au_bytes || m->peak_au_bytes <= s->config.control.max_au_bytes);
-  m->chroma_cb_v1780 = s->chroma_cb_v1780;
-  m->chroma_cr_v1780 = s->chroma_cr_v1780;
-  m->chroma_selected_v1780 = m->chroma_failed_v1780 = 0;
-  m->chroma_evaluated_v1780 = 1;
-  m->chroma_eligible_v1780 = have ? 1u : 0u;
-  memset(m->chroma_bytes_v1780, 0, sizeof(m->chroma_bytes_v1780));
-  memset(m->chroma_sse_v1780, 0, sizeof(m->chroma_sse_v1780));
-  m->chroma_bytes_v1780[0] = base_n;
-  m->chroma_sse_v1780[0] = base_e;
-  for (j = 1; j < CATS_HEVC_CHROMA_CANDIDATES_V1780; j++)if (s->chroma_mask_v1780 & (1u << (j - 1))) {
-      cats_hevc_stream_packet_v1643 t;
-      cats_hevc_frame_qp_v1502 plan[CATS_HEVC_STREAM_MAX_GOP_V1643];
-      cats_hevc_qp_options_v1502 o;
-      int cb = 0, cr = 0, rc;
-      uint8_t *p = NULL;
-      size_t z = 0, i, peak = 0;
-      uint64_t e;
-      (void)cats_hevc_chroma_candidate_v1780(j, &cb, &cr);
-      cb += s->chroma_cb_v1780;
-      cr += s->chroma_cr_v1780;
-      if (!cats_hevc__chroma_pair_valid_v1780(cb, cr, s->chroma_pattern_v1780 ? s->chroma_delta_v1780 : NULL, s->chroma_pattern_v1780 ? count : 0))continue;
-      memset(&t, 0, sizeof(t));
-      cats_hevc__chroma_options_v1780(s, count, q, cb, cr, plan, &o);
-      rc = cats_hevc__encode_annexb_color_once_v1572(s->input, count * s->frame_samples, count, &s->config.codec, &p, &z, &t.coding,
-           s->config.depth, s->config.gop, s->config.search, NULL, NULL, NULL, s->config.format,
-           s->config.color_present ? &s->config.color : NULL, &o, &t.quality, NULL, 0, s->config.mode, NULL, NULL, t.measure);
-      if (rc) {
-        free(p);
-        m->chroma_failed_v1780 |= 1u << j;
-        continue;
-      }
-      for (i = 0; i < count; i++)if (t.measure[i].annexb_au_bytes > peak)peak = t.measure[i].annexb_au_bytes;
-      e = cats_hevc__gop_sse_v1724(&t.quality);
-      m->chroma_evaluated_v1780 |= 1u << j;
-      m->chroma_bytes_v1780[j] = z;
-      m->chroma_sse_v1780[j] = e;
-      if (z <= base_n && e <= base_e && (uint64_t)z <= cap && (!s->config.control.max_au_bytes || peak <= s->config.control.max_au_bytes)) {
-        m->chroma_eligible_v1780 |= 1u << j;
-        if (!have || e < best_e || (e == best_e && z < *n)) {
-          free(*data);
-          *data = p;
-          p = NULL;
-          *n = z;
-          best_e = e;
-          have = 1;
-          m->coding = t.coding;
-          m->quality = t.quality;
-          m->peak_au_bytes = peak;
-          memcpy(m->measure, t.measure, count * sizeof(t.measure[0]));
-          m->chroma_cb_v1780 = cb;
-          m->chroma_cr_v1780 = cr;
-          m->chroma_selected_v1780 = j;
-        }
-      }
-      free(p);
-    }
-}
-static inline uint64_t cats_hevc__picture_sse_v1724(const cats_hevc_frame_measure_v1572 *m)
-{
-  return m->sse[0] + m->sse[1] + m->sse[2];
-}
-/* Return 1 if candidate adopted, 0 if not, or negative fatal error. The
- * caller owns the baseline until a successful replacement is committed. */
-static inline int cats_hevc__adaptive_try_v1724(const cats_hevc_stream_v1643 *s, size_t count,
-    const cats_hevc_frame_qp_v1502 *plan, cats_hevc_stream_packet_v1643 *m, uint8_t **data, size_t *n)
-{
-  cats_hevc_stream_packet_v1643 t;
-  cats_hevc_qp_options_v1502 o = {m->chroma_cb_v1780, m->chroma_cr_v1780, plan, count, s->avoid_mono12_pcm_v1764};
-  uint8_t *p = NULL;
-  size_t z = 0, i, peak = 0;
-  uint64_t error, previous;
-  int rc;
-  memset(&t, 0, sizeof(t));
-  ++m->adaptive_trials;
-  rc = cats_hevc__encode_annexb_color_once_v1572(s->input, count * s->frame_samples, count, &s->config.codec, &p, &z, &t.coding,
-       s->config.depth, s->config.gop, s->config.search, NULL, NULL, NULL, s->config.format,
-       s->config.color_present ? &s->config.color : NULL, &o, &t.quality, NULL, 0, s->config.mode, NULL, NULL, t.measure);
-  if (rc) {
-    free(p);
-    return rc == -3 || rc == -4 ? 0 : rc;
-  }
-  for (i = 0; i < count; i++)if (t.measure[i].annexb_au_bytes > peak)peak = t.measure[i].annexb_au_bytes;
-  error = cats_hevc__gop_sse_v1724(&t.quality);
-  previous = cats_hevc__gop_sse_v1724(&m->quality);
-  if ((uint64_t)z <= m->adaptive_byte_cap && (!s->config.control.max_au_bytes || peak <= s->config.control.max_au_bytes) &&
-      (error < previous || (error == previous && z < *n))) {
-    free(*data);
-    *data = p;
-    *n = z;
-    m->coding = t.coding;
-    m->quality = t.quality;
-    m->peak_au_bytes = peak;
-    memcpy(m->measure, t.measure, count * sizeof(t.measure[0]));
-    ++m->adaptive_accepted;
-    return 1;
-  }
-  free(p);
-  return 0;
-}
-static inline int cats_hevc__adaptive_refine_v1724(const cats_hevc_stream_v1643 *s, size_t count,
-    cats_hevc_stream_packet_v1643 *m, uint8_t **data, size_t *n, uint64_t cap)
-{
-  cats_hevc_frame_qp_v1502 plan[CATS_HEVC_STREAM_MAX_GOP_V1643];
-  unsigned pass, step, lo = s->adaptive_min_qp, hi = s->config.control.max_qp;
-  size_t i, j, focus, donor;
-  uint64_t visited, high, low, e;
-  int rc;
-  m->adaptive_baseline_bytes = *n;
-  m->adaptive_byte_cap = s->adaptive_use_budget && cap != UINT64_MAX ? cap : (uint64_t) * n;
-  m->adaptive_baseline_sse = cats_hevc__gop_sse_v1724(&m->quality);
-  /* Coarse then fine local search. Re-evaluate all pictures in each trial,
-   * including reference-dependent reconstruction and B-picture coding. */
-  for (pass = 0; pass < 3 && m->adaptive_trials < s->adaptive_trial_limit; pass++) {
-    unsigned before = m->adaptive_accepted;
-    step = pass ? 1u : 3u;
-    visited = 0;
-    while (m->adaptive_trials < s->adaptive_trial_limit) {
-      focus = count;
-      high = 0;
-      for (i = 0; i < count; i++)if (!(visited & (UINT64_C(1) << i)) && m->measure[i].qp > lo) {
-          e = cats_hevc__picture_sse_v1724(&m->measure[i]);
-          if (e > high) {
-            high = e;
-            focus = i;
-          }
-        }
-      if (focus == count)break;
-      visited |= UINT64_C(1) << focus;
-      for (i = 0; i < count; i++) {
-        plan[i].qp = m->measure[i].qp;
-        plan[i].cb_delta = s->chroma_delta_v1780[i].cb;
-        plan[i].cr_delta = s->chroma_delta_v1780[i].cr;
-      }
-      plan[focus].qp -= plan[focus].qp - lo > step ? step : plan[focus].qp - lo;
-      rc = cats_hevc__adaptive_try_v1724(s, count, plan, m, data, n);
-      if (rc < 0)return rc;
-      if (rc || m->adaptive_trials == s->adaptive_trial_limit)continue;
-      /* Exchange bits with the least distorted eligible picture.
-       * Try a larger donor step if the first exchange is insufficient. */
-      donor = count;
-      low = UINT64_MAX;
-      for (j = 0; j < count; j++)if (j != focus && plan[j].qp < hi) {
-          e = cats_hevc__picture_sse_v1724(&m->measure[j]) / (m->measure[j].annexb_au_bytes ? m->measure[j].annexb_au_bytes : 1u);
-          if (donor == count || e < low || (e == low && m->measure[j].annexb_au_bytes > m->measure[donor].annexb_au_bytes)) {
-            donor = j;
-            low = e;
-          }
-        }
-      if (donor == count)continue;
-      for (j = 0; j < 2 && m->adaptive_trials < s->adaptive_trial_limit && plan[donor].qp < hi; j++) {
-        plan[donor].qp += hi - plan[donor].qp > step ? step : hi - plan[donor].qp;
-        rc = cats_hevc__adaptive_try_v1724(s, count, plan, m, data, n);
-        if (rc < 0)return rc;
-        if (rc)break;
-      }
-    }
-    if (pass && before == m->adaptive_accepted)break;
-  }
-  return 0;
-}
-/* Rational byte grant for one group. No advance until encoding succeeds.
- * 64 frames and bounded fps_den ensure numerator fits in uint64_t. */
-static inline void cats_hevc__stream_budget_v1643(const cats_hevc_stream_v1643 *s, size_t count, uint64_t *grant, uint64_t *fraction)
-{
-  uint64_t a = (uint64_t)s->config.control.target_bps * s->config.codec.fps_den * count + s->fraction;
-  uint64_t d = (uint64_t)s->config.codec.fps_num * 8u;
-  *grant = a / d;
-  *fraction = a % d;
-}
-/* Push exactly one tightly packed host-endian frame or NULL,0,1 at EOF.
- * On success: *out is NULL for no output, otherwise malloc-owned Annex B
- * group (free by caller), and meta describes the emitted display-order group.
- * On failure: output pointer, metadata and logical state unchanged. Bytes
- * beyond pending input may have been used as scratch; pending frames intact.
- * Objects must be disjoint. A failed closing push can be retried after changing
- * the cap. No partial group output. A stream with no frames is rejected. */
-static inline int cats_hevc_stream_push_v1643(cats_hevc_stream_v1643 *s, const void *frame, size_t samples, unsigned end,
-    uint8_t **out, cats_hevc_stream_packet_v1643 *meta)
-{
-  cats_hevc_stream_packet_v1643 m;
-  cats_hevc_config c;
-  cats_hevc_frame_qp_v1502 plan[CATS_HEVC_STREAM_MAX_GOP_V1643];
-  cats_hevc_qp_options_v1502 options = {0, 0, NULL, 0, 0};
-  size_t count, i, n = 0;
-  uint64_t grant = 0, frac = 0, cap = UINT64_MAX, credit = 0;
-  unsigned q;
-  int rc;
-  uint8_t *data = NULL;
-  if (!s || !s->input || s->finished || !out || !meta || end > 1 ||
-      (frame ? samples != s->frame_samples : (!end || samples != 0)) || s->pending >= s->config.gop)return -1;
-  if (frame && s->config.depth != 8) {
-    const uint16_t *x = (const uint16_t*)frame;
-    unsigned max = (1u << s->config.depth) -1u;
-    for (i = 0; i < samples; i++)if (x[i] > max)return -1;
-  }
-  count = s->pending + (frame != NULL);
-  memset(&m, 0, sizeof(m));
-  m.first_frame = s->frames;
-  m.total_frames = s->frames;
-  m.group_index = s->groups;
-  m.total_bytes = s->bytes;
-  m.rate_granted = s->rate_granted;
-  m.credit = s->credit;
-  m.byte_cap = UINT64_MAX;
-  m.final_packet = end;
-  if (!count) {
-    if (!s->frames)return -1;
-    s->finished = 1;
-    *out = NULL;
-    *meta = m;
-    return 0;
-  }
-  if (count > UINT64_MAX - s->frames || s->groups == UINT64_MAX)return -1;
-  if (frame)memcpy(s->input + s->pending * s->frame_bytes, frame, s->frame_bytes);
-  if (!end && count < s->config.gop) {
-    s->pending = count;
-    *out = NULL;
-    *meta = m;
-    return 0;
-  }
-  if (s->config.control.target_bps) {
-    cats_hevc__stream_budget_v1643(s, count, &grant, &frac);
-    if (grant > UINT64_MAX - s->rate_granted || grant > UINT64_MAX - s->credit)return -1;
-    cap = grant + s->credit;
-  }
-  if (s->config.control.max_group_bytes && cap > s->config.control.max_group_bytes)cap = s->config.control.max_group_bytes;
-  if (!cap)return -4;
-  c = s->config.codec;
-  q = c.qp;
-  for (;;) {
-    /* Keep base PPS QP fixed; subsequent trials use slice QP deltas.
-     * Do not insert an unnecessary schedule in the legacy-QP path. */
-    cats_hevc__chroma_options_v1780(s, count, q, s->chroma_cb_v1780, s->chroma_cr_v1780, plan, &options);
-    ++m.trials;
-    data = NULL;
-    n = 0;
-    m.peak_au_bytes = 0;
-    rc = cats_hevc__encode_annexb_color_once_v1572(s->input, count * s->frame_samples, count, &c, &data, &n, &m.coding,
-         s->config.depth, s->config.gop, s->config.search, NULL, NULL, NULL, s->config.format,
-         s->config.color_present ? &s->config.color : NULL, (options.schedule || options.legacy_decoder_compat || options.cb_offset || options.cr_offset) ? &options : NULL, &m.quality, NULL, 0,
-         s->config.mode, NULL, NULL, m.measure);
-    if (!rc) {
-      for (i = 0; i < count; i++)if (m.measure[i].annexb_au_bytes > m.peak_au_bytes)m.peak_au_bytes = m.measure[i].annexb_au_bytes;
-      if (s->chroma_cb_v1780 || s->chroma_cr_v1780 || s->chroma_pattern_v1780 || s->chroma_mask_v1780)
-        cats_hevc__chroma_select_v1780(s, count, q, cap, &m, &data, &n);
-      if ((uint64_t)n <= cap && (!s->config.control.max_au_bytes || m.peak_au_bytes <= s->config.control.max_au_bytes))break;
-      rc = -4;
-    }
-    free(data);
-    data = NULL;
-    if (rc != -3 && rc != -4)return rc;
-    if (q == s->config.control.max_qp)return rc;
-    q += s->config.control.qp_step;
-    if (q > s->config.control.max_qp)q = s->config.control.max_qp;
-  }
-  if (s->adaptive_trial_limit) {
-    rc = cats_hevc__adaptive_refine_v1724(s, count, &m, &data, &n, cap);
-    if (rc) {
-      free(data);
-      return rc;
-    }
-  }
-  if ((uint64_t)n > UINT64_MAX - s->bytes) {
-    free(data);
-    return -1;
-  }
-  if (s->config.control.target_bps) {
-    credit = grant + s->credit - n;
-    if (credit > s->config.control.credit_bytes)credit = s->config.control.credit_bytes;
-  }
-  m.frames = count;
-  m.bytes = n;
-  m.qp = q;
-  m.byte_cap = cap;
-  s->frames += count;
-  s->groups++;
-  s->bytes += n;
-  s->pending = 0;
-  s->rate_granted += grant;
-  s->fraction = frac;
-  s->credit = credit;
-  s->finished = end;
-  m.total_frames = s->frames;
-  m.total_bytes = s->bytes;
-  m.rate_granted = s->rate_granted;
-  m.credit = s->credit;
-  *out = data;
-  *meta = m;
-  return 0;
-}
 
-
-/* v1644: native closed-GOP HEVC -> fragmented ISO BMFF (MPL-2.0).
- * hev1 preserves in-band parameter sets, including PPS changes due to QP
- * retries and SPS temporal-layer changes in a short terminal GOP. The
- * initial configuration describes the first (full-size, unless final) GOP.
- * One track, one moof/mdat per GOP; no external encoder or muxer. */
-typedef struct {
-  cats_hevc_stream_v1643 encoder;
-  size_t max_fragment_bytes; /* includes moof/mdat, excludes init; zero unlimited */
-  size_t track_au_limit; /* immutable explicit initial AU bound, if any */
-  unsigned level, tier; /* conservative track envelope for hvcC */
-  uint32_t cts_bias; /* media clock offset removed by one edit */
-  unsigned max_tid_envelope; /* v1764: immutable track temporal-layer bound */
-  uint64_t total_bytes;
-  uint8_t ptl[13];
-  unsigned started;
-} cats_hevc_fmp4_stream_v1644;
-typedef struct {
-  cats_hevc_stream_packet_v1643 hevc;
-  size_t init_bytes, fragment_bytes, bytes;
-  uint64_t total_bytes, decode_time;
-} cats_hevc_fmp4_packet_v1644;
-static inline int cats_hevc_fmp4_stream_init_v1644(cats_hevc_fmp4_stream_v1644 *s,
-    const cats_hevc_stream_config_v1643 *c, size_t max_fragment_bytes)
-{
-  cats_hevc_fmp4_stream_v1644 t;
-  int rc;
-  uint64_t dw;
-  if (!s || !c)return -1;
-  if (c->color_present && c->color.sar_width) {
-    if (!c->color.sar_height || c->codec.width > 4096)return -1;
-    dw = ((uint64_t)c->codec.width << 16)*c->color.sar_width / c->color.sar_height;
-    if (!dw || dw > UINT32_MAX)return -1;
-  }
-  memset(&t, 0, sizeof(t));
-  rc = cats_hevc_stream_init_v1643(&t.encoder, c);
-  if (rc)return rc;
-  t.max_fragment_bytes = max_fragment_bytes;
-  t.track_au_limit = c->control.max_au_bytes;
-  t.level = 186;
-  t.tier = 1;
-  if (c->search & CATS_HEVC_SEARCH_FUTURE_B) {
-    size_t i;
-    t.max_tid_envelope = cats_hevc__max_tid_v1530(c->search, cats_hevc__future_reorder_v1528(c->gop, c->gop, cats_hevc__future_count_v1528(c->search)));
-    for (i = 0; i < c->gop; i++) {
-      size_t j = cats_hevc__hier_slot(i, c->gop, c->gop, c->search).display;
-      if (i > j && (i - j) * c->codec.fps_den > t.cts_bias)t.cts_bias = (uint32_t)((i - j) * c->codec.fps_den);
-    }
-  }
-  if (t.track_au_limit) {
-    unsigned level, tier;
-    if (cats_hevc__choose_level_format((c->codec.width + 7u) & ~7u, (c->codec.height + 7u) & ~7u,
-                                       c->codec.fps_num, c->codec.fps_den, t.track_au_limit, &level, &tier, c->depth, c->format)) {
-      t.level = level;
-      t.tier = level >= 120 ? 1u : tier;
-    }
-  }
-  *s = t;
-  return 0;
-}
-static inline void cats_hevc_fmp4_stream_destroy_v1644(cats_hevc_fmp4_stream_v1644 *s)
-{
-  if (s) {
-    cats_hevc_stream_destroy_v1643(&s->encoder);
-    memset(s, 0, sizeof(*s));
-  }
-}
-static inline int cats_hevc_fmp4_stream_set_control_v1644(cats_hevc_fmp4_stream_v1644 *s,
-    const cats_hevc_stream_control_v1643 *c, size_t max_fragment_bytes)
-{
-  int rc;
-  if (!s || !c || (s->track_au_limit && (!c->max_au_bytes || c->max_au_bytes > s->track_au_limit)))return -1;
-  rc = cats_hevc_stream_set_control_v1643(&s->encoder, c);
-  if (rc)return rc;
-  s->max_fragment_bytes = max_fragment_bytes;
-  return 0;
-}
-/* Parse only the native one-VCL-NAL-per-picture, four-byte-startcode subset.
- * Use actual encoder display/coding indices and AU measurements. Keep all
- * parameter sets and SEI in samples; no payload re-encoding or guesswork. */
-static inline int cats_hevc__fmp4_scan_v1644(const uint8_t *p, size_t n,
-    cats_hevc_stream_packet_v1643 *m, const uint8_t **param, size_t *plen,
-    uint8_t *ptl, uint32_t *sizes, uint32_t *flags, unsigned *display)
-{
-  size_t pos, next, start, len, pending = 0, found = 0, i, j;
-  unsigned prefix, nprefix, type, params = 0, zeros = 0;
-  uint8_t seen[64] = {0};
-  if (!p || !n || !m->frames || m->frames > 64)return -1;
-  for (i = 0; i < m->frames; i++) {
-    j = m->measure[i].coding_index;
-    if (j >= m->frames || seen[j])return -1;
-    seen[j] = 1;
-    display[j] = (unsigned)i;
-  }
-  pos = cats_hevc__mp4startcode(p, n, 0, &prefix);
-  if (pos || prefix != 4)return -1;
-  while (prefix) {
-    if (prefix != 4 || n - pos < 7)return -1;
-    start = pos + 4;
-    next = cats_hevc__mp4startcode(p, n, start, &nprefix);
-    len = next - start;
-    if (len < 3 || (p[start] & 0x81) || (p[start + 1] & 0xf8) || !(p[start + 1] & 7) ||
-        found >= m->frames || len > UINT32_MAX - 4u || pending > UINT32_MAX - 4u-len)return -1;
-    type = (p[start] >> 1) & 63u;
-    pending += len + 4;
-    if (params < 3) {
-      if (type != 32 + params || (p[start + 1] & 7) != 1 || len > 65535)return -1;
-      param[params] = p + start;
-      plen[params++] = len;
-    } else if (type == 39) {
-      if ((p[start + 1] & 7) != 1)return -1;
-    } else if (type == 20 || type <= 1) {
-      if (!found && type != 20)return -1;
-      if (m->measure[display[found]].annexb_au_bytes != pending)return -1;
-      sizes[found] = (uint32_t)pending;
-      flags[found] = type == 20 ? 0x02000000u : 0x01010000u;
-      m->measure[display[found]].mp4_sample_bytes = pending;
-      found++;
-      pending = 0;
-    } else return -1;
-    pos = next;
-    prefix = nprefix;
-  }
-  if (params != 3 || found != m->frames || pending)return -1;
-  j = 0;
-  for (i = 2; i < plen[1] && j < 13; i++) {
-    unsigned v = param[1][i];
-    if (zeros == 2 && v == 3) {
-      zeros = 0;
-      continue;
-    }
-    ptl[j++] = (uint8_t)v;
-    zeros = v == 0 ? zeros + 1 : 0;
-  }
-  return j == 13 && (ptl[0] & 1u) ? 0 : -1;
-}
-static inline void cats_hevc__fmp4_initbox_v1644(cats_hevc__mp4buf *b,
-    const cats_hevc_stream_config_v1643 *c, const uint8_t *ptl,
-    const uint8_t *const *param, const size_t *plen, uint32_t cts_bias)
-{
-  const cats_hevc_config *cfg = &c->codec;
-  const cats_hevc_color_config *color = c->color_present ? &c->color : NULL;
-  const uint8_t name[32] = {9, 'c', 'a', 't', 's', ' ', 'H', 'E', 'V', 'C'};
-  unsigned format = c->format, depth = c->depth, i;
-  size_t moov, trak, mdia, minf, stbl, box, sub, entry;
-  uint64_t display_width = (uint64_t)cfg->width << 16;
-  if (color && color->sar_width)display_width = display_width * color->sar_width / color->sar_height;
-  box = cats_hevc__mp4box(b, "ftyp");
-  cats_hevc__mp4put(b, "iso6", 4);
-  cats_hevc__mp4be(b, 0, 4);
-  cats_hevc__mp4put(b, "iso6isomhev1mp41", 16);
-  cats_hevc__mp4end(b, box);
-  moov = cats_hevc__mp4box(b, "moov");
-  box = cats_hevc__mp4box(b, "mvhd");
-  cats_hevc__mp4be(b, 0x01000000, 4);
-  cats_hevc__mp4zero(b, 16);
-  cats_hevc__mp4be(b, cfg->fps_num, 4);
-  cats_hevc__mp4be(b, 0, 8);
-  cats_hevc__mp4be(b, 0x10000, 4);
-  cats_hevc__mp4be(b, 0x100, 2);
-  cats_hevc__mp4zero(b, 10);
-  cats_hevc__mp4matrix(b);
-  cats_hevc__mp4zero(b, 24);
-  cats_hevc__mp4be(b, 2, 4);
-  cats_hevc__mp4end(b, box);
-  trak = cats_hevc__mp4box(b, "trak");
-  box = cats_hevc__mp4box(b, "tkhd");
-  cats_hevc__mp4be(b, 0x01000007, 4);
-  cats_hevc__mp4zero(b, 16);
-  cats_hevc__mp4be(b, 1, 4);
-  cats_hevc__mp4be(b, 0, 4);
-  cats_hevc__mp4be(b, 0, 8);
-  cats_hevc__mp4zero(b, 16);
-  cats_hevc__mp4matrix(b);
-  cats_hevc__mp4be(b, display_width, 4);
-  cats_hevc__mp4be(b, (uint32_t)cfg->height << 16, 4);
-  cats_hevc__mp4end(b, box);
-  if (cts_bias) {
-    box = cats_hevc__mp4box(b, "edts");
-    sub = cats_hevc__mp4box(b, "elst");
-    cats_hevc__mp4be(b, 0x01000000, 4);
-    cats_hevc__mp4be(b, 1, 4);
-    cats_hevc__mp4be(b, 0, 8);
-    cats_hevc__mp4be(b, cts_bias, 8);
-    cats_hevc__mp4be(b, 0x10000, 4);
-    cats_hevc__mp4end(b, sub);
-    cats_hevc__mp4end(b, box);
-  }
-  mdia = cats_hevc__mp4box(b, "mdia");
-  box = cats_hevc__mp4box(b, "mdhd");
-  cats_hevc__mp4be(b, 0x01000000, 4);
-  cats_hevc__mp4zero(b, 16);
-  cats_hevc__mp4be(b, cfg->fps_num, 4);
-  cats_hevc__mp4be(b, 0, 8);
-  cats_hevc__mp4be(b, 0x55c4, 2);
-  cats_hevc__mp4be(b, 0, 2);
-  cats_hevc__mp4end(b, box);
-  box = cats_hevc__mp4box(b, "hdlr");
-  cats_hevc__mp4zero(b, 8);
-  cats_hevc__mp4put(b, "vide", 4);
-  cats_hevc__mp4zero(b, 12);
-  cats_hevc__mp4put(b, "cats HEVC", 10);
-  cats_hevc__mp4end(b, box);
-  minf = cats_hevc__mp4box(b, "minf");
-  box = cats_hevc__mp4box(b, "vmhd");
-  cats_hevc__mp4be(b, 1, 4);
-  cats_hevc__mp4zero(b, 8);
-  cats_hevc__mp4end(b, box);
-  box = cats_hevc__mp4box(b, "dinf");
-  sub = cats_hevc__mp4box(b, "dref");
-  cats_hevc__mp4be(b, 0, 4);
-  cats_hevc__mp4be(b, 1, 4);
-  entry = cats_hevc__mp4box(b, "url ");
-  cats_hevc__mp4be(b, 1, 4);
-  cats_hevc__mp4end(b, entry);
-  cats_hevc__mp4end(b, sub);
-  cats_hevc__mp4end(b, box);
-  stbl = cats_hevc__mp4box(b, "stbl");
-  box = cats_hevc__mp4box(b, "stsd");
-  cats_hevc__mp4be(b, 0, 4);
-  cats_hevc__mp4be(b, 1, 4);
-  sub = cats_hevc__mp4box(b, "hev1");
-  cats_hevc__mp4zero(b, 6);
-  cats_hevc__mp4be(b, 1, 2);
-  cats_hevc__mp4zero(b, 16);
-  cats_hevc__mp4be(b, cfg->width, 2);
-  cats_hevc__mp4be(b, cfg->height, 2);
-  cats_hevc__mp4be(b, 0x480000, 4);
-  cats_hevc__mp4be(b, 0x480000, 4);
-  cats_hevc__mp4be(b, 0, 4);
-  cats_hevc__mp4be(b, 1, 2);
-  cats_hevc__mp4put(b, name, 32);
-  cats_hevc__mp4be(b, 24, 2);
-  cats_hevc__mp4be(b, 65535, 2);
-  entry = cats_hevc__mp4box(b, "hvcC");
-  cats_hevc__mp4be(b, 1, 1);
-  cats_hevc__mp4put(b, ptl + 1, 12);
-  cats_hevc__mp4be(b, 0xf000, 2);
-  cats_hevc__mp4be(b, 0xfc, 1);
-  cats_hevc__mp4be(b, 0xfcu | cats_hevc__chroma_idc(format), 1);
-  cats_hevc__mp4be(b, 0xf8u | (depth - 8), 1);
-  cats_hevc__mp4be(b, 0xf8u | (depth - 8), 1);
-  cats_hevc__mp4be(b, 0, 2);
-  cats_hevc__mp4be(b, 0x47u | (((ptl[0] >> 1 & 7u) +1u) << 3), 1);
-  cats_hevc__mp4be(b, 3, 1);
-  for (i = 0; i < 3; i++) {
-    cats_hevc__mp4be(b, 0x20u+i, 1);
-    cats_hevc__mp4be(b, 1, 2);
-    cats_hevc__mp4be(b, plen[i], 2);
-    cats_hevc__mp4put(b, param[i], plen[i]);
-  }
-  cats_hevc__mp4end(b, entry);
-  if (color && color->signal_present) {
-    entry = cats_hevc__mp4box(b, "colr");
-    cats_hevc__mp4put(b, "nclx", 4);
-    cats_hevc__mp4be(b, color->primaries, 2);
-    cats_hevc__mp4be(b, color->transfer, 2);
-    cats_hevc__mp4be(b, color->matrix, 2);
-    cats_hevc__mp4be(b, color->full_range << 7, 1);
-    cats_hevc__mp4end(b, entry);
-  }
-  if (color && color->sar_width) {
-    entry = cats_hevc__mp4box(b, "pasp");
-    cats_hevc__mp4be(b, color->sar_width, 4);
-    cats_hevc__mp4be(b, color->sar_height, 4);
-    cats_hevc__mp4end(b, entry);
-  }
-  if (color && color->mastering_present) {
-    entry = cats_hevc__mp4box(b, "mdcv");
-    for (i = 0; i < 3; i++) {
-      cats_hevc__mp4be(b, color->primary_x[i], 2);
-      cats_hevc__mp4be(b, color->primary_y[i], 2);
-    }
-    cats_hevc__mp4be(b, color->white_x, 2);
-    cats_hevc__mp4be(b, color->white_y, 2);
-    cats_hevc__mp4be(b, color->max_luminance, 4);
-    cats_hevc__mp4be(b, color->min_luminance, 4);
-    cats_hevc__mp4end(b, entry);
-  }
-  if (color && color->light_present) {
-    entry = cats_hevc__mp4box(b, "clli");
-    cats_hevc__mp4be(b, color->max_cll, 2);
-    cats_hevc__mp4be(b, color->max_fall, 2);
-    cats_hevc__mp4end(b, entry);
-  }
-  cats_hevc__mp4end(b, sub);
-  cats_hevc__mp4end(b, box);
-
-  box = cats_hevc__mp4box(b, "stts");
-  cats_hevc__mp4zero(b, 8);
-  cats_hevc__mp4end(b, box);
-  box = cats_hevc__mp4box(b, "stsc");
-  cats_hevc__mp4zero(b, 8);
-  cats_hevc__mp4end(b, box);
-  box = cats_hevc__mp4box(b, "stsz");
-  cats_hevc__mp4zero(b, 12);
-  cats_hevc__mp4end(b, box);
-  box = cats_hevc__mp4box(b, "stco");
-  cats_hevc__mp4zero(b, 8);
-  cats_hevc__mp4end(b, box);
-  cats_hevc__mp4end(b, stbl);
-  cats_hevc__mp4end(b, minf);
-  cats_hevc__mp4end(b, mdia);
-  cats_hevc__mp4end(b, trak);
-  box = cats_hevc__mp4box(b, "mvex");
-  sub = cats_hevc__mp4box(b, "trex");
-  cats_hevc__mp4zero(b, 4);
-  cats_hevc__mp4be(b, 1, 4);
-  cats_hevc__mp4be(b, 1, 4);
-  cats_hevc__mp4be(b, cfg->fps_den, 4);
-  cats_hevc__mp4zero(b, 8);
-  cats_hevc__mp4end(b, sub);
-  cats_hevc__mp4end(b, box);
-  cats_hevc__mp4end(b, moov);
-}
-/* Output first init+fragment, then fragment only. No seek or source duration
- * needed. A failed call (including mux allocation/cap failure) leaves logical
- * encoder and mux state, pending input and output arguments unchanged.
- * Rate clock is for HEVC payload; max_fragment_bytes includes exact boxes.
- * All group bytes are converted from 4-byte start codes to 4-byte lengths. */
-static inline int cats_hevc_fmp4_stream_push_v1644(cats_hevc_fmp4_stream_v1644 *s,
-    const void *frame, size_t samples, unsigned end, uint8_t **out, cats_hevc_fmp4_packet_v1644 *meta)
-{
-  cats_hevc_fmp4_stream_v1644 t;
-  cats_hevc_fmp4_packet_v1644 m;
-  cats_hevc__mp4buf b = {NULL, 0, 0, 0};
-  uint8_t *es = NULL, ptl[13];
-  const uint8_t *param[3] = {NULL, NULL, NULL};
-  size_t plen[3] = {0, 0, 0};
-  uint32_t sizes[64], flags[64];
-  unsigned display[64], prefix, nprefix;
-  size_t count, overhead, cap, moof, mfhd, traf, box, at, i, pos, start, next;
-  int rc;
-  if (!s || !s->encoder.input || s->encoder.finished || !out || !meta || end > 1 ||
-      (frame ? samples != s->encoder.frame_samples : (!end || samples)) || s->encoder.pending >= s->encoder.config.gop)return -1;
-  t = *s;
-  memset(&m, 0, sizeof(m));
-  count = t.encoder.pending + (frame != NULL);
-  if (count && (end || count == t.encoder.config.gop)) {
-    overhead = 96 + 16 * count;
-    if (t.encoder.groups >= UINT32_MAX || count > UINT64_MAX / t.encoder.config.codec.fps_den ||
-        t.encoder.frames > UINT64_MAX / t.encoder.config.codec.fps_den - count)return -1;
-    /* At most 63 frames of reordering. */
-    if (t.max_fragment_bytes) {
-      if (t.max_fragment_bytes <= overhead)return -4;
-      cap = t.max_fragment_bytes - overhead;
-      if (!t.encoder.config.control.max_group_bytes || cap < t.encoder.config.control.max_group_bytes)
-        t.encoder.config.control.max_group_bytes = cap;
-    }
-  }
-  rc = cats_hevc_stream_push_v1643(&t.encoder, frame, samples, end, &es, &m.hevc);
-  if (rc)return rc;
-  t.encoder.config.control = s->encoder.config.control;
-  m.total_bytes = t.total_bytes;
-  if (!es) {
-    *s = t;
-    *out = NULL;
-    *meta = m;
-    return 0;
-  }
-  rc = cats_hevc__fmp4_scan_v1644(es, m.hevc.bytes, &m.hevc, param, plen, ptl, sizes, flags, display);
-  if (rc)goto done;
-  if (!t.started) {
-    memcpy(t.ptl, ptl, 13);
-    t.ptl[1] = (uint8_t)((t.ptl[1] & ~0x20u) | (t.tier << 5));
-    t.ptl[12] = (uint8_t)t.level;
-    t.ptl[0] = (uint8_t)((t.ptl[0] & ~14u) | (t.max_tid_envelope << 1));
-    cats_hevc__fmp4_initbox_v1644(&b, &t.encoder.config, t.ptl, param, plen, t.cts_bias);
-    t.started = 1;
-    m.init_bytes = b.n;
-  }
-  if (((t.ptl[1]^ptl[1]) & ~0x20u) || memcmp(t.ptl + 2, ptl + 2, 10) || ptl[12] > t.ptl[12] ||
-      (ptl[1] & 0x20u) > (t.ptl[1] & 0x20u) || ((ptl[0] >> 1) & 7u) > ((t.ptl[0] >> 1) & 7u)) {
-    rc = -1;
-    goto done; /* profile or declared track envelope changed */
-  }
-  m.decode_time = m.hevc.first_frame * t.encoder.config.codec.fps_den;
-  moof = cats_hevc__mp4box(&b, "moof");
-  mfhd = cats_hevc__mp4box(&b, "mfhd");
-  cats_hevc__mp4be(&b, 0, 4);
-  cats_hevc__mp4be(&b, t.encoder.groups, 4);
-  cats_hevc__mp4end(&b, mfhd);
-  traf = cats_hevc__mp4box(&b, "traf");
-  box = cats_hevc__mp4box(&b, "tfhd");
-  cats_hevc__mp4be(&b, 0x020000, 4);
-  cats_hevc__mp4be(&b, 1, 4);
-  cats_hevc__mp4end(&b, box);
-  box = cats_hevc__mp4box(&b, "tfdt");
-  cats_hevc__mp4be(&b, 0x01000000, 4);
-  cats_hevc__mp4be(&b, m.decode_time, 8);
-  cats_hevc__mp4end(&b, box);
-  box = cats_hevc__mp4box(&b, "trun");
-  cats_hevc__mp4be(&b, 0x00000f01, 4);
-  cats_hevc__mp4be(&b, m.hevc.frames, 4);
-  at = b.n;
-  cats_hevc__mp4be(&b, 0, 4);
-  for (i = 0; i < m.hevc.frames; i++) {
-    int64_t cto = ((int64_t)display[i] - (int64_t)i) * t.encoder.config.codec.fps_den + t.cts_bias;
-    if (cto < 0 || cto > UINT32_MAX) {
-      rc = -1;
-      goto done;
-    }
-    cats_hevc__mp4be(&b, t.encoder.config.codec.fps_den, 4);
-    cats_hevc__mp4be(&b, sizes[i], 4);
-    cats_hevc__mp4be(&b, flags[i], 4);
-    cats_hevc__mp4be(&b, (uint32_t)cto, 4);
-  }
-  cats_hevc__mp4end(&b, box);
-  cats_hevc__mp4end(&b, traf);
-  cats_hevc__mp4end(&b, moof);
-  if (b.bad) {
-    rc = -2;
-    goto done;
-  }
-  cap = b.n - moof + 8;
-  if (cap != 96 + 16 * m.hevc.frames || cap > INT32_MAX || m.hevc.bytes > UINT32_MAX - 8u) {
-    rc = -1;
-    goto done;
-  }
-  for (i = 0; i < 4; i++)b.p[at + i] = (uint8_t)(cap >> (24 - 8 * i));
-  box = cats_hevc__mp4box(&b, "mdat");
-  pos = cats_hevc__mp4startcode(es, m.hevc.bytes, 0, &prefix);
-  while (prefix) {
-    start = pos + prefix;
-    next = cats_hevc__mp4startcode(es, m.hevc.bytes, start, &nprefix);
-    cats_hevc__mp4be(&b, next - start, 4);
-    cats_hevc__mp4put(&b, es + start, next - start);
-    pos = next;
-    prefix = nprefix;
-  }
-  cats_hevc__mp4end(&b, box);
-  if (b.bad) {
-    rc = -2;
-    goto done;
-  }
-  m.fragment_bytes = b.n - moof;
-  m.bytes = b.n;
-  if (m.fragment_bytes != cap + m.hevc.bytes) {
-    rc = -1;
-    goto done;
-  }
-  if (t.max_fragment_bytes && m.fragment_bytes > t.max_fragment_bytes) {
-    rc = -4;
-    goto done;
-  }
-  if (m.bytes > UINT64_MAX - t.total_bytes) {
-    rc = -1;
-    goto done;
-  }
-  t.total_bytes += m.bytes;
-  m.total_bytes = t.total_bytes;
-  *s = t;
-  *meta = m;
-  *out = b.p;
-  b.p = NULL;
-  rc = 0;
-done:
-  free(es);
-  free(b.p);
-  return rc;
-}
-
-/* Explicit early closed-GOP emission: finish the current pending group but
- * keep the encoder alive, preserving its rational rate clock, QP control and
- * cumulative timeline. Useful for application-driven scene boundaries or
- * latency control. No empty group; no cross-GOP references. */
-static inline int cats_hevc_stream_flush_group_v1644(cats_hevc_stream_v1643 *s,
-    uint8_t **out, cats_hevc_stream_packet_v1643 *meta)
-{
-  int rc;
-  if (!s || !s->pending)return -1;
-  rc = cats_hevc_stream_push_v1643(s, NULL, 0, 1, out, meta);
-  if (!rc) {
-    s->finished = 0;
-    meta->final_packet = 0;
-  }
-  return rc;
-}
-static inline int cats_hevc_fmp4_stream_flush_group_v1644(cats_hevc_fmp4_stream_v1644 *s,
-    uint8_t **out, cats_hevc_fmp4_packet_v1644 *meta)
-{
-  int rc;
-  if (!s || !s->encoder.pending)return -1;
-  rc = cats_hevc_fmp4_stream_push_v1644(s, NULL, 0, 1, out, meta);
-  if (!rc) {
-    s->encoder.finished = 0;
-    meta->hevc.final_packet = 0;
-  }
-  return rc;
-}
-
-/* v1698: measured soft average bitrate control for closed-GOP HEVC (MPL-2.0).
- * Byte clock charges native Annex B, identically for HEVC and hev1 output.
- * Hard group/AU/fragment caps remain independent. Each candidate is encoded
- * with the existing native encoder; only the selected logical state commits.
- * The shared raw buffer is scratch beyond pending frames, never freed by trials.
- * No HRD/VBV/CBR claim. One owner; do not shallow-copy the public state. */
-typedef struct {
-  uint32_t target_bps;
-  unsigned qp_min, qp_max;
-  uint32_t balance_limit_bytes; /* 0: one second of target, minimum 1 byte */
-} cats_hevc_abr_control_v1698;
-typedef struct {
-  cats_hevc_fmp4_stream_v1644 base; /* encoder shared by both output modes */
-  cats_hevc_abr_control_v1698 control;
-  uint64_t grant_total, fraction, wire_bytes;
-  int64_t balance_bytes;
-  unsigned fmp4, last_qp;
-  unsigned adaptive_trial_limit, adaptive_use_budget; /* v1725; 0 disables */
-} cats_hevc_abr_stream_v1698;
-typedef struct {
-  cats_hevc_fmp4_packet_v1644 packet; /* Annex B: packet.bytes=hevc.bytes */
-  uint64_t grant_bytes, budget_bytes, grant_total, wire_bytes;
-  int64_t balance_bytes;
-  unsigned trials, over_budget;
-  unsigned adaptive_fallback; /* v1725: optional replay failed; baseline retained */
-} cats_hevc_abr_packet_v1698;
-static inline int cats_hevc__abr_valid_v1698(const cats_hevc_abr_control_v1698 *r)
-{
-  return r && r->target_bps && r->qp_min <= r->qp_max && r->qp_max <= 51;
-}
-static inline int64_t cats_hevc__abr_limit_v1698(const cats_hevc_abr_control_v1698 *r)
-{
-  return r->balance_limit_bytes ? r->balance_limit_bytes : r->target_bps / 8u ? r->target_bps / 8u : 1;
-}
-static inline int64_t cats_hevc__abr_clip_v1698(int64_t x, int64_t limit)
-{
-  return x > limit ? limit : x < -limit ? -limit : x;
-}
-static inline int cats_hevc_abr_init_v1698(cats_hevc_abr_stream_v1698 *s,
-    const cats_hevc_stream_config_v1643 *c, const cats_hevc_abr_control_v1698 *r,
-    unsigned fmp4, size_t max_fragment_bytes)
-{
-  cats_hevc_abr_stream_v1698 t;
-  cats_hevc_stream_config_v1643 cfg;
-  int rc;
-  if (!s || !c || !cats_hevc__abr_valid_v1698(r) || fmp4 > 1 || (!fmp4 && max_fragment_bytes) ||
-      c->codec.lossless || c->codec.qp < r->qp_min || c->codec.qp > r->qp_max ||
-      c->control.target_bps || c->control.credit_bytes)return -1;
-  cfg = *c;
-  cfg.control.max_qp = cfg.codec.qp;
-  cfg.control.qp_step = 1;
-  memset(&t, 0, sizeof(t));
-  rc = fmp4 ? cats_hevc_fmp4_stream_init_v1644(&t.base, &cfg, max_fragment_bytes) :
-       cats_hevc_stream_init_v1643(&t.base.encoder, &cfg);
-  if (rc)return rc;
-  t.control = *r;
-  t.fmp4 = fmp4;
-  t.last_qp = cfg.codec.qp;
-  *s = t;
-  return 0;
-}
-static inline void cats_hevc_abr_destroy_v1698(cats_hevc_abr_stream_v1698 *s)
-{
-  if (s) {
-    cats_hevc_fmp4_stream_destroy_v1644(&s->base);
-    memset(s, 0, sizeof(*s));
-  }
-}
-/* New rate/range applies to the next emitted group, even buffered frames.
- * Preserve fractional clock and bounded signed debt/credit across changes. */
-static inline int cats_hevc_abr_set_control_v1698(cats_hevc_abr_stream_v1698 *s,
-    const cats_hevc_abr_control_v1698 *r)
-{
-  if (!s || !s->base.encoder.input || s->base.encoder.finished || !cats_hevc__abr_valid_v1698(r))return -1;
-  s->control = *r;
-  s->balance_bytes = cats_hevc__abr_clip_v1698(s->balance_bytes, cats_hevc__abr_limit_v1698(r));
-  if (s->last_qp < r->qp_min)s->last_qp = r->qp_min;
-  if (s->last_qp > r->qp_max)s->last_qp = r->qp_max;
-  return 0;
-}
-/* v1725: enable actual per-picture QP refinement after the ordinary soft
- * ABR uniform search, only once per emitted GOP. The active ABR qp_min/max
- * bound every picture. use_budget=0 preserves the baseline payload bound;
- * use_budget=1 can consume unused soft budget, but never grows an already
- * over-budget baseline. Independent hard caps still apply. Zero disables.
- * The policy follows dynamic ABR range/rate changes automatically. */
-static inline int cats_hevc_abr_set_adaptive_v1725(cats_hevc_abr_stream_v1698 *s,
-    unsigned trial_limit, unsigned use_budget)
-{
-  if (!s || !s->base.encoder.input || s->base.encoder.finished || trial_limit > 64u || use_budget > 1u ||
-      (!trial_limit && use_budget))return -1;
-  s->adaptive_trial_limit = trial_limit;
-  s->adaptive_use_budget = use_budget;
-  return 0;
-}
-static inline int cats_hevc_abr_set_caps_v1698(cats_hevc_abr_stream_v1698 *s,
-    size_t max_group_bytes, size_t max_au_bytes, size_t max_fragment_bytes)
-{
-  cats_hevc_stream_control_v1643 c;
-  if (!s || !s->base.encoder.input || s->base.encoder.finished || (!s->fmp4 && max_fragment_bytes))return -1;
-  c = s->base.encoder.config.control;
-  c.max_group_bytes = max_group_bytes;
-  c.max_au_bytes = max_au_bytes;
-  return s->fmp4 ? cats_hevc_fmp4_stream_set_control_v1644(&s->base, &c, max_fragment_bytes) :
-         cats_hevc_stream_set_control_v1643(&s->base.encoder, &c);
-}
-static inline int cats_hevc__abr_trial_v1698(cats_hevc_fmp4_stream_v1644 *t, unsigned fmp4,
-    const void *frame, size_t samples, unsigned end, uint8_t **out, cats_hevc_fmp4_packet_v1644 *m)
-{
-  int rc;
-  if (fmp4)return cats_hevc_fmp4_stream_push_v1644(t, frame, samples, end, out, m);
-  memset(m, 0, sizeof(*m));
-  rc = cats_hevc_stream_push_v1643(&t->encoder, frame, samples, end, out, &m->hevc);
-  if (!rc) {
-    m->bytes = m->fragment_bytes = m->hevc.bytes;
-    m->total_bytes = m->hevc.total_bytes;
-    m->decode_time = m->hevc.first_frame * t->encoder.config.codec.fps_den;
-  }
-  return rc;
-}
-/* Bounded measured search. Start at the previous selected QP, then bisect.
- * Among tested candidates prefer the lowest QP meeting the soft budget;
- * otherwise choose the smallest valid ES (ties: lower QP). Size is not
- * necessarily monotone; this is a heuristic, not exhaustive optimization. */
-static inline int cats_hevc_abr_push_v1698(cats_hevc_abr_stream_v1698 *s,
-    const void *frame, size_t samples, unsigned end, uint8_t **out, cats_hevc_abr_packet_v1698 *meta)
-{
-  cats_hevc_abr_packet_v1698 m;
-  cats_hevc_fmp4_packet_v1644 cm;
-  cats_hevc_fmp4_stream_v1644 t, best;
-  uint8_t *p = NULL,*chosen = NULL;
-  size_t count, best_bytes = 0;
-  uint64_t num, den, grant, frac, budget;
-  int64_t available, limit;
-  int lo, hi, q, bestq = -1, fit = 0, rc, last = -4;
-  unsigned trials = 0;
-  if (!s || !s->base.encoder.input || s->base.encoder.finished || !out || !meta || end > 1 ||
-      (frame ? samples != s->base.encoder.frame_samples : (!end || samples)) ||
-      s->base.encoder.pending >= s->base.encoder.config.gop)return -1;
-  count = s->base.encoder.pending + (frame != NULL);
-  memset(&m, 0, sizeof(m));
-  m.grant_total = s->grant_total;
-  m.wire_bytes = s->wire_bytes;
-  m.balance_bytes = s->balance_bytes;
-  if (!count || (!end && count < s->base.encoder.config.gop)) {
-    t = s->base;
-    rc = cats_hevc__abr_trial_v1698(&t, s->fmp4, frame, samples, end, &p, &m.packet);
-    if (rc)return rc;
-    /* No GOP emission in this branch. */
-    if (p) {
-      free(p);
-      return -2;
-    }
-    s->base = t;
-    *out = NULL;
-    *meta = m;
-    return 0;
-  }
-  num = (uint64_t)s->control.target_bps * s->base.encoder.config.codec.fps_den * count + s->fraction;
-  den = (uint64_t)s->base.encoder.config.codec.fps_num * 8u;
-  grant = num / den;
-  frac = num % den;
-  /* Config limits bound grant well below INT64_MAX. */
-  if (grant > UINT64_MAX - s->grant_total || grant > (uint64_t)(INT64_MAX - INT64_C(4294967295)))return -1;
-  available = (int64_t)grant + s->balance_bytes;
-  budget = available > 0 ? (uint64_t)available : 0;
-  lo = (int)s->control.qp_min;
-  hi = (int)s->control.qp_max;
-  q = (int)s->last_qp;
-  while (lo <= hi && trials < 8) {
-    t = s->base;
-    t.encoder.config.codec.qp = (unsigned)q;
-    t.encoder.config.control.max_qp = (unsigned)q;
-    if (s->adaptive_trial_limit)t.encoder.adaptive_trial_limit = 0;
-    p = NULL;
-    ++trials;
-    rc = cats_hevc__abr_trial_v1698(&t, s->fmp4, frame, samples, end, &p, &cm);
-    if (rc) {
-      free(p);
-      if (rc != -3 && rc != -4) {
-        free(chosen);
-        return rc;
-      }
-      last = rc;
-      lo = q + 1;
-    } else {
-      size_t n = cm.hevc.bytes;
-      int fits = (uint64_t)n <= budget;
-      if (!p || !n) {
-        free(p);
-        free(chosen);
-        return -2;
-      }
-      if (bestq < 0 || (fits && (!fit || q < bestq)) || (!fits && !fit && (n < best_bytes || (n == best_bytes && q < bestq)))) {
-        free(chosen);
-        chosen = p;
-        p = NULL;
-        best = t;
-        bestq = q;
-        best_bytes = n;
-        fit = fits;
-        m.packet = cm;
-      }
-      free(p);
-      if (fits)hi = q - 1;
-      else lo = q + 1;
-    }
-    if (lo <= hi)q = lo + (hi - lo) / 2;
-  }
-  if (bestq < 0)return last;
-  if (s->adaptive_trial_limit) {
-    /* Replay the selected uniform-QP GOP once with v1724 refinement.
-     * No candidate ever commits the shared input buffer's logical state.
-     * Cap the optional search to available soft bytes only when the
-     * baseline fits. A soft miss is not a hard error. */
-    uint64_t refine_cap = s->adaptive_use_budget && fit ? budget : (uint64_t)best_bytes;
-    unsigned use_budget = s->adaptive_use_budget && fit;
-    t = s->base;
-    t.encoder.config.codec.qp = (unsigned)bestq;
-    t.encoder.config.control.max_qp = s->control.qp_max;
-    /* Replay the selected chroma pair, not the entire optional search.
-     * This keeps the known feasible baseline under the tighter replay cap
-     * even if a previous optional candidate failed allocation. */
-    if (m.packet.hevc.chroma_evaluated_v1780) {
-      t.encoder.chroma_cb_v1780 = m.packet.hevc.chroma_cb_v1780;
-      t.encoder.chroma_cr_v1780 = m.packet.hevc.chroma_cr_v1780;
-      t.encoder.chroma_mask_v1780 = 0;
-    }
-    if (refine_cap <= SIZE_MAX && (!t.encoder.config.control.max_group_bytes ||
-                                   refine_cap < t.encoder.config.control.max_group_bytes))
-      t.encoder.config.control.max_group_bytes = (size_t)refine_cap;
-    rc = cats_hevc_stream_set_adaptive_v1724(&t.encoder, s->control.qp_min,
-         s->adaptive_trial_limit, use_budget);
-    if (rc) {
-      free(chosen);
-      return rc;
-    }
-    p = NULL;
-    rc = cats_hevc__abr_trial_v1698(&t, s->fmp4, frame, samples, end, &p, &cm);
-    if (rc) {
-      /* Optional optimization may fail e.g. an allocation or a mux
-       * envelope check. Keep the known-valid original result. */
-      free(p);
-      m.adaptive_fallback = 1;
-    } else {
-      /* Verify the replayed baseline and final invariants before
-       * replacing the original output. The baseline must have the
-       * same uniform QP, exact payload bytes and reconstruction SSE. */
-      uint64_t base_sse = cats_hevc__gop_sse_v1724(&m.packet.hevc.quality);
-      uint64_t new_sse = cats_hevc__gop_sse_v1724(&cm.hevc.quality);
-      if (!p || !cm.hevc.bytes || cm.hevc.qp != (unsigned)bestq ||
-          cm.hevc.adaptive_baseline_bytes != best_bytes || cm.hevc.adaptive_baseline_sse != base_sse ||
-          (uint64_t)cm.hevc.bytes > refine_cap || new_sse > base_sse ||
-          cm.hevc.quality.min_qp < s->control.qp_min || cm.hevc.quality.max_qp > s->control.qp_max) {
-        free(p);
-        free(chosen);
-        return -2;
-      }
-      /* An unmodified baseline is retained verbatim, including the
-       * original mux output. Report the refinement measurements. */
-      if (cm.hevc.adaptive_accepted) {
-        cm.hevc.byte_cap = m.packet.hevc.byte_cap; /* report original hard cap */
-        /* Preserve the original measured chroma portfolio report. */
-        cm.hevc.chroma_cb_v1780 = m.packet.hevc.chroma_cb_v1780;
-        cm.hevc.chroma_cr_v1780 = m.packet.hevc.chroma_cr_v1780;
-        cm.hevc.chroma_selected_v1780 = m.packet.hevc.chroma_selected_v1780;
-        cm.hevc.chroma_evaluated_v1780 = m.packet.hevc.chroma_evaluated_v1780;
-        cm.hevc.chroma_eligible_v1780 = m.packet.hevc.chroma_eligible_v1780;
-        cm.hevc.chroma_failed_v1780 = m.packet.hevc.chroma_failed_v1780;
-        memcpy(cm.hevc.chroma_bytes_v1780, m.packet.hevc.chroma_bytes_v1780, sizeof(cm.hevc.chroma_bytes_v1780));
-        memcpy(cm.hevc.chroma_sse_v1780, m.packet.hevc.chroma_sse_v1780, sizeof(cm.hevc.chroma_sse_v1780));
-        free(chosen);
-        chosen = p;
-        best = t;
-        best_bytes = cm.hevc.bytes;
-        m.packet = cm;
-      } else {
-        free(p);
-        m.packet.hevc.adaptive_baseline_bytes = cm.hevc.adaptive_baseline_bytes;
-        m.packet.hevc.adaptive_baseline_sse = cm.hevc.adaptive_baseline_sse;
-        m.packet.hevc.adaptive_byte_cap = cm.hevc.adaptive_byte_cap;
-        m.packet.hevc.adaptive_trials = cm.hevc.adaptive_trials;
-      }
-      fit = (uint64_t)best_bytes <= budget;
-    }
-  }
-  if (best_bytes > (uint64_t)INT64_MAX || m.packet.bytes > UINT64_MAX - s->wire_bytes) {
-    free(chosen);
-    return -1;
-  }
-  /* Saturate without signed overflow, even for extreme theoretical sizes. */
-  limit = cats_hevc__abr_limit_v1698(&s->control);
-  if (available < 0 && best_bytes > (uint64_t)(INT64_MAX + available))m.balance_bytes = -limit;
-  else m.balance_bytes = cats_hevc__abr_clip_v1698(available - (int64_t)best_bytes, limit);
-  /* Restore the immutable base QP/config. In-band PPS belongs to the
-   * selected GOP; hev1 permits updated parameter sets in subsequent GOPs. */
-  best.encoder.config = s->base.encoder.config;
-  best.encoder.adaptive_min_qp = s->base.encoder.adaptive_min_qp;
-  best.encoder.adaptive_trial_limit = s->base.encoder.adaptive_trial_limit;
-  best.encoder.adaptive_use_budget = s->base.encoder.adaptive_use_budget;
-  best.encoder.chroma_cb_v1780 = s->base.encoder.chroma_cb_v1780;
-  best.encoder.chroma_cr_v1780 = s->base.encoder.chroma_cr_v1780;
-  best.encoder.chroma_mask_v1780 = s->base.encoder.chroma_mask_v1780;
-  s->base = best;
-  s->last_qp = (unsigned)bestq;
-  s->fraction = frac;
-  s->grant_total += grant;
-  s->wire_bytes += m.packet.bytes;
-  s->balance_bytes = m.balance_bytes;
-  m.grant_bytes = grant;
-  m.budget_bytes = budget;
-  m.grant_total = s->grant_total;
-  m.wire_bytes = s->wire_bytes;
-  m.trials = trials;
-  m.over_budget = !fit;
-  *out = chosen;
-  *meta = m;
-  return 0;
-}
-static inline int cats_hevc_abr_flush_group_v1698(cats_hevc_abr_stream_v1698 *s,
-    uint8_t **out, cats_hevc_abr_packet_v1698 *meta)
-{
-  int rc;
-  if (!s || !s->base.encoder.pending)return -1;
-  rc = cats_hevc_abr_push_v1698(s, NULL, 0, 1, out, meta);
-  if (!rc) {
-    s->base.encoder.finished = 0;
-    meta->packet.hevc.final_packet = 0;
-  }
-  return rc;
-}
-
-/* v1757 (MPL-2.0): source-driven closed-GOP scene segmentation. Existing
- * native encoder/mux writes the actual bitstream. Normalize each plane
- * separately to detect chroma-only cuts. On a cut, emit the previous GOP
- * and buffer the incoming frame as the next GOP's first frame. When enabled,
- * EOF must be a separate NULL,0,1 push. No extra allocation or cross-GOP
- * references. State/input/output must be disjoint. Errors preserve pending
- * frames, logical state and caller outputs. A heuristic, not semantic or RDO. */
-typedef struct {
-  unsigned min_gop, cut_percent;
-} cats_hevc_scene_options_v1757;
-typedef struct {
-  unsigned tested, cut, change_percent;
-} cats_hevc_scene_stats_v1757;
-static inline int cats_hevc__scene_check_v1757(const cats_hevc_stream_v1643 *s,
-    const void *frame, size_t samples, unsigned end, const cats_hevc_scene_options_v1757 *o,
-    cats_hevc_scene_stats_v1757 *m)
-{
-  size_t n[3], at = 0, i;
-  unsigned p, peak = 0, max;
-  const uint8_t *a,*b;
-  memset(m, 0, sizeof(*m));
-  if (!s || !s->input || s->finished || !o || end > 1 || s->pending >= s->config.gop ||
-      (frame ? samples != s->frame_samples : (!end || samples)) ||
-      (!o->min_gop && o->cut_percent) ||
-      (o->min_gop && (!o->cut_percent || o->cut_percent > 100 || o->min_gop > s->config.gop || (frame && end))))return -1;
-  if (o->min_gop && (s->config.search & CATS_HEVC_SEARCH_SCENECUT))return -1; /* one cut policy at a time */
-  max = (1u << s->config.depth) -1u;
-  if (frame && s->config.depth != 8) {
-    if ((uintptr_t)frame & 1u)return -1;
-    for (i = 0; i < samples; i++)if (((const uint16_t *)frame)[i] > max)return -1;
-  }
-  if (!o->min_gop || !frame || s->pending < o->min_gop)return 0;
-  n[0] = (size_t)s->config.codec.width * s->config.codec.height;
-  n[1] = n[2] = (s->frame_samples - n[0]) / 2;
-  a = s->input + (s->pending - 1) * s->frame_bytes;
-  b = (const uint8_t*)frame;
-  for (p = 0; p < 3; p++)if (n[p]) {
-      uint64_t sum = 0;
-      unsigned change;
-      for (i = 0; i < n[p]; i++) {
-        unsigned x = s->config.depth == 8 ? a[at + i] : ((const uint16_t*)a)[at + i];
-        unsigned y = s->config.depth == 8 ? b[at + i] : ((const uint16_t*)b)[at + i];
-        sum += x > y ? x - y : y - x;
-      }
-      change = (unsigned)(100u * sum / ((uint64_t)n[p] * max));
-      if (change > peak)peak = change;
-      at += n[p];
-    }
-  m->tested = 1;
-  m->change_percent = peak;
-  m->cut = peak >= o->cut_percent;
-  return 0;
-}
-static inline int cats_hevc_stream_scene_push_v1757(cats_hevc_stream_v1643 *s,
-    const void *frame, size_t samples, unsigned end, const cats_hevc_scene_options_v1757 *o,
-    uint8_t **out, cats_hevc_stream_packet_v1643 *meta, cats_hevc_scene_stats_v1757 *stats)
-{
-  cats_hevc_scene_stats_v1757 m;
-  cats_hevc_stream_v1643 *base;
-  int rc;
-  if (!s || !out || !meta)return -1;
-  base = s;
-  rc = cats_hevc__scene_check_v1757(base, frame, samples, end, o, &m);
-  if (rc)return rc;
-  if (m.cut) {
-    rc = cats_hevc_stream_flush_group_v1644(s, out, meta);
-    if (rc)return rc;
-    /* A validated frame fits the now-empty buffer; no further failure. */
-    memcpy(base->input, frame, base->frame_bytes);
-    base->pending = 1;
-  } else {
-    rc = cats_hevc_stream_push_v1643(s, frame, samples, end, out, meta);
-    if (rc)return rc;
-  }
-  if (stats) * stats = m;
-  return 0;
-}
-static inline int cats_hevc_fmp4_scene_push_v1757(cats_hevc_fmp4_stream_v1644 *s,
-    const void *frame, size_t samples, unsigned end, const cats_hevc_scene_options_v1757 *o,
-    uint8_t **out, cats_hevc_fmp4_packet_v1644 *meta, cats_hevc_scene_stats_v1757 *stats)
-{
-  cats_hevc_scene_stats_v1757 m;
-  cats_hevc_stream_v1643 *base;
-  int rc;
-  if (!s || !out || !meta)return -1;
-  base = &s->encoder;
-  rc = cats_hevc__scene_check_v1757(base, frame, samples, end, o, &m);
-  if (rc)return rc;
-  if (m.cut) {
-    rc = cats_hevc_fmp4_stream_flush_group_v1644(s, out, meta);
-    if (rc)return rc;
-    /* A validated frame fits the now-empty buffer; no further failure. */
-    memcpy(base->input, frame, base->frame_bytes);
-    base->pending = 1;
-  } else {
-    rc = cats_hevc_fmp4_stream_push_v1644(s, frame, samples, end, out, meta);
-    if (rc)return rc;
-  }
-  if (stats) * stats = m;
-  return 0;
-}
-static inline int cats_hevc_abr_scene_push_v1757(cats_hevc_abr_stream_v1698 *s,
-    const void *frame, size_t samples, unsigned end, const cats_hevc_scene_options_v1757 *o,
-    uint8_t **out, cats_hevc_abr_packet_v1698 *meta, cats_hevc_scene_stats_v1757 *stats)
-{
-  cats_hevc_scene_stats_v1757 m;
-  cats_hevc_stream_v1643 *base;
-  int rc;
-  if (!s || !out || !meta)return -1;
-  base = &s->base.encoder;
-  rc = cats_hevc__scene_check_v1757(base, frame, samples, end, o, &m);
-  if (rc)return rc;
-  if (m.cut) {
-    rc = cats_hevc_abr_flush_group_v1698(s, out, meta);
-    if (rc)return rc;
-    /* A validated frame fits the now-empty buffer; no further failure. */
-    memcpy(base->input, frame, base->frame_bytes);
-    base->pending = 1;
-  } else {
-    rc = cats_hevc_abr_push_v1698(s, frame, samples, end, out, meta);
-    if (rc)return rc;
-  }
-  if (stats) * stats = m;
-  return 0;
-}
-
-/* v1764 (MPL-2.0): measured, optional closed-GOP B-depth selection.
- * Every candidate is produced by the existing native codec and transport.
- * Only the selected candidate's clocks, controls and metadata are committed.
- * Caller objects must be disjoint; input beyond pending frames is scratch. */
-typedef struct {
-  unsigned policy, lambda_per_byte;
-} cats_hevc_b_options_v1764;
-typedef struct {
-  size_t bytes[4], wire_bytes[4];
-  uint64_t sse[4];
-  unsigned baseline_b, selected_b, evaluated_mask, eligible_mask, failed_mask;
-} cats_hevc_b_report_v1764;
-static inline int cats_hevc__b_valid_v1764(const cats_hevc_stream_v1643 *s, const cats_hevc_b_options_v1764 *o)
-{
-  return s && s->input && !s->finished && o && o->policy <= 2 && o->lambda_per_byte <= 1000000u &&
-         (o->policy == 2 || !o->lambda_per_byte) && (!o->policy ||
-             ((s->config.search & CATS_HEVC_SEARCH_FUTURE_B) && s->config.gop >= 3));
-}
-static inline unsigned cats_hevc__b_search_v1764(unsigned search, unsigned b)
-{
-  if (b == cats_hevc__future_count_v1528(search))return search;
-  search &= ~(unsigned)(CATS_HEVC_SEARCH_FUTURE_B2 | CATS_HEVC_SEARCH_FUTURE_B3 |
-                        CATS_HEVC_SEARCH_HIERARCHICAL_B | CATS_HEVC_SEARCH_TEMPORAL_LAYERS);
-  if (b == 2)search |= CATS_HEVC_SEARCH_FUTURE_B2;
-  else if (b == 3)search |= CATS_HEVC_SEARCH_FUTURE_B3;
-  else if (!b) {
-    search &= ~(unsigned)(CATS_HEVC_SEARCH_LOW_DELAY_B | CATS_HEVC_SEARCH_FUTURE_B |
-                          CATS_HEVC_SEARCH_B_QPEL | CATS_HEVC_SEARCH_WEIGHTED_B);
-    if (!(search & CATS_HEVC_SEARCH_WEIGHTED_P))search &= ~(unsigned)(CATS_HEVC_SEARCH_WP_ADAPT_DENOM |
-        CATS_HEVC_SEARCH_WP_FIXED_DENOM | CATS_HEVC_SEARCH_WP_DENOM_MASK);
-  }
-  return search;
-}
-/* Exact compare of e + lambda*n without overflowing a multiplication. */
-static inline int cats_hevc__b_better_v1764(uint64_t e, size_t n, uint64_t old_e, size_t old_n, unsigned lambda)
-{
-  uint64_t delta, bytes, product;
-  if (n == old_n)return e < old_e;
-  if (n < old_n) {
-    if (e <= old_e)return 1;
-    delta = e - old_e;
-    bytes = (uint64_t)(old_n - n);
-    if (lambda && bytes > UINT64_MAX / lambda)return 1;
-    product = bytes * lambda;
-    return delta <= product; /* tie: prefer smaller bytes */
-  }
-  if (e >= old_e)return 0;
-  delta = old_e - e;
-  bytes = (uint64_t)(n - old_n);
-  if (lambda && bytes > UINT64_MAX / lambda)return 0;
-  return delta > bytes * lambda;
-}
-/* One adapter for both normal and soft-ABR states. The original future-B
- * configuration is the immutable track/reorder envelope; each trial has a
- * private logical state and uses the same pending source buffer. */
-static inline int cats_hevc__b_trial_v1764(cats_hevc_abr_stream_v1698 *t, unsigned soft,
-    const void *frame, size_t samples, unsigned end, uint8_t **out, cats_hevc_abr_packet_v1698 *m)
-{
-  if (soft)return cats_hevc_abr_push_v1698(t, frame, samples, end, out, m);
-  memset(m, 0, sizeof(*m));
-  return cats_hevc__abr_trial_v1698(&t->base, t->fmp4, frame, samples, end, out, &m->packet);
-}
-static inline int cats_hevc__b_push_v1764(cats_hevc_abr_stream_v1698 *s, unsigned soft,
-    const void *frame, size_t samples, unsigned end, const cats_hevc_b_options_v1764 *o,
-    const cats_hevc_scene_options_v1757 *scene, uint8_t **out, cats_hevc_abr_packet_v1698 *meta,
-    cats_hevc_b_report_v1764 *report, cats_hevc_scene_stats_v1757 *scene_stats)
-{
-  cats_hevc_abr_stream_v1698 best, t;
-  cats_hevc_abr_packet_v1698 m, cm;
-  cats_hevc_b_report_v1764 r;
-  cats_hevc_scene_stats_v1757 sc = {0, 0, 0};
-  const void *src = frame;
-  size_t ns = samples;
-  unsigned eof = end, search, maxb, b;
-  uint8_t *chosen = NULL,*p = NULL;
-  int rc;
-  if (!s || !out || !meta || !report || !cats_hevc__b_valid_v1764(&s->base.encoder, o))return -1;
-  if (scene) {
-    rc = cats_hevc__scene_check_v1757(&s->base.encoder, frame, samples, end, scene, &sc);
-    if (rc)return rc;
-    if (sc.cut) {
-      src = NULL;
-      ns = 0;
-      eof = 1;
-    }
-  }
-  if (src && s->base.encoder.config.depth != 8 && ((uintptr_t)src & 1u))return -1;
-  search = s->base.encoder.config.search;
-  maxb = search & CATS_HEVC_SEARCH_FUTURE_B ? cats_hevc__future_count_v1528(search) : 0;
-  memset(&r, 0, sizeof(r));
-  r.baseline_b = r.selected_b = maxb;
-  best = *s;
-  if (o->policy && best.base.encoder.config.codec.lossless && best.base.encoder.config.format == CATS_HEVC_400 && best.base.encoder.config.depth == 12)
-    best.base.encoder.avoid_mono12_pcm_v1764 = 1;
-  rc = cats_hevc__b_trial_v1764(&best, soft, src, ns, eof, &chosen, &m);
-  if (rc) {
-    free(chosen);
-    return rc;
-  }
-  if (chosen && m.packet.hevc.frames) {
-    size_t base_n = m.packet.hevc.bytes;
-    uint64_t base_e = cats_hevc__gop_sse_v1724(&m.packet.hevc.quality);
-    uint64_t soft_cap = soft ? (m.budget_bytes > base_n ? m.budget_bytes : (uint64_t)base_n) : UINT64_MAX;
-    r.bytes[maxb] = base_n;
-    r.wire_bytes[maxb] = m.packet.bytes;
-    r.sse[maxb] = base_e;
-    r.evaluated_mask = r.eligible_mask = 1u << maxb;
-    /* At most four independent, actual GOP trials. Short GOPs may have
-     * equal schedules; avoid redundant work on one/two-picture groups. */
-    if (o->policy && m.packet.hevc.frames > 2)for (b = maxb; b > 0;) {
-        unsigned alt = --b;
-        size_t n;
-        uint64_t e;
-        int take = 0;
-        t = *s;
-        t.base.encoder.config.search = cats_hevc__b_search_v1764(search, alt);
-        if (o->policy && t.base.encoder.config.codec.lossless && t.base.encoder.config.format == CATS_HEVC_400 && t.base.encoder.config.depth == 12)
-          t.base.encoder.avoid_mono12_pcm_v1764 = 1;
-        if (!cats_hevc_search_valid(t.base.encoder.config.search)) {
-          r.failed_mask |= 1u << alt;
-          continue;
-        }
-        p = NULL;
-        rc = cats_hevc__b_trial_v1764(&t, soft, src, ns, eof, &p, &cm);
-        if (rc || !p || cm.packet.hevc.frames != m.packet.hevc.frames) {
-          free(p);
-          r.failed_mask |= 1u << alt;
-          continue;
-        }
-        n = cm.packet.hevc.bytes;
-        e = cats_hevc__gop_sse_v1724(&cm.packet.hevc.quality);
-        r.evaluated_mask |= 1u << alt;
-        r.bytes[alt] = n;
-        r.wire_bytes[alt] = cm.packet.bytes;
-        r.sse[alt] = e;
-        if ((uint64_t)n <= soft_cap && (o->policy == 2 || (n <= base_n && e <= base_e && cm.packet.bytes <= r.wire_bytes[maxb]))) {
-          unsigned prev = r.selected_b;
-          r.eligible_mask |= 1u << alt;
-          if (o->policy == 1)take = n < r.bytes[prev] || (n == r.bytes[prev] && e < r.sse[prev]);
-          else take = cats_hevc__b_better_v1764(e, n, r.sse[prev], r.bytes[prev], o->lambda_per_byte);
-        }
-        if (take) {
-          free(chosen);
-          chosen = p;
-          p = NULL;
-          best = t;
-          m = cm;
-          r.selected_b = alt;
-        }
-        free(p);
-      }
-  }
-  /* The configured maximum is not a permanent change to the chosen depth. */
-  best.base.encoder.config.search = search;
-  best.base.encoder.avoid_mono12_pcm_v1764 = s->base.encoder.avoid_mono12_pcm_v1764;
-  if (sc.cut) {
-    best.base.encoder.finished = 0;
-    m.packet.hevc.final_packet = 0;
-    memcpy(best.base.encoder.input, frame, best.base.encoder.frame_bytes);
-    best.base.encoder.pending = 1;
-  }
-  *s = best;
-  *out = chosen;
-  *meta = m;
-  *report = r;
-  if (scene_stats) * scene_stats = sc;
-  return 0;
-}
-/* Initialize with existing v1643/v1644/v1698 init. 0 is legacy, 1 is
- * same-state non-increasing SSE and bytes, 2 is measured SSE+lambda*ES bytes.
- * NULL scene means no source-driven early split. All output is malloc-owned.
- * On failed baseline, no alternative is committed; failed optional trials
- * leave the valid baseline eligible. No ABI changes to packet structs. */
-static inline int cats_hevc_stream_b_push_v1764(cats_hevc_stream_v1643 *s,
-    const void *frame, size_t samples, unsigned end, const cats_hevc_b_options_v1764 *o,
-    const cats_hevc_scene_options_v1757 *scene, uint8_t **out, cats_hevc_stream_packet_v1643 *meta,
-    cats_hevc_b_report_v1764 *report, cats_hevc_scene_stats_v1757 *scene_stats)
-{
-  cats_hevc_abr_stream_v1698 t;
-  cats_hevc_abr_packet_v1698 m;
-  int rc;
-  if (!s || !meta)return -1;
-  memset(&t, 0, sizeof(t));
-  t.base.encoder = *s;
-  rc = cats_hevc__b_push_v1764(&t, 0, frame, samples, end, o, scene, out, &m, report, scene_stats);
-  if (!rc) {
-    *s = t.base.encoder;
-    *meta = m.packet.hevc;
-  }
-  return rc;
-}
-static inline int cats_hevc_fmp4_b_push_v1764(cats_hevc_fmp4_stream_v1644 *s,
-    const void *frame, size_t samples, unsigned end, const cats_hevc_b_options_v1764 *o,
-    const cats_hevc_scene_options_v1757 *scene, uint8_t **out, cats_hevc_fmp4_packet_v1644 *meta,
-    cats_hevc_b_report_v1764 *report, cats_hevc_scene_stats_v1757 *scene_stats)
-{
-  cats_hevc_abr_stream_v1698 t;
-  cats_hevc_abr_packet_v1698 m;
-  int rc;
-  if (!s || !meta)return -1;
-  memset(&t, 0, sizeof(t));
-  t.base = *s;
-  t.fmp4 = 1;
-  rc = cats_hevc__b_push_v1764(&t, 0, frame, samples, end, o, scene, out, &m, report, scene_stats);
-  if (!rc) {
-    *s = t.base;
-    *meta = m.packet;
-  }
-  return rc;
-}
-static inline int cats_hevc_abr_b_push_v1764(cats_hevc_abr_stream_v1698 *s,
-    const void *frame, size_t samples, unsigned end, const cats_hevc_b_options_v1764 *o,
-    const cats_hevc_scene_options_v1757 *scene, uint8_t **out, cats_hevc_abr_packet_v1698 *meta,
-    cats_hevc_b_report_v1764 *report, cats_hevc_scene_stats_v1757 *scene_stats)
-{
-  return cats_hevc__b_push_v1764(s, 1, frame, samples, end, o, scene, out, meta, report, scene_stats);
-}
 
 #ifdef __cplusplus
 }
@@ -12262,13 +9507,37 @@ static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t
 
 static inline int cats_hevc_video_decode(const uint8_t *src, size_t n, cats_video *out);
 
+/* Annex B stream, 8-bit 4:2:0 (BT.601), a key frame every 12 pictures. The raw stream carries no frame rate for decoders to read back. */
+static inline int cats_hevc__video_encode(const cats_video *in, const cats_options *opt, int mp4, uint8_t **out, size_t *out_n)
+{
+  cats_hevc_config c;
+  cats_hevc_stats st;
+  if (!in || !in->rgba || !in->width || !in->height || !in->frames || !out || !out_n) return CATS_ERR_ARG;
+  if ((in->width | in->height) & 1) return CATS_ERR_UNSUPPORTED;
+  size_t px = (size_t)in->width * in->height, one = px * 3 / 2;
+  int q = opt && opt->quality > 0 ? opt->quality : 75;
+  if (q > 100) q = 100;
+  memset(&c, 0, sizeof c);
+  c.width = in->width;
+  c.height = in->height;
+  c.qp = (unsigned)(48 - q * 40 / 100); /* 75: 18, 50: 28 */
+  c.fps_num = in->fps_num && in->fps_den ? in->fps_num : 25;
+  c.fps_den = in->fps_num && in->fps_den ? in->fps_den : 1;
+  uint8_t *yuv = in->frames > SIZE_MAX / one ? NULL : (uint8_t *)malloc(one * in->frames);
+  if (!yuv) return CATS_ERR_NOMEM;
+  for (size_t f = 0; f < in->frames; f++) cats__rgba_to_i420(in->rgba + f * px * 4, in->width, in->height, yuv + f * one);
+  int rc = mp4 ? cats_hevc_encode_ip_mp4(yuv, one * in->frames, in->frames, &c, 12, 8, out, out_n, &st)
+               : cats_hevc_encode_ip_annexb(yuv, one * in->frames, in->frames, &c, 12, 8, out, out_n, &st);
+  free(yuv);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
+}
 static inline int cats_hevc_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
-  (void)in;
-  (void)opt;
-  (void)out;
-  (void)out_n;
-  return CATS_ERR_UNSUPPORTED;
+  return cats_hevc__video_encode(in, opt, 0, out, out_n);
+}
+static inline int cats_hevc_mp4_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  return cats_hevc__video_encode(in, opt, 1, out, out_n);
 }
 #endif /* CATS_HEVC_API_V1 */
 
@@ -12281,6 +9550,7 @@ static inline int cats_hevc_video_encode(const cats_video *in, const cats_option
  * profiles (merge/AMVP/TMVP, 8-tap/4-tap interpolation, weighted prediction, long-term references).
  * Range-extension tools combined with inter prediction (cross-component prediction, explicit RDPCM) and tiles are not supported.
  * ITU-T H.265 clauses 7, 8.4, 8.6, 8.7 and 9.3. */
+#include "cats_simd128.h"
 #define CATS_HEVC_DEC_OK 0
 #define CATS_HEVC_DEC_ERROR (-1)
 #define CATS_HEVC_DEC_UNSUPPORTED (-2)
@@ -12900,32 +10170,46 @@ static const uint8_t chd_ctx_init_i[CHD_C_COUNT_I] = {
   154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+#define CHD_AI static inline __attribute__((always_inline))
+#else
+#define CHD_AI static inline
+#endif
+/* the arithmetic decoder without its contexts: small enough for a local copy to stay in registers */
 typedef struct {
   const uint8_t *p; size_t n, pos; /* pos in bytes */
-  unsigned range, offset;
-  int bits_left; unsigned cur;
+  uint64_t value;          /* ivlOffset followed by `bits` bits read ahead */
+  unsigned range; int bits;
+} chd_eng;
+typedef struct {
+  chd_eng e;
+  const uint8_t *trans;    /* [(state<<1|mps)<<1 | (the bin is the LPS)]: next state */
   uint8_t st[CHD_C_COUNT]; /* (state<<1)|mps */
   uint8_t stat_coeff[4];
-  int err;
 } chd_cabac;
 
-static inline unsigned chd_cabac_bit(chd_cabac *c)
+CHD_AI void chd_eng_fill(chd_eng *c)
 {
-  if (c->bits_left == 0) {
-    if (c->pos >= c->n) { c->err = 1; c->cur = 0; }
-    else c->cur = c->p[c->pos];
-    c->pos++;
-    c->bits_left = 8;
-  }
-  c->bits_left--;
-  return (c->cur >> c->bits_left) & 1u;
+  uint32_t v = 0;                    /* zeros past the end, see chd_cabac_over() */
+  if (c->pos + 4 <= c->n) {
+    const uint8_t *p = c->p + c->pos;
+    v = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+  } else for (size_t i = 0; i < 4; i++) v = v << 8 | (c->pos + i < c->n ? c->p[c->pos + i] : 0u);
+  c->value = c->value << 32 | v;
+  c->pos += 4;
+  c->bits += 32;
+}
+/* more bits were consumed than the data holds */
+static inline int chd_cabac_over(const chd_cabac *c)
+{
+  return c->e.pos > c->e.n && (c->e.pos - c->e.n) * 8 > (size_t)c->e.bits;
 }
 
 static void chd_cabac_start(chd_cabac *c, const uint8_t *p, size_t n, size_t pos)
 {
-  int i;
-  c->p = p; c->n = n; c->pos = pos; c->bits_left = 0; c->cur = 0; c->range = 510; c->offset = 0; c->err = 0;
-  for (i = 0; i < 9; i++) c->offset = (c->offset << 1) | chd_cabac_bit(c);
+  chd_eng *e = &c->e;
+  e->p = p; e->n = n; e->pos = pos; e->range = 510; e->value = 0; e->bits = -9;
+  chd_eng_fill(e);
 }
 
 /* initValue of context i for initType t (0 = I, 1 = P, 2 = B), H.265 tables 9-5 to 9-37 */
@@ -12988,42 +10272,49 @@ static void chd_cabac_init_ctx(chd_cabac *c, int slice_qp, unsigned init_type)
   memset(c->stat_coeff, 0, sizeof c->stat_coeff);
 }
 
-static inline unsigned chd_dec(chd_cabac *c, int ctx)
+CHD_AI unsigned chd_bin(chd_eng *c, uint8_t *ctx, const uint8_t *trans)
 {
-  unsigned s = c->st[ctx] >> 1, mps = c->st[ctx] & 1, lps = cats_hevc__lps[s][(c->range >> 6) & 3], bin;
-  c->range -= lps;
-  if (c->offset >= c->range) {
-    bin = !mps; c->offset -= c->range; c->range = lps;
-    if (s == 0) mps = 1 - mps;
-    s = cats_hevc__next_lps[s];
-  } else {
-    bin = mps;
-    if (s < 62) s++;
-  }
-  c->st[ctx] = (uint8_t)((s << 1) | mps);
-  while (c->range < 256) { c->range <<= 1; c->offset = (c->offset << 1) | chd_cabac_bit(c); }
-  return bin;
+  const unsigned st = *ctx;
+  const uint32_t lps = cats_hevc__lps[st >> 1][(c->range >> 6) & 3], mps = c->range - lps;
+  const uint64_t lim = (uint64_t)mps << c->bits, less = c->value >= lim, mask = 0 - less;   /* no branch: the outcome is close to random */
+  const uint32_t r = mps ^ ((mps ^ lps) & (uint32_t)mask);
+  int n = 0;
+#if defined(__GNUC__) || defined(__clang__)
+  n = __builtin_clz(r) - 23;
+#else
+  while ((r << n) < 256) n++;
+#endif
+  c->value -= lim & mask;
+  c->range = r << n;
+  *ctx = trans[st * 2 + less];
+  if ((c->bits -= n) < 0) chd_eng_fill(c);
+  return (st ^ (unsigned)less) & 1u;
 }
-
-static inline unsigned chd_bypass(chd_cabac *c)
+CHD_AI unsigned chd_byp(chd_eng *c)
 {
-  c->offset = (c->offset << 1) | chd_cabac_bit(c);
-  if (c->offset >= c->range) { c->offset -= c->range; return 1; }
-  return 0;
+  if (--c->bits < 0) chd_eng_fill(c);
+  const uint64_t lim = (uint64_t)c->range << c->bits, mask = 0 - (uint64_t)(c->value >= lim);
+  c->value -= lim & mask;
+  return (unsigned)mask & 1u;
 }
-
+static inline unsigned chd_dec(chd_cabac *c, int ctx) { return chd_bin(&c->e, c->st + ctx, c->trans); }
+static inline unsigned chd_bypass(chd_cabac *c) { return chd_byp(&c->e); }
 static inline unsigned chd_bypass_n(chd_cabac *c, unsigned n)
 {
   unsigned v = 0;
-  while (n--) v = (v << 1) | chd_bypass(c);
+  while (n--) v = (v << 1) | chd_byp(&c->e);
   return v;
 }
 
 static inline unsigned chd_terminate(chd_cabac *c)
 {
-  c->range -= 2;
-  if (c->offset >= c->range) return 1;
-  while (c->range < 256) { c->range <<= 1; c->offset = (c->offset << 1) | chd_cabac_bit(c); }
+  chd_eng *e = &c->e;
+  e->range -= 2;
+  if (e->value >= (uint64_t)e->range << e->bits) return 1;
+  if (e->range < 256) {
+    e->range <<= 1;
+    if (--e->bits < 0) chd_eng_fill(e);
+  }
   return 0;
 }
 
@@ -13031,7 +10322,9 @@ static inline unsigned chd_terminate(chd_cabac *c)
  * only the zero alignment bits remain. */
 static void chd_cabac_finish(chd_cabac *c)
 {
-  c->bits_left = 0;
+  c->e.pos -= (size_t)(c->e.bits >> 3);
+  c->e.value = 0;
+  c->e.bits = 0;
 }
 
 
@@ -13042,8 +10335,9 @@ typedef struct { int16_t mv[2][2]; int32_t poc[2]; int8_t ref[2]; uint8_t lt; } 
 
 /* a decoded picture held in the DPB */
 typedef struct {
-  uint16_t *pl[3]; chd_mf *mf;
-  unsigned pw[3], ph[3], stride[3];
+  uint8_t *pl[3]; chd_mf *mf; /* one byte per sample when both bit depths are 8, else uint16_t; kept while the slot is unused */
+  size_t pl_cap[3], mf_cap;
+  unsigned pw[3], ph[3], stride[3], hbd; /* strides count samples; hbd: 1 for 16-bit samples */
   unsigned fmt, bdy, bdc, width, height, crop_l, crop_t, has_colour, full_range, matrix;
   int poc, ref, out, used; /* ref: 0 unused, 1 short-term, 2 long-term */
   unsigned cvs;
@@ -13053,7 +10347,7 @@ typedef struct {
 typedef struct {
   const chd_sps *sps; const chd_pps *pps; chd_slice sl;
   chd_cabac cb;
-  uint16_t *pl[3]; unsigned pw[3], ph[3], stride[3]; /* plane geometry */
+  uint8_t *pl[3]; unsigned pw[3], ph[3], stride[3], hbd; /* those of the picture being decoded */
   unsigned ctb, ctbs_w, ctbs_h, minw, minh; /* minw/minh: 4x4 unit grid */
   unsigned subw, subh; /* chroma subsampling shifts */
   uint16_t *cus;        /* slice index + 1 of the CU covering each 4x4 unit */
@@ -13071,17 +10365,33 @@ typedef struct {
   int cu_transquant_bypass, qg_x, qg_y, cu_pcm;
   unsigned qg_log2;
   uint8_t cur_ipm[4], cur_chroma_mode[4]; int cur_part_nxn;
-  int32_t coef[32 * 32]; int32_t res[32 * 32]; int32_t tmp[32 * 32];
-  uint16_t ref[2][3 * 64 + 8];
+  int16_t coef[32 * 32], res[32 * 32], tmp[32 * 32];
   chd_mf *mf; uint8_t *aux; /* aux: bit0 cu_skip_flag, bit1 luma TU has coefficients */
   chd_pic *rp[2][16]; int rpoc[2][16]; uint8_t rlt[2][16]; int cur_poc, no_backward; chd_pic *colpic;
   int cur_inter, cur_part;
-  int16_t mcp[2][64 * 64];
+  int16_t mcp[2][64 * 64 + 8]; /* vector kernels write whole groups of eight */
   chd_cabac saved_cb, wpp_cb; int have_saved;
   uint8_t scan_tab[3][4][64][2]; /* scan, log2 size, coefficient, coordinate */
+  uint8_t scan_inv[3][4][64];    /* scan, log2 size, position y * n + x: index in the scan */
+  uint8_t scan4[3][16];          /* scan, coefficient: position y * 4 + x in a 4x4 sub-block */
+  uint8_t sig_ctx[4][16];        /* coded neighbour sub-blocks (bit 0 right, bit 1 below), position: context offset */
+  uint8_t trans[256];
+  int32_t dct_pair[3][16][16];   /* log2 size - 3, output sample, pair of rows: multipliers of chd_idct_pass */
+  uint8_t *sao_src; size_t sao_cap; /* unfiltered samples of a plane */
+  int ssse3;
   int err;
 } chd_ctx;
 
+static const uint8_t chd_dct_u[32] = {64, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75, 73, 70, 67,
+                                      64, 61, 57, 54, 50, 46, 43, 38, 36, 31, 25, 22, 18, 13, 9, 4};
+static inline int chd_dct_m(unsigned k, unsigned n)
+{
+  unsigned m = (((2 * n + 1) * k) & 127);
+  int sign = 1;
+  if (m > 64) m = 128 - m;
+  if (m > 32) { sign = -1; m = 64 - m; }
+  return sign * (int)chd_dct_u[m];
+}
 static void chd_init_tables(chd_ctx *d)
 {
   unsigned lg, i, x, y;
@@ -13100,45 +10410,158 @@ static void chd_init_tables(chd_ctx *d)
       d->scan_tab[1][lg][i][0] = (uint8_t)x; d->scan_tab[1][lg][i][1] = (uint8_t)y;
       d->scan_tab[2][lg][i][0] = (uint8_t)y; d->scan_tab[2][lg][i][1] = (uint8_t)x;
     }
+    for (unsigned s = 0; s < 3; s++)
+      for (i = 0; i < blk * blk; i++) {
+        d->scan_inv[s][lg][d->scan_tab[s][lg][i][1] * blk + d->scan_tab[s][lg][i][0]] = (uint8_t)i;
+        if (lg == 2) d->scan4[s][i] = (uint8_t)(d->scan_tab[s][2][i][1] * 4 + d->scan_tab[s][2][i][0]);
+      }
   }
+  for (i = 0; i < 16; i++) {
+    x = i & 3; y = i >> 2;
+    d->sig_ctx[0][i] = x + y == 0 ? 2 : x + y < 3 ? 1 : 0;
+    d->sig_ctx[1][i] = y == 0 ? 2 : y == 1 ? 1 : 0;
+    d->sig_ctx[2][i] = x == 0 ? 2 : x == 1 ? 1 : 0;
+    d->sig_ctx[3][i] = 2;
+  }
+  for (i = 0; i < 128; i++) {
+    const unsigned s = i >> 1, mps = i & 1;
+    d->trans[i * 2] = (uint8_t)(s < 62 ? i + 2 : i);
+    d->trans[i * 2 + 1] = (uint8_t)(cats_hevc__next_lps[s] << 1 | (s ? mps : !mps));
+  }
+  d->cb.trans = d->trans;
+  for (lg = 3; lg < 6; lg++)       /* even rows j, j + 2 in pair j / 2, odd rows j + 1, j + 3 in the next one */
+    for (y = 0; y < 1u << (lg - 1); y++)
+      for (i = 0; i < 1u << (lg - 1); i++) {
+        const unsigned a = (i & ~1u) * 2 + (i & 1), step = 32u >> lg;
+        d->dct_pair[lg - 3][y][i] = (int32_t)((uint32_t)(uint16_t)chd_dct_m(a * step, y) | (uint32_t)(uint16_t)chd_dct_m((a + 2) * step, y) << 16);
+      }
+#ifdef CATS_SSSE3_FN
+  d->ssse3 = __builtin_cpu_supports("ssse3") != 0;
+#endif
+}
+
+/* samples of either size; hbd: 16 bits */
+static inline int chd_px(const uint8_t *p, ptrdiff_t i, unsigned hbd) { return hbd ? ((const uint16_t *)(const void *)p)[i] : p[i]; }
+static inline void chd_put(uint8_t *p, ptrdiff_t i, unsigned hbd, int v)
+{
+  if (hbd) ((uint16_t *)(void *)p)[i] = (uint16_t)v;
+  else p[i] = (uint8_t)v;
+}
+static inline uint8_t *chd_at(const chd_ctx *d, unsigned c, size_t x, size_t y) { return d->pl[c] + ((y * d->stride[c] + x) << d->hbd); }
+/* w samples of a decoded picture from (x, y) on, reduced to 8 bits */
+static inline void chd_pic_row8(const chd_pic *p, unsigned c, size_t x, size_t y, uint8_t *dst, size_t w)
+{
+  const uint8_t *s = p->pl[c] + ((y * p->stride[c] + x) << p->hbd);
+  if (!p->hbd) memcpy(dst, s, w);
+  else for (size_t i = 0; i < w; i++) dst[i] = (uint8_t)(((const uint16_t *)(const void *)s)[i] >> ((c ? p->bdc : p->bdy) - 8));
 }
 
 /* ---- transforms ---- */
-static const uint8_t chd_dct_u[32] = {64, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75, 73, 70, 67,
-                                      64, 61, 57, 54, 50, 46, 43, 38, 36, 31, 25, 22, 18, 13, 9, 4};
-static inline int chd_dct_m(unsigned k, unsigned n)
-{
-  unsigned m = (((2 * n + 1) * k) & 127);
-  int sign = 1;
-  if (m > 64) m = 128 - m;
-  if (m > 32) { sign = -1; m = 64 - m; }
-  return sign * (int)chd_dct_u[m];
-}
 static const int8_t chd_dst_m[4][4] = {{29, 55, 74, 84}, {74, 74, 0, -74}, {84, -29, -74, 55}, {55, -84, 74, -29}};
 
 static inline int32_t chd_clip16(int64_t v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : (int32_t)v; }
 
-/* inverse 2-D transform of c (n x n, row-major [y*n+x]) into r */
-static void chd_inv_transform(const int32_t *c, int32_t *r, int32_t *tmp, unsigned log2, int dst, unsigned bit_depth)
+/* inverse 2-D transform of c (n x n, row-major [y*n+x]) into r; the sums of conformant streams fit 32 bits */
+static void chd_inv_transform_c(const int16_t *c, int16_t *r, int16_t *tmp, unsigned log2, int dst, unsigned bit_depth, unsigned nx, unsigned ny)
 {
   unsigned n = 1u << log2, x, y, j, step = 32u >> log2;
   int shift2 = 20 - (int)bit_depth;
-  for (x = 0; x < n; x++) {
-    unsigned last = 0;
-    for (j = 0; j < n; j++) if (c[j * n + x]) last = j + 1;
+  for (x = 0; x < nx; x++)
     for (y = 0; y < n; y++) {
-      int64_t s = 0;
-      for (j = 0; j < last; j++) s += (int64_t)(dst ? chd_dst_m[j][y] : chd_dct_m(j * step, y)) * c[j * n + x];
-      tmp[y * n + x] = chd_clip16((s + 64) >> 7);
+      int32_t s = 0;
+      for (j = 0; j < ny; j++) s += (dst ? chd_dst_m[j][y] : chd_dct_m(j * step, y)) * c[j * n + x];
+      tmp[y * n + x] = (int16_t)chd_clip16((s + 64) >> 7);
     }
-  }
-  for (y = 0; y < n; y++) {
+  for (y = 0; y < n; y++)
     for (x = 0; x < n; x++) {
-      int64_t s = 0;
-      for (j = 0; j < n; j++) s += (int64_t)(dst ? chd_dst_m[j][x] : chd_dct_m(j * step, x)) * tmp[y * n + j];
-      r[y * n + x] = (int32_t)((s + ((int64_t)1 << (shift2 - 1))) >> shift2);
+      int32_t s = 0;
+      for (j = 0; j < nx; j++) s += (dst ? chd_dst_m[j][x] : chd_dct_m(j * step, x)) * tmp[y * n + j];
+      r[y * n + x] = (int16_t)chd_clip16((s + (1 << (shift2 - 1))) >> shift2);
+    }
+}
+#ifdef CATS_SIMD128
+static void chd_transpose8(const int16_t *s, unsigned ss, int16_t *d, unsigned ds)
+{
+  __m128i a[8], b[8];
+  int i;
+  for (i = 0; i < 8; i++) a[i] = _mm_loadu_si128((const __m128i *)(s + (unsigned)i * ss));
+  for (i = 0; i < 4; i++) { b[2 * i] = _mm_unpacklo_epi16(a[2 * i], a[2 * i + 1]); b[2 * i + 1] = _mm_unpackhi_epi16(a[2 * i], a[2 * i + 1]); }
+  for (i = 0; i < 2; i++) {
+    a[i * 4] = _mm_unpacklo_epi32(b[i * 4], b[i * 4 + 2]); a[i * 4 + 1] = _mm_unpackhi_epi32(b[i * 4], b[i * 4 + 2]);
+    a[i * 4 + 2] = _mm_unpacklo_epi32(b[i * 4 + 1], b[i * 4 + 3]); a[i * 4 + 3] = _mm_unpackhi_epi32(b[i * 4 + 1], b[i * 4 + 3]);
+  }
+  for (i = 0; i < 4; i++) {
+    _mm_storeu_si128((__m128i *)(d + (unsigned)(2 * i) * ds), _mm_unpacklo_epi64(a[i], a[i + 4]));
+    _mm_storeu_si128((__m128i *)(d + (unsigned)(2 * i + 1) * ds), _mm_unpackhi_epi64(a[i], a[i + 4]));
+  }
+}
+/* 1-D inverse DCT down the first `cols` columns, whose rows from `rows` on are zero; even / odd rows give the two mirrored halves */
+static void chd_idct_pass(const int32_t pair[16][16], const int16_t *s, int16_t *d, unsigned n, unsigned cols, unsigned rows, int shift)
+{
+  const __m128i rnd = _mm_set1_epi32(1 << (shift - 1));
+  unsigned x, y, j;
+  rows = (rows + 3) & ~3u;
+  for (x = 0; x < cols; x += 8) {
+    __m128i lo[16], hi[16];
+    for (j = 0; j < rows; j += 4) {
+      __m128i a = _mm_loadu_si128((const __m128i *)(s + j * n + x)), b = _mm_loadu_si128((const __m128i *)(s + (j + 1) * n + x));
+      __m128i c = _mm_loadu_si128((const __m128i *)(s + (j + 2) * n + x)), e = _mm_loadu_si128((const __m128i *)(s + (j + 3) * n + x));
+      lo[j / 2] = _mm_unpacklo_epi16(a, c); hi[j / 2] = _mm_unpackhi_epi16(a, c);
+      lo[j / 2 + 1] = _mm_unpacklo_epi16(b, e); hi[j / 2 + 1] = _mm_unpackhi_epi16(b, e);
+    }
+    for (y = 0; y < n / 2; y++) {
+      __m128i el = rnd, eh = rnd, ol = _mm_setzero_si128(), oh = ol;
+      for (j = 0; j < rows / 2; j += 2) {
+        const __m128i ke = _mm_set1_epi32(pair[y][j]), ko = _mm_set1_epi32(pair[y][j + 1]);
+        el = _mm_add_epi32(el, _mm_madd_epi16(lo[j], ke)); eh = _mm_add_epi32(eh, _mm_madd_epi16(hi[j], ke));
+        ol = _mm_add_epi32(ol, _mm_madd_epi16(lo[j + 1], ko)); oh = _mm_add_epi32(oh, _mm_madd_epi16(hi[j + 1], ko));
+      }
+      _mm_storeu_si128((__m128i *)(d + y * n + x), _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(el, ol), shift), _mm_srai_epi32(_mm_add_epi32(eh, oh), shift)));
+      _mm_storeu_si128((__m128i *)(d + (n - 1 - y) * n + x), _mm_packs_epi32(_mm_srai_epi32(_mm_sub_epi32(el, ol), shift), _mm_srai_epi32(_mm_sub_epi32(eh, oh), shift)));
     }
   }
+}
+/* 4x4 inverse DCT or DST: the 1-D transform down the columns, transposed, twice */
+static void chd_inv4(const int16_t *c, int16_t *r, int dst, int shift2)
+{
+  static const int8_t dct[4][4] = {{64, 64, 64, 64}, {83, 36, -36, -83}, {64, -64, -64, 64}, {36, -83, 83, -36}};
+  const int8_t (*m)[4] = dst ? chd_dst_m : dct;
+  __m128i a = _mm_loadu_si128((const __m128i *)c), b = _mm_loadu_si128((const __m128i *)(c + 8)), k[4][2];
+  for (int y = 0; y < 4; y++)
+    for (int j = 0; j < 2; j++) k[y][j] = _mm_set1_epi32((int)((uint32_t)(uint16_t)m[2 * j][y] | (uint32_t)(uint16_t)m[2 * j + 1][y] << 16));
+  for (int pass = 0; pass < 2; pass++) {
+    const int shift = pass ? shift2 : 7;
+    const __m128i p = _mm_unpacklo_epi16(a, _mm_unpackhi_epi64(a, a)), q = _mm_unpacklo_epi16(b, _mm_unpackhi_epi64(b, b)), rnd = _mm_set1_epi32(1 << (shift - 1));
+    __m128i o[4], t0, t1;
+    for (int y = 0; y < 4; y++) o[y] = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(_mm_madd_epi16(p, k[y][0]), _mm_madd_epi16(q, k[y][1])), rnd), shift);
+    a = _mm_packs_epi32(o[0], o[1]); b = _mm_packs_epi32(o[2], o[3]);
+    t0 = _mm_unpacklo_epi16(a, b); t1 = _mm_unpackhi_epi16(a, b);                 /* rows 0,2 and 1,3 interleaved */
+    a = _mm_unpacklo_epi16(t0, t1); b = _mm_unpackhi_epi16(t0, t1);
+  }
+  _mm_storeu_si128((__m128i *)r, a);
+  _mm_storeu_si128((__m128i *)(r + 8), b);
+}
+#endif
+/* only the first nx columns and ny rows of c hold coefficients */
+static void chd_inv_transform(const chd_ctx *d, const int16_t *c, int16_t *r, int16_t *tmp, unsigned log2, int dst, unsigned bit_depth, unsigned nx, unsigned ny)
+{
+  unsigned n = 1u << log2;
+  int shift2 = 20 - (int)bit_depth;
+#ifdef CATS_SIMD128
+  if (n == 4) { chd_inv4(c, r, dst, shift2); return; }
+  if (n >= 8) {
+    const int32_t (*pair)[16] = (const int32_t (*)[16])d->dct_pair[log2 - 3];
+    unsigned x, y;
+    nx = (nx + 7) & ~7u;
+    chd_idct_pass(pair, c, tmp, n, nx, ny, 7);
+    for (y = 0; y < n; y += 8) for (x = 0; x < nx; x += 8) chd_transpose8(tmp + y * n + x, n, r + x * n + y, n);
+    chd_idct_pass(pair, r, tmp, n, n, nx, shift2);
+    for (y = 0; y < n; y += 8) for (x = 0; x < n; x += 8) chd_transpose8(tmp + y * n + x, n, r + x * n + y, n);
+    return;
+  }
+#endif
+  (void)d; (void)shift2; (void)n;
+  chd_inv_transform_c(c, r, tmp, log2, dst, bit_depth, nx, ny);
 }
 
 static const uint8_t chd_level_scale[6] = {40, 45, 51, 57, 64, 72};
@@ -13149,37 +10572,74 @@ static inline unsigned chd_scale_m(const chd_ctx *d, unsigned log2, unsigned mat
 {
   const uint8_t (*sl)[6][64] = d->pps->scaling_list_present ? d->pps->sl : d->sps->sl;
   const uint8_t (*dc)[6] = d->pps->scaling_list_present ? d->pps->sl_dc : d->sps->sl_dc;
-  unsigned size_id = log2 - 2, i, bx, by, ratio;
-  if (size_id == 0) {
-    for (i = 0; i < 16; i++) if (d->scan_tab[0][2][i][0] == x && d->scan_tab[0][2][i][1] == y) return sl[0][matrix_id][i];
-    return 16;
-  }
-  ratio = size_id == 1 ? 1 : (size_id == 2 ? 2 : 4);
+  unsigned size_id = log2 - 2;
+  if (size_id == 0) return sl[0][matrix_id][d->scan_inv[0][2][y * 4 + x]];
   if (size_id >= 2 && x == 0 && y == 0) return dc[size_id - 2][matrix_id];
-  bx = x / ratio; by = y / ratio;
-  for (i = 0; i < 64; i++) if (d->scan_tab[0][3][i][0] == bx && d->scan_tab[0][3][i][1] == by) return sl[size_id][matrix_id][i];
-  return 16;
+  return sl[size_id][matrix_id][d->scan_inv[0][3][(y >> (size_id - 1)) * 8 + (x >> (size_id - 1))]];
 }
 
-/* residual_coding(): parses one transform block and writes residual samples into d->res (n x n). */
-static void chd_residual(chd_ctx *d, unsigned log2, unsigned cidx, unsigned pred_mode, int qp)
+/* adds the n x n residual r, or the constant dc when r is NULL, to the samples at p */
+static void chd_add(uint8_t *p, unsigned stride, unsigned hbd, unsigned bd, unsigned n, const int16_t *r, int dc)
+{
+  const int maxv = (1 << bd) - 1;
+  size_t line = (size_t)stride << hbd;
+#ifdef CATS_SIMD128
+  const __m128i zero = _mm_setzero_si128(), hi = _mm_set1_epi16((short)maxv), cap = _mm_set1_epi16(16384), low = _mm_set1_epi16(-16384);
+  __m128i v = _mm_set1_epi16((short)dc);
+  if (!r && !hbd) {
+    const __m128i up = _mm_packus_epi16(v, v), down = _mm_packus_epi16(_mm_sub_epi16(zero, v), _mm_sub_epi16(zero, v));
+    for (unsigned y = 0; y < n; y++, p += line) {
+      int t;
+      if (n == 4) { memcpy(&t, p, 4); t = _mm_cvtsi128_si32(_mm_subs_epu8(_mm_adds_epu8(_mm_cvtsi32_si128(t), up), down)); memcpy(p, &t, 4); }
+      else if (n == 8) _mm_storel_epi64((__m128i *)p, _mm_subs_epu8(_mm_adds_epu8(_mm_loadl_epi64((const __m128i *)p), up), down));
+      else for (unsigned x = 0; x < n; x += 16) _mm_storeu_si128((__m128i *)(p + x), _mm_subs_epu8(_mm_adds_epu8(_mm_loadu_si128((const __m128i *)(p + x)), up), down));
+    }
+    return;
+  }
+  for (unsigned y = 0; y < n; y++, p += line)
+    for (unsigned x = 0; x < n; x += 8) {
+      __m128i s;
+      int t;
+      if (r) { v = n == 4 ? _mm_loadl_epi64((const __m128i *)r) : _mm_loadu_si128((const __m128i *)r); r += n == 4 ? 4 : 8; }
+      if (!hbd) {
+        if (n == 4) { memcpy(&t, p, 4); s = _mm_cvtsi32_si128(t); }
+        else s = _mm_loadl_epi64((const __m128i *)(p + x));
+        s = _mm_adds_epi16(_mm_unpacklo_epi8(s, zero), v);
+        s = _mm_packus_epi16(s, s);
+        if (n == 4) { t = _mm_cvtsi128_si32(s); memcpy(p, &t, 4); }
+        else _mm_storel_epi64((__m128i *)(p + x), s);
+      } else {
+        uint16_t *q = (uint16_t *)(void *)p + x;
+        s = n == 4 ? _mm_loadl_epi64((const __m128i *)q) : _mm_loadu_si128((const __m128i *)q);
+        s = _mm_max_epi16(zero, _mm_min_epi16(hi, _mm_add_epi16(s, _mm_max_epi16(low, _mm_min_epi16(cap, v)))));
+        if (n == 4) _mm_storel_epi64((__m128i *)q, s);
+        else _mm_storeu_si128((__m128i *)q, s);
+      }
+    }
+#else
+  for (unsigned y = 0; y < n; y++, p += line)
+    for (unsigned x = 0; x < n; x++) {
+      const int v = chd_px(p, x, hbd) + (r ? *r++ : dc);
+      chd_put(p, x, hbd, v < 0 ? 0 : v > maxv ? maxv : v);
+    }
+#endif
+}
+
+/* residual_coding(): parses one transform block and adds its residual samples to the picture at dst. d->coef is all zero between calls. */
+static void chd_residual(chd_ctx *d, unsigned log2, unsigned cidx, unsigned pred_mode, int qp, uint8_t *dst)
 {
   chd_cabac *c = &d->cb;
   const chd_sps *sps = d->sps;
   const chd_pps *pps = d->pps;
-  unsigned n = 1u << log2, bd = cidx ? sps->bd_c : sps->bd_y;
-  unsigned ts = 0, scan_idx = 0, k;
-  int last_x, last_y;
+  const unsigned n = 1u << log2, bd = cidx ? sps->bd_c : sps->bd_y, lg_sub = log2 - 2, matrix_id = cidx + (d->cur_inter ? 3u : 0u);
+  const int bypass = d->cu_transquant_bypass;
+  unsigned ts = 0, scan_idx = 0, last_sub, last_pos, sb_type, greater1_ctx = 1, nx = 0, ny = 0;   /* nx, ny: extent of the coefficients */
   unsigned ctx_off, ctx_shift, cmax;
-  unsigned last_sub, last_pos, sub_w = n >> 2;
-  uint8_t csbf[8][8];
-  int bypass = d->cu_transquant_bypass;
-  int rdpcm_implicit = 0, sign_hidden_allowed;
-  unsigned greater1_ctx = 1, nsub;
-  int32_t *coef = d->coef;
+  int last_x, last_y, bd_shift = (int)bd + (int)log2 - 5, rdpcm, use_flat, sign_hidden_allowed, ts_ctx;
+  int64_t scale;
+  uint8_t csbf[9][9];                /* with a border of zeros on the right and below */
+  int16_t *coef = d->coef;
 
-  memset(coef, 0, sizeof(int32_t) * n * n);
-  memset(csbf, 0, sizeof csbf);
   if (pps->transform_skip && !bypass && log2 <= pps->log2_max_ts_size) ts = chd_dec(c, CHD_C_TS + (cidx ? 1 : 0));
   if (log2 == 2 || (log2 == 3 && cidx == 0) || (log2 == 3 && sps->ChromaArrayType == 3)) {
     if (pred_mode >= 6 && pred_mode <= 14) scan_idx = 2;
@@ -13195,162 +10655,129 @@ static void chd_residual(chd_ctx *d, unsigned log2, unsigned cidx, unsigned pred
   if (last_y > 3) { int nb = (last_y >> 1) - 1; last_y = (1 << nb) * (2 + (last_y & 1)) + (int)chd_bypass_n(c, nb); }
   if (scan_idx == 2) { int t = last_x; last_x = last_y; last_y = t; }
   if ((unsigned)last_x >= n || (unsigned)last_y >= n) { d->err = 1; return; }
-  /* find last sub-block and position inside */
+  last_sub = d->scan_inv[scan_idx][lg_sub][((unsigned)last_y >> 2 << lg_sub) + ((unsigned)last_x >> 2)];
+  last_pos = d->scan_inv[scan_idx][2][(last_y & 3) * 4 + (last_x & 3)];
+  rdpcm = sps->implicit_rdpcm && (ts || bypass) && (pred_mode == 10 || pred_mode == 26);
+  sign_hidden_allowed = pps->sign_hiding && !bypass && !rdpcm;
+  use_flat = !sps->scaling_list_enabled || (ts && n > 4);
+  scale = (int64_t)chd_level_scale[qp % 6] * ((int64_t)1 << (qp / 6));
+  sb_type = (cidx == 0 ? 2 : 0) + ((ts || bypass) ? 1 : 0);
+  ts_ctx = sps->ts_context && (ts || bypass);
+  memset(csbf, 0, sizeof csbf);
   {
-    unsigned lg_sub = log2 - 2;
-    unsigned sx = (unsigned)last_x >> 2, sy = (unsigned)last_y >> 2, px = last_x & 3, py = last_y & 3;
-    nsub = 1u << (2 * lg_sub);
-    for (last_sub = 0; last_sub < nsub; last_sub++)
-      if (d->scan_tab[scan_idx][lg_sub][last_sub][0] == sx && d->scan_tab[scan_idx][lg_sub][last_sub][1] == sy) break;
-    for (last_pos = 0; last_pos < 16; last_pos++)
-      if (d->scan_tab[scan_idx][2][last_pos][0] == px && d->scan_tab[scan_idx][2][last_pos][1] == py) break;
-  }
-  rdpcm_implicit = sps->implicit_rdpcm && (ts || bypass) && (pred_mode == 10 || pred_mode == 26);
-  sign_hidden_allowed = pps->sign_hiding && !bypass && !rdpcm_implicit;
-  {
-    unsigned sb_type = (cidx == 0 ? 2 : 0) + ((ts || bypass) ? 1 : 0);
-    int ts_ctx = sps->ts_context && (ts || bypass);
-    int sub;
-    for (sub = (int)last_sub; sub >= 0; sub--) {
-      unsigned xs = d->scan_tab[scan_idx][log2 - 2][sub][0], ys = d->scan_tab[scan_idx][log2 - 2][sub][1];
-      unsigned coded = 1, infer_dc = 0, nsig = 0, prev_csbf, first_pos = 16, last_sig = 0;
-      int n_start;
-      uint8_t sig_pos[16];
-      unsigned abs_lvl[16], g1[16];
-      int sgn_hidden;
-      prev_csbf = 0;
-      if (xs + 1 < sub_w) prev_csbf |= csbf[ys][xs + 1];
-      if (ys + 1 < sub_w) prev_csbf |= (unsigned)csbf[ys + 1][xs] << 1;
-      if ((unsigned)sub < last_sub && sub > 0) {
-        unsigned inc = (prev_csbf & 1 || prev_csbf >> 1) ? 1 : 0;
-        coded = chd_dec(c, CHD_C_CSBF + inc + (cidx ? 2 : 0));
+    chd_eng e = c->e;                /* a local copy stays in registers */
+    const uint8_t *trans = c->trans, *scan = d->scan4[scan_idx];
+    uint8_t *sig = c->st + CHD_C_SIG + (cidx ? 27 : 0);
+    int bad = 0;
+    for (int sub = (int)last_sub; sub >= 0; sub--) {
+      const unsigned xs = d->scan_tab[scan_idx][lg_sub][sub][0], ys = d->scan_tab[scan_idx][lg_sub][sub][1], prev = csbf[ys][xs + 1] | (unsigned)csbf[ys + 1][xs] << 1;
+      const unsigned is_last = (unsigned)sub == last_sub;
+      unsigned nsig = 0, infer_dc = 0, k, ctx_set, first_g1 = 16, n8, nsgn, sgn_bits = 0, rice = 0, first_rem = 1, sum = 0;
+      uint8_t pos[16];
+      uint16_t big = 0;              /* bit m: level m is greater than 1 */
+      uint8_t *g1;
+      if (is_last) pos[nsig++] = (uint8_t)last_pos;
+      else if (sub > 0) {
+        if (!chd_bin(&e, c->st + CHD_C_CSBF + (prev ? 1 : 0) + (cidx ? 2 : 0), trans)) continue;
         infer_dc = 1;
       }
-      csbf[ys][xs] = (uint8_t)coded;
-      if (!coded) continue;
-      n_start = (unsigned)sub == last_sub ? (int)last_pos - 1 : 15;
-      if ((unsigned)sub == last_sub) { sig_pos[nsig++] = (uint8_t)last_pos; }
-      for (k = (unsigned)n_start + 1; k-- > 0;) {
-        unsigned px = d->scan_tab[scan_idx][2][k][0], py = d->scan_tab[scan_idx][2][k][1];
-        unsigned xc = (xs << 2) + px, yc = (ys << 2) + py, sig;
-        if (k > 0 || !infer_dc) {
-          unsigned sig_ctx;
-          if (ts_ctx) sig_ctx = cidx == 0 ? 42 : 16;
-          else if (log2 == 2) sig_ctx = chd_ctx_idx_map[(yc << 2) + xc];
-          else if (xc + yc == 0) sig_ctx = 0;
-          else {
-            if (prev_csbf == 0) sig_ctx = (px + py == 0) ? 2 : (px + py < 3) ? 1 : 0;
-            else if (prev_csbf == 1) sig_ctx = py == 0 ? 2 : py == 1 ? 1 : 0;
-            else if (prev_csbf == 2) sig_ctx = px == 0 ? 2 : px == 1 ? 1 : 0;
-            else sig_ctx = 2;
-            if (cidx == 0) {
-              if (xs + ys > 0) sig_ctx += 3;
-              sig_ctx += log2 == 3 ? (scan_idx == 0 ? 9 : 15) : 21;
-            } else sig_ctx += log2 == 3 ? 9 : 12;
-          }
-          sig = chd_dec(c, CHD_C_SIG + (cidx == 0 ? sig_ctx : 27 + sig_ctx));
-          if (sig) infer_dc = 0;
-        } else sig = 1; /* inferred DC of a coded sub-block */
-        if (sig) sig_pos[nsig++] = (uint8_t)k;
+      csbf[ys][xs] = 1;
+      k = is_last ? last_pos : 16;   /* coefficients k - 1 .. 0 have a significance flag */
+      if (k) {
+        const uint8_t *map = log2 == 2 ? chd_ctx_idx_map : d->sig_ctx[prev];
+        uint8_t *st = log2 == 2 ? sig : cidx == 0 ? sig + (xs + ys > 0 ? 3 : 0) + (log2 == 3 ? (scan_idx == 0 ? 9 : 15) : 21) : sig + (log2 == 3 ? 9 : 12);
+        for (k--; k > 0; k--) {
+          uint8_t *ctx = ts_ctx ? sig + (cidx ? 16 : 42) : st + map[scan[k]];
+          if (chd_bin(&e, ctx, trans)) pos[nsig++] = (uint8_t)k;
+        }
+        if (nsig) infer_dc = 0;
+        if (infer_dc) pos[nsig++] = 0;
+        else {
+          uint8_t *ctx = ts_ctx ? sig + (cidx ? 16 : 42) : log2 == 2 || sub == 0 ? sig : st + map[0];
+          if (chd_bin(&e, ctx, trans)) pos[nsig++] = 0;
+        }
       }
       if (!nsig) continue;
       /* greater1 / greater2 */
+      ctx_set = (sub > 0 && cidx == 0) ? 2 : 0;
+      if (!is_last && greater1_ctx == 0) ctx_set++;
+      greater1_ctx = 1;
+      n8 = nsig < 8 ? nsig : 8;
+      g1 = c->st + CHD_C_G1 + (ctx_set << 2) + (cidx ? 16 : 0);
+      for (unsigned m = 0; m < n8; m++) {
+        if (chd_bin(&e, g1 + greater1_ctx, trans)) {
+          greater1_ctx = 0;
+          big |= (uint16_t)(1u << m);
+          if (first_g1 == 16) first_g1 = m;
+        } else if (greater1_ctx > 0 && greater1_ctx < 3) greater1_ctx++;
+      }
       {
-        unsigned ctx_set = (sub > 0 && cidx == 0) ? 2 : 0, m, first_g1 = 99, n8 = nsig < 8 ? nsig : 8;
-        if ((unsigned)sub != last_sub && greater1_ctx == 0) ctx_set++;
-        greater1_ctx = 1;
-        for (m = 0; m < nsig; m++) g1[m] = 0;
-        for (m = 0; m < n8; m++) {
-          g1[m] = chd_dec(c, CHD_C_G1 + (ctx_set << 2) + greater1_ctx + (cidx ? 16 : 0));
-          if (g1[m]) { greater1_ctx = 0; if (first_g1 == 99) first_g1 = m; }
-          else if (greater1_ctx > 0 && greater1_ctx < 3) greater1_ctx++;
-        }
-        for (m = 0; m < nsig; m++) abs_lvl[m] = 1 + g1[m];
-        if (first_g1 != 99) abs_lvl[first_g1] += chd_dec(c, CHD_C_G2 + ctx_set + (cidx ? 4 : 0));
-        last_sig = sig_pos[0]; first_pos = sig_pos[nsig - 1];
-        sgn_hidden = sign_hidden_allowed && (last_sig - first_pos > 3);
-        {
-          unsigned nsgn = nsig - (sgn_hidden ? 1 : 0), sgn_bits, rice = 0, first_rem = 1, sum = 0;
-          int32_t lvl[16];
-          sgn_bits = nsgn ? chd_bypass_n(c, nsgn) << (32 - nsgn) : 0;
-          if (sps->persistent_rice) rice = c->stat_coeff[sb_type] >> 2;
-          for (m = 0; m < nsig; m++) {
-            unsigned base = abs_lvl[m], thr = m < 8 ? (m == first_g1 ? 3 : 2) : 1;
-            if (base == thr) {
-              unsigned prefix = 0, rem;
-              if (rice > 15) { d->err = 1; return; }
-              while (prefix < 32 && chd_bypass(c)) prefix++;
-              if (prefix <= 3) rem = (prefix << rice) + chd_bypass_n(c, rice);
-              else {
-                unsigned nb = prefix - 3 + rice;
-                if (nb > 31) { d->err = 1; return; }
-                rem = (((1u << (prefix - 3)) + 3 - 1) << rice) + chd_bypass_n(c, nb);
-              }
-              if (rem > 32768) { d->err = 1; return; }
-              base += rem;
-              if (sps->persistent_rice && first_rem) {
-                unsigned sc = c->stat_coeff[sb_type];
-                if (rem >= (3u << (sc >> 2))) c->stat_coeff[sb_type]++;
-                else if (2 * rem < (1u << (sc >> 2)) && sc > 0) c->stat_coeff[sb_type]--;
-              }
-              first_rem = 0;
-              if (base > 3 * (1u << rice)) { rice++; if (!sps->persistent_rice && rice > 4) rice = 4; }
+        const unsigned g2 = first_g1 != 16 ? chd_bin(&e, c->st + CHD_C_G2 + ctx_set + (cidx ? 4 : 0), trans) : 0;
+        const int hidden = sign_hidden_allowed && pos[0] - pos[nsig - 1] > 3;
+        const int64_t add = (int64_t)1 << (bd_shift - 1);
+        int16_t *out = coef + ys * 4 * n + xs * 4;
+        nsgn = nsig - (hidden ? 1 : 0);
+        for (unsigned m = 0; m < nsgn; m++) sgn_bits = sgn_bits << 1 | chd_byp(&e);
+        sgn_bits <<= 16 - nsgn;
+        if (sps->persistent_rice) rice = c->stat_coeff[sb_type] >> 2;
+        for (unsigned m = 0; m < nsig; m++) {
+          unsigned level = 1 + (big >> m & 1) + (m == first_g1 ? g2 : 0);
+          const unsigned p = scan[pos[m]], xp = p & 3, yp = p >> 2;
+          int64_t v;
+          if (level == (m < 8 ? (m == first_g1 ? 3u : 2u) : 1u)) {
+            unsigned prefix = 0, rem = 0, nb;
+            if (rice > 15) { bad = 1; break; }
+            while (prefix < 32 && chd_byp(&e)) prefix++;
+            nb = prefix <= 3 ? rice : prefix - 3 + rice;
+            if (nb > 31) { bad = 1; break; }
+            for (unsigned b = 0; b < nb; b++) rem = rem << 1 | chd_byp(&e);
+            rem += (prefix <= 3 ? prefix : (1u << (prefix - 3)) + 2) << rice;
+            if (rem > 32768) { bad = 1; break; }
+            level += rem;
+            if (sps->persistent_rice && first_rem) {
+              const unsigned sc = c->stat_coeff[sb_type];
+              if (rem >= (3u << (sc >> 2))) c->stat_coeff[sb_type]++;
+              else if (2 * rem < (1u << (sc >> 2)) && sc > 0) c->stat_coeff[sb_type]--;
             }
-            lvl[m] = (int32_t)base;
-            sum += base;
+            first_rem = 0;
+            if (level > 3 * (1u << rice)) { rice++; if (!sps->persistent_rice && rice > 4) rice = 4; }
           }
-          for (m = 0; m < nsig; m++) {
-            int neg;
-            if (m < nsgn) { neg = (int)((sgn_bits >> (31 - m)) & 1); }
-            else neg = (sum & 1);
-            if (neg) lvl[m] = -lvl[m];
-            {
-              unsigned px = d->scan_tab[scan_idx][2][sig_pos[m]][0], py = d->scan_tab[scan_idx][2][sig_pos[m]][1];
-              unsigned xc = (xs << 2) + px, yc = (ys << 2) + py;
-              int64_t v = lvl[m];
-              if (v < -32768) v = -32768;
-              if (v > 32767) v = 32767;
-              coef[yc * n + xc] = (int32_t)v;
-            }
-          }
+          sum += level;
+          v = (m < nsgn ? sgn_bits >> (15 - m) & 1 : sum & 1) ? -(int64_t)level : (int64_t)level;
+          v = chd_clip16(v);
+          if (!bypass) v = chd_clip16((v * scale * (use_flat ? 16 : (int)chd_scale_m(d, log2, matrix_id, xs * 4 + xp, ys * 4 + yp)) + add) >> bd_shift);
+          out[yp * n + xp] = (int16_t)v;
         }
+        if (bad) break;
       }
+      if (xs * 4 + 4 > nx) nx = xs * 4 + 4;
+      if (ys * 4 + 4 > ny) ny = ys * 4 + 4;
     }
+    c->e = e;
+    if (bad) { d->err = 1; return; }
   }
-  /* dequantisation */
-  if (!bypass) {
-    int bd_shift = (int)bd + (int)log2 - 5;
-    unsigned x, y, matrix_id = cidx + (d->cur_inter ? 3u : 0u);
-    int use_flat = !sps->scaling_list_enabled || (ts && n > 4);
-    int qper = qp / 6, qrem = qp % 6;
-    for (y = 0; y < n; y++)
-      for (x = 0; x < n; x++) {
-        int32_t v = coef[y * n + x];
-        int64_t t;
-        if (!v) continue;
-        t = (int64_t)v * (use_flat ? 16 : (int)chd_scale_m(d, log2, matrix_id, x, y)) * chd_level_scale[qrem];
-        t = t * ((int64_t)1 << qper) + ((int64_t)1 << (bd_shift - 1));
-        t >>= bd_shift;
-        coef[y * n + x] = chd_clip16(t);
+  if (!nx) return;
+  bd_shift = 20 - (int)bd;
+  {
+    const int intra4 = cidx == 0 && log2 == 2 && !d->cur_inter;
+    if (last_sub == 0 && last_pos == 0 && !bypass && !ts && !intra4) {          /* DC only */
+      const int v = (64 * ((64 * coef[0] + 64) >> 7) + (1 << (bd_shift - 1))) >> bd_shift;
+      coef[0] = 0;
+      chd_add(dst, d->stride[cidx], d->hbd, bd, n, NULL, v);
+      return;
+    }
+    if (bypass || ts) {
+      const int64_t mul = 1LL << (5 + (int)log2), add = 1LL << (bd_shift - 1);
+      for (unsigned i = 0; i < n * n; i++) d->res[i] = bypass ? coef[i] : (int16_t)chd_clip16((coef[i] * mul + add) >> bd_shift);
+      if (rdpcm) {
+        const unsigned back = pred_mode == 10 ? 1 : n;
+        for (unsigned y = pred_mode == 10 ? 0 : 1; y < n; y++)
+          for (unsigned x = pred_mode == 10 ? 1 : 0; x < n; x++) d->res[y * n + x] = (int16_t)chd_clip16((int64_t)d->res[y * n + x] + d->res[y * n + x - back]);
       }
+    } else chd_inv_transform(d, coef, d->res, d->tmp, log2, intra4, bd, nx, ny);
   }
-  /* residual */
-  if (bypass) {
-    memcpy(d->res, coef, sizeof(int32_t) * n * n);
-  } else if (ts) {
-    unsigned x, y; int bd_shift = 20 - (int)bd, ts_shift = 5 + (int)log2;
-    for (y = 0; y < n; y++)
-      for (x = 0; x < n; x++)
-        d->res[y * n + x] = (int32_t)(((int64_t)coef[y * n + x] * (1LL << ts_shift) + (1LL << (bd_shift - 1))) >> bd_shift);
-  } else {
-    chd_inv_transform(coef, d->res, d->tmp, log2, cidx == 0 && log2 == 2 && !d->cur_inter, bd);
-  }
-  if (rdpcm_implicit) {
-    unsigned x, y;
-    if (pred_mode == 10) { for (y = 0; y < n; y++) for (x = 1; x < n; x++) d->res[y * n + x] += d->res[y * n + x - 1]; }
-    else { for (y = 1; y < n; y++) for (x = 0; x < n; x++) d->res[y * n + x] += d->res[(y - 1) * n + x]; }
-  }
-  (void)ts;
+  memset(coef, 0, sizeof(int16_t) * n * ny);
+  chd_add(dst, d->stride[cidx], d->hbd, bd, n, d->res, 0);
 }
 
 /* ---- intra prediction ---- */
@@ -13378,8 +10805,8 @@ static void chd_intra_pred(chd_ctx *d, unsigned cidx, int x0, int y0, unsigned l
 {
   const chd_sps *sps = d->sps;
   unsigned n = 1u << log2, bd = cidx ? sps->bd_c : sps->bd_y, sw = cidx ? d->subw : 0, sh = cidx ? d->subh : 0;
-  unsigned stride = d->stride[cidx], i, x, y, total = 4 * n + 1;
-  uint16_t *pl = d->pl[cidx];
+  unsigned i, x, y, total = 4 * n + 1;
+  const unsigned hbd = d->hbd;
   int32_t lin[4 * 32 + 1], flt[4 * 32 + 1];
   uint8_t av[4 * 32 + 1];
   unsigned ux = 4u >> sw, uy = 4u >> sh;
@@ -13393,18 +10820,18 @@ static void chd_intra_pred(chd_ctx *d, unsigned cidx, int x0, int y0, unsigned l
     for (j = 0; j < uy; j++) {
       unsigned idx = i + j; /* idx counts from the bottom: sample row = y0 + 2n-1-idx */
       av[idx] = (uint8_t)ok;
-      if (ok) p[idx] = pl[(unsigned)(y0 + (int)(2 * n - 1 - idx)) * stride + (unsigned)(x0 - 1)];
+      if (ok) p[idx] = chd_px(chd_at(d, cidx, (unsigned)(x0 - 1), (unsigned)(y0 + (int)(2 * n - 1 - idx))), 0, hbd);
     }
     any |= ok;
   }
   av[2 * n] = (uint8_t)chd_avail(d, (x0 - 1) * (1 << sw), (y0 - 1) * (1 << sh));
-  if (av[2 * n]) { p[2 * n] = pl[(unsigned)(y0 - 1) * stride + (unsigned)(x0 - 1)]; any = 1; }
+  if (av[2 * n]) { p[2 * n] = chd_px(chd_at(d, cidx, (unsigned)(x0 - 1), (unsigned)(y0 - 1)), 0, hbd); any = 1; }
   for (i = 0; i < 2 * n; i += ux) {
     int ok = chd_avail(d, (x0 + (int)i) << sw, (y0 - 1) * (1 << sh));
     unsigned j;
     for (j = 0; j < ux; j++) {
       av[2 * n + 1 + i + j] = (uint8_t)ok;
-      if (ok) p[2 * n + 1 + i + j] = pl[(unsigned)(y0 - 1) * stride + (unsigned)(x0 + (int)(i + j))];
+      if (ok) p[2 * n + 1 + i + j] = chd_px(chd_at(d, cidx, (unsigned)(x0 + (int)(i + j)), (unsigned)(y0 - 1)), 0, hbd);
     }
     any |= ok;
   }
@@ -13447,21 +10874,21 @@ static void chd_intra_pred(chd_ctx *d, unsigned cidx, int x0, int y0, unsigned l
 #define CHD_L(yy) lin[2 * n - 1 - (yy)] /* p[-1][yy], yy >= -1 */
 #define CHD_T(xx) lin[2 * n + 1 + (xx)] /* p[xx][-1], xx >= -1 */
   {
-    uint16_t *dst = pl + (unsigned)y0 * stride + (unsigned)x0;
+    uint16_t blk[32 * 32], *dst = blk;
     int edge = cidx == 0 && n < 32;
     if (mode == 0) {
       for (y = 0; y < n; y++)
         for (x = 0; x < n; x++)
-          dst[y * stride + x] = (uint16_t)(((n - 1 - x) * CHD_L((int)y) + (x + 1) * CHD_T((int)n) + (n - 1 - y) * CHD_T((int)x) + (y + 1) * CHD_L((int)n) + n) >> (log2 + 1));
+          dst[y * n + x] = (uint16_t)(((n - 1 - x) * CHD_L((int)y) + (x + 1) * CHD_T((int)n) + (n - 1 - y) * CHD_T((int)x) + (y + 1) * CHD_L((int)n) + n) >> (log2 + 1));
     } else if (mode == 1) {
       int dc = (int)n;
       for (i = 0; i < n; i++) dc += CHD_T((int)i) + CHD_L((int)i);
       dc >>= (log2 + 1);
-      for (y = 0; y < n; y++) for (x = 0; x < n; x++) dst[y * stride + x] = (uint16_t)dc;
+      for (y = 0; y < n; y++) for (x = 0; x < n; x++) dst[y * n + x] = (uint16_t)dc;
       if (edge) {
         dst[0] = (uint16_t)((CHD_L(0) + 2 * dc + CHD_T(0) + 2) >> 2);
         for (x = 1; x < n; x++) dst[x] = (uint16_t)((CHD_T((int)x) + 3 * dc + 2) >> 2);
-        for (y = 1; y < n; y++) dst[y * stride] = (uint16_t)((CHD_L((int)y) + 3 * dc + 2) >> 2);
+        for (y = 1; y < n; y++) dst[y * n] = (uint16_t)((CHD_L((int)y) + 3 * dc + 2) >> 2);
       }
     } else {
       int ang = chd_ang[mode], ref_buf[3 * 32 + 2], *ref = ref_buf + 32;
@@ -13476,11 +10903,11 @@ static void chd_intra_pred(chd_ctx *d, unsigned cidx, int x0, int y0, unsigned l
           int idx = (((int)y + 1) * ang) >> 5, fact = (((int)y + 1) * ang) & 31;
           for (x = 0; x < n; x++) {
             int v = fact ? ((32 - fact) * ref[(int)x + idx + 1] + fact * ref[(int)x + idx + 2] + 16) >> 5 : ref[(int)x + idx + 1];
-            dst[y * stride + x] = (uint16_t)v;
+            dst[y * n + x] = (uint16_t)v;
           }
         }
         if (mode == 26 && edge && !no_edge)
-          for (y = 0; y < n; y++) dst[y * stride] = (uint16_t)chd_clip_pix(CHD_T(0) + ((CHD_L((int)y) - CHD_L(-1)) >> 1), bd);
+          for (y = 0; y < n; y++) dst[y * n] = (uint16_t)chd_clip_pix(CHD_T(0) + ((CHD_L((int)y) - CHD_L(-1)) >> 1), bd);
       } else {
         for (x = 0; x <= n; x++) ref[x] = CHD_L((int)x - 1);
         if (ang < 0) {
@@ -13491,24 +10918,21 @@ static void chd_intra_pred(chd_ctx *d, unsigned cidx, int x0, int y0, unsigned l
           int idx = (((int)x + 1) * ang) >> 5, fact = (((int)x + 1) * ang) & 31;
           for (y = 0; y < n; y++) {
             int v = fact ? ((32 - fact) * ref[(int)y + idx + 1] + fact * ref[(int)y + idx + 2] + 16) >> 5 : ref[(int)y + idx + 1];
-            dst[y * stride + x] = (uint16_t)v;
+            dst[y * n + x] = (uint16_t)v;
           }
         }
         if (mode == 10 && edge && !no_edge)
           for (x = 0; x < n; x++) dst[x] = (uint16_t)chd_clip_pix(CHD_L(0) + ((CHD_T((int)x) - CHD_T(-1)) >> 1), bd);
       }
     }
+    for (y = 0; y < n; y++) {
+      uint8_t *row = chd_at(d, cidx, (unsigned)x0, (unsigned)y0 + y);
+      if (hbd) memcpy(row, blk + y * n, n * sizeof *blk);
+      else for (x = 0; x < n; x++) row[x] = (uint8_t)blk[y * n + x];
+    }
   }
 #undef CHD_L
 #undef CHD_T
-}
-
-static void chd_add_residual(chd_ctx *d, unsigned cidx, int x0, int y0, unsigned log2)
-{
-  unsigned n = 1u << log2, x, y, stride = d->stride[cidx], bd = cidx ? d->sps->bd_c : d->sps->bd_y;
-  uint16_t *dst = d->pl[cidx] + (unsigned)y0 * stride + (unsigned)x0;
-  for (y = 0; y < n; y++)
-    for (x = 0; x < n; x++) dst[y * stride + x] = (uint16_t)chd_clip_pix((int32_t)dst[y * stride + x] + d->res[y * n + x], bd);
 }
 
 /* ---- coding tree ---- */
@@ -13593,9 +11017,7 @@ static void chd_recon_block(chd_ctx *d, unsigned cidx, int x0, int y0, unsigned 
   if (!d->cur_inter) chd_intra_pred(d, cidx, x0, y0, log2, mode);
   if (coded) {
     int qp = cidx == 0 ? d->qp_y + 6 * ((int)d->sps->bd_y - 8) : chd_chroma_qp(d, cidx);
-    chd_residual(d, log2, cidx, d->cur_inter ? 0u : mode, qp);
-    if (d->err) return;
-    chd_add_residual(d, cidx, x0, y0, log2);
+    chd_residual(d, log2, cidx, d->cur_inter ? 0u : mode, qp, chd_at(d, cidx, (unsigned)x0, (unsigned)y0));
   }
 }
 
@@ -13701,16 +11123,17 @@ static void chd_pcm_samples(chd_ctx *d, int x0, int y0, unsigned log2)
   chd_br b;
   unsigned cidx, ncomp = sps->ChromaArrayType ? 3 : 1;
   chd_cabac_finish(c);
-  b.p = c->p; b.n = c->n; b.pos = c->pos * 8; b.err = 0;
+  b.p = c->e.p; b.n = c->e.n; b.pos = c->e.pos * 8; b.err = 0;
   for (cidx = 0; cidx < ncomp; cidx++) {
     unsigned w = (1u << log2) >> (cidx ? d->subw : 0), h = (1u << log2) >> (cidx ? d->subh : 0), x, y;
     unsigned pbd = cidx ? sps->pcm_bd_c : sps->pcm_bd_y, bd = cidx ? sps->bd_c : sps->bd_y;
-    uint16_t *dst = d->pl[cidx] + (unsigned)(y0 >> (cidx ? d->subh : 0)) * d->stride[cidx] + (unsigned)(x0 >> (cidx ? d->subw : 0));
-    for (y = 0; y < h; y++)
-      for (x = 0; x < w; x++) dst[y * d->stride[cidx] + x] = (uint16_t)(chd_u(&b, pbd) << (bd - pbd));
+    for (y = 0; y < h; y++) {
+      uint8_t *row = chd_at(d, cidx, (unsigned)x0 >> (cidx ? d->subw : 0), ((unsigned)y0 >> (cidx ? d->subh : 0)) + y);
+      for (x = 0; x < w; x++) chd_put(row, x, d->hbd, (int)(chd_u(&b, pbd) << (bd - pbd)));
+    }
   }
   if (b.err) { d->err = 1; return; }
-  chd_cabac_start(c, c->p, c->n, (b.pos + 7) >> 3);
+  chd_cabac_start(c, c->e.p, c->e.n, (b.pos + 7) >> 3);
 }
 
 /* ==== inter prediction ==== */
@@ -13747,50 +11170,266 @@ static void chd_mark_pu_edges(chd_ctx *d, int x, int y, int w, int h)
 }
 
 /* Fractional-sample interpolation of one block into 14-bit intermediate samples (8.5.3.3.3). */
-static void chd_interp(const uint16_t *src, unsigned stride, int pw, int ph, int xi, int yi, int fx, int fy,
+#ifdef CATS_SIMD128
+/* nt-tap filter with the taps ts samples apart; writes rows of whole groups of eight */
+static inline void chd_fir(const int16_t *s, ptrdiff_t ts, ptrdiff_t ss, int16_t *d, int w, int h, int nt, const int8_t *cf, int shift)
+{
+  __m128i k[4];
+  int x, y, t;
+  for (t = 0; t < nt / 2; t++) k[t] = _mm_set1_epi32((int)((uint32_t)(uint16_t)cf[2 * t] | (uint32_t)(uint16_t)cf[2 * t + 1] << 16));
+  for (y = 0; y < h; y++, s += ss, d += w)
+    for (x = 0; x < w; x += 8) {
+      __m128i lo = _mm_setzero_si128(), hi = lo;
+      for (t = 0; t < nt / 2; t++) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(s + x + 2 * t * ts)), b = _mm_loadu_si128((const __m128i *)(s + x + (2 * t + 1) * ts));
+        lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), k[t]));
+        hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(a, b), k[t]));
+      }
+      _mm_storeu_si128((__m128i *)(d + x), _mm_packs_epi32(_mm_srai_epi32(lo, shift), _mm_srai_epi32(hi, shift)));
+    }
+}
+#else
+static inline void chd_fir(const int16_t *s, ptrdiff_t ts, ptrdiff_t ss, int16_t *d, int w, int h, int nt, const int8_t *cf, int shift)
+{
+  int x, y, t;
+  for (y = 0; y < h; y++, s += ss, d += w)
+    for (x = 0; x < w; x++) {
+      int v = 0;
+      for (t = 0; t < nt; t++) v += cf[t] * s[x + t * ts];
+      d[x] = (int16_t)(v >> shift);
+    }
+}
+#endif
+static void chd_interp(const uint8_t *ref, unsigned hbd, unsigned stride, int pw, int ph, int xi, int yi, int fx, int fy,
                        int w, int h, int nt, const int8_t *cx, const int8_t *cy, unsigned bd, int16_t *dst)
 {
-  uint16_t pad[(64 + 7) * (64 + 7)];
-  int16_t tmp[(64 + 7) * 64];
-  int before = nt / 2 - 1, pwid = w + nt - 1, phei = h + nt - 1, x, y, t;
+  uint16_t pad[(64 + 7) * (64 + 7) + 8];
+  int16_t tmp[(64 + 7) * 64 + 8];
+  int before = nt / 2 - 1, pwid = w + nt - 1, phei = h + nt - 1, x, y;
   int shift1 = (int)bd - 8 < 4 ? (int)bd - 8 : 4, shift3 = 14 - (int)bd;
-  for (y = 0; y < phei; y++) {
-    int sy = yi - before + y;
-    const uint16_t *row;
-    sy = sy < 0 ? 0 : sy >= ph ? ph - 1 : sy;
-    row = src + (size_t)sy * stride;
-    if (xi - before >= 0 && xi - before + pwid <= pw) memcpy(pad + y * pwid, row + (xi - before), (size_t)pwid * sizeof(uint16_t));
-    else for (x = 0; x < pwid; x++) { int sx = xi - before + x; sx = sx < 0 ? 0 : sx >= pw ? pw - 1 : sx; pad[y * pwid + x] = row[sx]; }
+  const int16_t *s;        /* samples have at most 12 bits */
+  ptrdiff_t ss;
+  if (hbd && xi >= before && yi >= before && xi - before + pwid + 8 <= pw && yi - before + phei <= ph) {
+    s = (const int16_t *)((const uint16_t *)(const void *)ref + (size_t)(yi - before) * stride + (xi - before));
+    ss = (ptrdiff_t)stride;
+  } else {
+    for (y = 0; y < phei; y++) {
+      int sy = yi - before + y;
+      const uint8_t *row;
+      sy = sy < 0 ? 0 : sy >= ph ? ph - 1 : sy;
+      row = ref + (((size_t)sy * stride) << hbd);
+      for (x = 0; x < pwid; x++) { int sx = xi - before + x; sx = sx < 0 ? 0 : sx >= pw ? pw - 1 : sx; pad[y * pwid + x] = (uint16_t)chd_px(row, sx, hbd); }
+    }
+    s = (const int16_t *)pad;
+    ss = pwid;
   }
   if (!fx && !fy) {
-    for (y = 0; y < h; y++) for (x = 0; x < w; x++) dst[y * w + x] = (int16_t)(pad[(y + before) * pwid + x + before] << shift3);
-  } else if (!fy) {
-    for (y = 0; y < h; y++)
-      for (x = 0; x < w; x++) {
-        int s = 0;
-        for (t = 0; t < nt; t++) s += cx[t] * pad[(y + before) * pwid + x + t];
-        dst[y * w + x] = (int16_t)(s >> shift1);
-      }
-  } else if (!fx) {
-    for (y = 0; y < h; y++)
-      for (x = 0; x < w; x++) {
-        int s = 0;
-        for (t = 0; t < nt; t++) s += cy[t] * pad[(y + t) * pwid + x + before];
-        dst[y * w + x] = (int16_t)(s >> shift1);
-      }
+    s += before * ss + before;
+    for (y = 0; y < h; y++, s += ss, dst += w) for (x = 0; x < w; x++) dst[x] = (int16_t)(s[x] << shift3);
+  } else if (nt == 8) {
+    if (!fy) chd_fir(s + before * ss, 1, ss, dst, w, h, 8, cx, shift1);
+    else if (!fx) chd_fir(s + before, ss, ss, dst, w, h, 8, cy, shift1);
+    else { chd_fir(s, 1, ss, tmp, w, phei, 8, cx, shift1); chd_fir(tmp, w, w, dst, w, h, 8, cy, 6); }
   } else {
-    for (y = 0; y < phei; y++)
-      for (x = 0; x < w; x++) {
-        int s = 0;
-        for (t = 0; t < nt; t++) s += cx[t] * pad[y * pwid + x + t];
-        tmp[y * w + x] = (int16_t)(s >> shift1);
+    if (!fy) chd_fir(s + before * ss, 1, ss, dst, w, h, 4, cx, shift1);
+    else if (!fx) chd_fir(s + before, ss, ss, dst, w, h, 4, cy, shift1);
+    else { chd_fir(s, 1, ss, tmp, w, phei, 4, cx, shift1); chd_fir(tmp, w, w, dst, w, h, 4, cy, 6); }
+  }
+}
+
+/* default weighting: (a [+ b] + rounding) >> shift, clipped to the sample range */
+static void chd_mc_put(const int16_t *a, const int16_t *b, uint8_t *dst, unsigned hbd, unsigned stride, int w, int h, int shift, int maxv)
+{
+  int off = shift > 0 ? 1 << (shift - 1) : 0, x, y;
+  for (y = 0; y < h; y++, a += w, b += b ? w : 0, dst += (size_t)stride << hbd) {
+    x = 0;
+#ifdef CATS_SIMD128
+    {
+      const __m128i one = _mm_set1_epi32(b ? 0x00010001 : 1), rnd = _mm_set1_epi32(off), lim = _mm_set1_epi16((short)maxv), zero = _mm_setzero_si128();
+      for (; hbd && x + 8 <= w; x += 8) {
+        __m128i p = _mm_loadu_si128((const __m128i *)(a + x)), q = b ? _mm_loadu_si128((const __m128i *)(b + x)) : zero;
+        __m128i lo = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(p, q), one), rnd), shift);
+        __m128i hi = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(p, q), one), rnd), shift);
+        _mm_storeu_si128((__m128i *)((uint16_t *)(void *)dst + x), _mm_max_epi16(zero, _mm_min_epi16(lim, _mm_packs_epi32(lo, hi))));
       }
-    for (y = 0; y < h; y++)
-      for (x = 0; x < w; x++) {
-        int s = 0;
-        for (t = 0; t < nt; t++) s += cy[t] * tmp[(y + t) * w + x];
-        dst[y * w + x] = (int16_t)(s >> 6);
+    }
+#endif
+    for (; x < w; x++) {
+      int v = (a[x] + (b ? b[x] : 0) + off) >> shift;
+      chd_put(dst, x, hbd, v < 0 ? 0 : v > maxv ? maxv : v);
+    }
+  }
+}
+
+/* explicit weighting: ((a * wa + b * wb + rnd) >> shift) + o */
+#ifdef CATS_SIMD128
+/* ---- 8-bit samples ---- */
+/* What becomes of a row of 14-bit predictions: CHD_MID stores them in mid, CHD_UNI rounds them into dst, CHD_BI averages them with mid
+ * into dst. Whole groups of eight are written: the samples to the right are decoded later and lines have padding. */
+enum { CHD_MID, CHD_UNI, CHD_BI };
+CATS_SSE_AI void chd_emit(int mode, int16_t *mid, uint8_t *dst, __m128i lo, __m128i hi, int two)
+{
+  if (mode == CHD_MID) {
+    _mm_storeu_si128((__m128i *)mid, lo);
+    if (two) _mm_storeu_si128((__m128i *)(mid + 8), hi);
+    return;
+  }
+  if (mode == CHD_UNI) {
+    const __m128i r = _mm_set1_epi16(32);
+    lo = _mm_srai_epi16(_mm_adds_epi16(lo, r), 6);
+    if (two) hi = _mm_srai_epi16(_mm_adds_epi16(hi, r), 6);
+  } else {                                        /* sums that saturate are far outside 0..255 */
+    const __m128i r = _mm_set1_epi16(64);
+    lo = _mm_srai_epi16(_mm_adds_epi16(_mm_adds_epi16(lo, _mm_loadu_si128((const __m128i *)mid)), r), 7);
+    if (two) hi = _mm_srai_epi16(_mm_adds_epi16(_mm_adds_epi16(hi, _mm_loadu_si128((const __m128i *)(mid + 8))), r), 7);
+  }
+  if (two) _mm_storeu_si128((__m128i *)dst, _mm_packus_epi16(lo, hi));
+  else _mm_storel_epi64((__m128i *)dst, _mm_packus_epi16(lo, lo));
+}
+/* nt-tap filter with the taps ts samples apart; the sums fit 16 bits */
+CATS_SSE_AI void chd_fir8_body(const uint8_t *s, ptrdiff_t ts, ptrdiff_t ss, int16_t *mid, uint8_t *dst, ptrdiff_t ds, int w, int h, const int8_t *cf, int nt, int mode)
+{
+  const __m128i zero = _mm_setzero_si128();
+  __m128i k[8];
+  for (int t = 0; t < nt; t++) k[t] = _mm_set1_epi16(cf[t]);
+  for (int y = 0; y < h; y++, s += ss, mid += w, dst += ds)
+    for (int x = 0; x < w; x += 16) {
+      const int two = w - x > 8;
+      __m128i lo = zero, hi = zero;
+      for (int t = 0; t < nt; t++) {
+        __m128i a = two ? _mm_loadu_si128((const __m128i *)(s + x + t * ts)) : _mm_loadl_epi64((const __m128i *)(s + x + t * ts));
+        lo = _mm_add_epi16(lo, _mm_mullo_epi16(_mm_unpacklo_epi8(a, zero), k[t]));
+        if (two) hi = _mm_add_epi16(hi, _mm_mullo_epi16(_mm_unpackhi_epi8(a, zero), k[t]));
       }
+      chd_emit(mode, mid + x, dst + x, lo, hi, two);
+    }
+}
+#define CHD_FIR8(body) do { \
+    if (nt == 8) { \
+      if (mode == CHD_MID) body(s, ts, ss, mid, dst, ds, w, h, cf, 8, CHD_MID); \
+      else if (mode == CHD_UNI) body(s, ts, ss, mid, dst, ds, w, h, cf, 8, CHD_UNI); \
+      else body(s, ts, ss, mid, dst, ds, w, h, cf, 8, CHD_BI); \
+    } else if (mode == CHD_MID) body(s, ts, ss, mid, dst, ds, w, h, cf, 4, CHD_MID); \
+    else if (mode == CHD_UNI) body(s, ts, ss, mid, dst, ds, w, h, cf, 4, CHD_UNI); \
+    else body(s, ts, ss, mid, dst, ds, w, h, cf, 4, CHD_BI); \
+  } while (0)
+static void chd_fir8(const uint8_t *s, ptrdiff_t ts, ptrdiff_t ss, int16_t *mid, uint8_t *dst, ptrdiff_t ds, int w, int h, const int8_t *cf, int nt, int mode) { CHD_FIR8(chd_fir8_body); }
+#ifdef CATS_SSSE3_FN
+CATS_SSSE3_FN CATS_SSE_AI void chd_fir8s_body(const uint8_t *s, ptrdiff_t ts, ptrdiff_t ss, int16_t *mid, uint8_t *dst, ptrdiff_t ds, int w, int h, const int8_t *cf, int nt, int mode)
+{
+  __m128i k[4];
+  for (int t = 0; t < nt / 2; t++) k[t] = _mm_set1_epi16((short)((cf[2 * t] & 255) | (int)((unsigned)cf[2 * t + 1] << 8)));
+  for (int y = 0; y < h; y++, s += ss, mid += w, dst += ds)
+    for (int x = 0; x < w; x += 16) {
+      const int two = w - x > 8;
+      __m128i lo = _mm_setzero_si128(), hi = lo;
+      for (int t = 0; t < nt / 2; t++) {
+        const uint8_t *p = s + x + 2 * t * ts;
+        if (two) {
+          __m128i a = _mm_loadu_si128((const __m128i *)p), b = _mm_loadu_si128((const __m128i *)(p + ts));
+          lo = _mm_add_epi16(lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(a, b), k[t]));
+          hi = _mm_add_epi16(hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(a, b), k[t]));
+        } else lo = _mm_add_epi16(lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)p), _mm_loadl_epi64((const __m128i *)(p + ts))), k[t]));
+      }
+      chd_emit(mode, mid + x, dst + x, lo, hi, two);
+    }
+}
+CATS_SSSE3_FN static void chd_fir8s(const uint8_t *s, ptrdiff_t ts, ptrdiff_t ss, int16_t *mid, uint8_t *dst, ptrdiff_t ds, int w, int h, const int8_t *cf, int nt, int mode) { CHD_FIR8(chd_fir8s_body); }
+#endif
+/* second stage: down the columns of 16-bit rows that are w apart */
+CATS_SSE_AI void chd_fir16_body(const int16_t *s, ptrdiff_t ts, ptrdiff_t ss, int16_t *mid, uint8_t *dst, ptrdiff_t ds, int w, int h, const int8_t *cf, int nt, int mode)
+{
+  __m128i k[4];
+  (void)ts;
+  for (int t = 0; t < nt / 2; t++) k[t] = _mm_set1_epi32((int)((uint32_t)(uint16_t)cf[2 * t] | (uint32_t)(uint16_t)cf[2 * t + 1] << 16));
+  for (int y = 0; y < h; y++, s += ss, mid += w, dst += ds)
+    for (int x = 0; x < w; x += 8) {
+      __m128i lo = _mm_setzero_si128(), hi = lo;
+      for (int t = 0; t < nt / 2; t++) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(s + x + 2 * t * ss)), b = _mm_loadu_si128((const __m128i *)(s + x + (2 * t + 1) * ss));
+        lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), k[t]));
+        hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(a, b), k[t]));
+      }
+      lo = _mm_packs_epi32(_mm_srai_epi32(lo, 6), _mm_srai_epi32(hi, 6));
+      chd_emit(mode, mid + x, dst + x, lo, lo, 0);
+    }
+}
+static void chd_fir16(const int16_t *s, ptrdiff_t ts, ptrdiff_t ss, int16_t *mid, uint8_t *dst, ptrdiff_t ds, int w, int h, const int8_t *cf, int nt, int mode) { CHD_FIR8(chd_fir16_body); }
+#undef CHD_FIR8
+
+/* chd_interp() for 8-bit samples with the output stage of chd_emit(); mid has rows of w */
+static void chd_interp8(const chd_ctx *d, const uint8_t *ref, unsigned stride, int pw, int ph, int xi, int yi, int fx, int fy, int w, int h, int nt,
+                        const int8_t *cx, const int8_t *cy, int16_t *mid, uint8_t *dst, unsigned ds, int mode)
+{
+  uint8_t pad[(64 + 7) * 80];
+  const int before = nt / 2 - 1, pwid = w + nt - 1, phei = h + nt - 1, x0 = xi - before, y0 = yi - before;
+  const uint8_t *s;
+  ptrdiff_t ss = (ptrdiff_t)stride;
+  void (*fir)(const uint8_t *, ptrdiff_t, ptrdiff_t, int16_t *, uint8_t *, ptrdiff_t, int, int, const int8_t *, int, int) = chd_fir8;
+#ifdef CATS_SSSE3_FN
+  if (d->ssse3) fir = chd_fir8s;
+#endif
+  (void)d;
+  if (x0 >= 0 && y0 >= 0 && x0 + pwid <= pw && y0 + phei <= ph) s = ref + (size_t)y0 * stride + x0;
+  else {
+    const int a = x0 < 0 ? (-x0 < pwid ? -x0 : pwid) : 0, over = x0 + pwid - pw, b = over > 0 ? (over < pwid ? pwid - over : 0) : pwid;   /* columns a..b-1 are inside */
+    for (int y = 0; y < phei; y++) {
+      const int sy = y0 + y < 0 ? 0 : y0 + y >= ph ? ph - 1 : y0 + y;
+      const uint8_t *row = ref + (size_t)sy * stride;
+      uint8_t *o = pad + y * 80;
+      if (a < b) memcpy(o + a, row + x0 + a, (size_t)(b - a));
+      if (a) memset(o, row[0], (size_t)a);
+      if (b < pwid) memset(o + (b > a ? b : a), row[pw - 1], (size_t)(pwid - (b > a ? b : a)));
+    }
+    s = pad;
+    ss = 80;
+  }
+  if (!fx && !fy) {
+    s += before * ss + before;
+    for (int y = 0; y < h; y++, s += ss, mid += w, dst += ds)
+      if (mode == CHD_UNI) memcpy(dst, s, (size_t)w);
+      else for (int x = 0; x < w; x += 8) {
+        const __m128i v = _mm_slli_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(s + x)), _mm_setzero_si128()), 6);
+        chd_emit(mode, mid + x, dst + x, v, v, 0);
+      }
+  } else if (!fy) fir(s + before * ss, 1, ss, mid, dst, ds, w, h, cx, nt, mode);
+  else if (!fx) fir(s + before, ss, ss, mid, dst, ds, w, h, cy, nt, mode);
+  else {
+    int16_t tmp[(64 + 7) * 64 + 8];
+    fir(s, 1, ss, tmp, pad, 0, w, phei, cx, nt, CHD_MID);
+    chd_fir16(tmp, w, w, mid, dst, ds, w, h, cy, nt, mode);
+  }
+}
+#endif
+
+static void chd_mc_weight(const int16_t *a, const int16_t *b, uint8_t *dst, unsigned hbd, unsigned stride, int w, int h, int wa, int wb, int rnd, int shift, int o, int maxv)
+{
+  int x, y;
+  for (y = 0; y < h; y++, a += w, b += w, dst += (size_t)stride << hbd) {
+    x = 0;
+#ifdef CATS_SIMD128
+    {
+      const __m128i k = _mm_set1_epi32((int)((uint32_t)(wa & 0xffff) | (uint32_t)(wb & 0xffff) << 16)), r = _mm_set1_epi32(rnd), off = _mm_set1_epi32(o);
+      const __m128i lim = _mm_set1_epi16((short)maxv), zero = _mm_setzero_si128();
+      for (; x + 4 <= w; x += 8) {
+        const int full = x + 8 <= w;
+        __m128i p = full ? _mm_loadu_si128((const __m128i *)(a + x)) : _mm_loadl_epi64((const __m128i *)(a + x)), q = full ? _mm_loadu_si128((const __m128i *)(b + x)) : _mm_loadl_epi64((const __m128i *)(b + x));
+        __m128i lo = _mm_add_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(p, q), k), r), shift), off);
+        __m128i hi = _mm_add_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(p, q), k), r), shift), off);
+        lo = _mm_max_epi16(zero, _mm_min_epi16(lim, _mm_packs_epi32(lo, hi)));
+        if (!hbd) {
+          lo = _mm_packus_epi16(lo, lo);
+          if (full) _mm_storel_epi64((__m128i *)(dst + x), lo);
+          else { int t = _mm_cvtsi128_si32(lo); memcpy(dst + x, &t, 4); x -= 4; }
+        } else if (full) _mm_storeu_si128((__m128i *)((uint16_t *)(void *)dst + x), lo);
+        else { _mm_storel_epi64((__m128i *)((uint16_t *)(void *)dst + x), lo); x -= 4; }
+      }
+    }
+#endif
+    for (; x < w; x++) {
+      int v = ((a[x] * wa + b[x] * wb + rnd) >> shift) + o;
+      chd_put(dst, x, hbd, v < 0 ? 0 : v > maxv ? maxv : v);
+    }
   }
 }
 
@@ -13801,9 +11440,14 @@ static void chd_mc_pu(chd_ctx *d, int xPb, int yPb, int w, int h, const chd_pu *
   int use0 = pu->ref[0] >= 0, use1 = pu->ref[1] >= 0;
   for (c = 0; c < ncomp; c++) {
     unsigned sw = c ? d->subw : 0, sh = c ? d->subh : 0, bd = c ? sps->bd_c : sps->bd_y, stride = d->stride[c];
-    int cw = w >> sw, ch = h >> sh, cxp = xPb >> sw, cyp = yPb >> sh, l, x, y, maxv = (1 << bd) - 1;
+    int cw = w >> sw, ch = h >> sh, cxp = xPb >> sw, cyp = yPb >> sh, l, maxv = (1 << bd) - 1;
     int shift1 = 14 - (int)bd;
-    uint16_t *dst = d->pl[c] + (size_t)cyp * stride + (unsigned)cxp;
+    uint8_t *dst = chd_at(d, c, (unsigned)cxp, (unsigned)cyp);
+#ifdef CATS_SIMD128
+    const int direct = !d->hbd && !d->sl.wp_on;           /* no separate weighting stage */
+#else
+    const int direct = 0;
+#endif
     for (l = 0; l < 2; l++) {
       const chd_pic *rp;
       int mvx, mvy, xi, yi, fx, fy;
@@ -13811,50 +11455,36 @@ static void chd_mc_pu(chd_ctx *d, int xPb, int yPb, int w, int h, const chd_pu *
       rp = d->rp[l][pu->ref[l]];
       if (!rp || !rp->pl[c]) { d->err = 1; return; }
       mvx = pu->mv[l][0]; mvy = pu->mv[l][1];
-      if (!c) {
-        xi = xPb + (mvx >> 2); yi = yPb + (mvy >> 2); fx = mvx & 3; fy = mvy & 3;
-        chd_interp(rp->pl[0], stride, (int)d->pw[0], (int)d->ph[0], xi, yi, fx, fy, cw, ch, 8, chd_lfilt[fx], chd_lfilt[fy], bd, d->mcp[l]);
-      } else {
+      if (!c) { xi = xPb + (mvx >> 2); yi = yPb + (mvy >> 2); fx = mvx & 3; fy = mvy & 3; }
+      else {
         xi = cxp + (mvx >> (sw ? 3 : 2)); fx = sw ? (mvx & 7) : ((mvx & 3) << 1);
         yi = cyp + (mvy >> (sh ? 3 : 2)); fy = sh ? (mvy & 7) : ((mvy & 3) << 1);
-        chd_interp(rp->pl[c], stride, (int)d->pw[c], (int)d->ph[c], xi, yi, fx, fy, cw, ch, 4, chd_cfilt[fx], chd_cfilt[fy], bd, d->mcp[l]);
+      }
+      {
+        const int8_t *kx = c ? chd_cfilt[fx] : chd_lfilt[fx], *ky = c ? chd_cfilt[fy] : chd_lfilt[fy];
+#ifdef CATS_SIMD128
+        if (!d->hbd) {
+          const int mode = !direct ? CHD_MID : !(use0 && use1) ? CHD_UNI : l ? CHD_BI : CHD_MID;
+          chd_interp8(d, rp->pl[c], stride, (int)d->pw[c], (int)d->ph[c], xi, yi, fx, fy, cw, ch, c ? 4 : 8, kx, ky, d->mcp[direct ? 0 : l], dst, stride, mode);
+          continue;
+        }
+#endif
+        chd_interp(rp->pl[c], d->hbd, stride, (int)d->pw[c], (int)d->ph[c], xi, yi, fx, fy, cw, ch, c ? 4 : 8, kx, ky, bd, d->mcp[l]);
       }
     }
+    if (direct) continue;
     if (!d->sl.wp_on) {
-      if (use0 && use1) {
-        int shift2 = 15 - (int)bd, off = 1 << (shift2 - 1);
-        for (y = 0; y < ch; y++)
-          for (x = 0; x < cw; x++) {
-            int v = (d->mcp[0][y * cw + x] + d->mcp[1][y * cw + x] + off) >> shift2;
-            dst[(size_t)y * stride + (unsigned)x] = (uint16_t)(v < 0 ? 0 : v > maxv ? maxv : v);
-          }
-      } else {
-        const int16_t *p = use0 ? d->mcp[0] : d->mcp[1];
-        int off = shift1 > 0 ? 1 << (shift1 - 1) : 0;
-        for (y = 0; y < ch; y++)
-          for (x = 0; x < cw; x++) {
-            int v = (p[y * cw + x] + off) >> shift1;
-            dst[(size_t)y * stride + (unsigned)x] = (uint16_t)(v < 0 ? 0 : v > maxv ? maxv : v);
-          }
-      }
+      if (use0 && use1) chd_mc_put(d->mcp[0], d->mcp[1], dst, d->hbd, stride, cw, ch, 15 - (int)bd, maxv);
+      else chd_mc_put(d->mcp[use0 ? 0 : 1], NULL, dst, d->hbd, stride, cw, ch, shift1, maxv);
     } else {
       int log2wd = d->sl.wp_log2[c ? 1 : 0] + shift1;
       if (use0 && use1) {
         int w0 = d->sl.wp_w[0][pu->ref[0]][c], w1 = d->sl.wp_w[1][pu->ref[1]][c];
         int o0 = d->sl.wp_o[0][pu->ref[0]][c], o1 = d->sl.wp_o[1][pu->ref[1]][c];
-        for (y = 0; y < ch; y++)
-          for (x = 0; x < cw; x++) {
-            int v = (d->mcp[0][y * cw + x] * w0 + d->mcp[1][y * cw + x] * w1 + ((o0 + o1 + 1) << log2wd)) >> (log2wd + 1);
-            dst[(size_t)y * stride + (unsigned)x] = (uint16_t)(v < 0 ? 0 : v > maxv ? maxv : v);
-          }
+        chd_mc_weight(d->mcp[0], d->mcp[1], dst, d->hbd, stride, cw, ch, w0, w1, (o0 + o1 + 1) * (1 << log2wd), log2wd + 1, 0, maxv);
       } else {
         int lx = use0 ? 0 : 1, wt = d->sl.wp_w[lx][pu->ref[lx]][c], o = d->sl.wp_o[lx][pu->ref[lx]][c];
-        const int16_t *p = d->mcp[lx];
-        for (y = 0; y < ch; y++)
-          for (x = 0; x < cw; x++) {
-            int v = log2wd >= 1 ? ((p[y * cw + x] * wt + (1 << (log2wd - 1))) >> log2wd) + o : p[y * cw + x] * wt + o;
-            dst[(size_t)y * stride + (unsigned)x] = (uint16_t)(v < 0 ? 0 : v > maxv ? maxv : v);
-          }
+        chd_mc_weight(d->mcp[lx], d->mcp[lx], dst, d->hbd, stride, cw, ch, wt, 0, log2wd >= 1 ? 1 << (log2wd - 1) : 0, log2wd, o, maxv);
       }
     }
   }
@@ -14111,7 +11741,7 @@ static int chd_pu_syntax(chd_ctx *d, int xCb, int yCb, int nCbS, int xPb, int yP
       else chd_mvd_parse(c, mvd[X]);
       mvp[X] = chd_dec(c, CHD_C_MVP);
     }
-    if (c->err) return 0;
+    if (chd_cabac_over(c)) return 0;
     for (X = 0; X < 2; X++) {
       if (!(idc == 2 || idc == (unsigned)X)) { pu->ref[X] = -1; pu->mv[X][0] = pu->mv[X][1] = 0; continue; }
       {
@@ -14169,7 +11799,7 @@ static void chd_inter_cu(chd_ctx *d, int x0, int y0, unsigned log2, unsigned dep
     int px = x0 + (int)(geo[part][i][0] * (n >> 2)), py = y0 + (int)(geo[part][i][1] * (n >> 2));
     int pw = (int)(geo[part][i][2] * (n >> 2)), ph = (int)(geo[part][i][3] * (n >> 2));
     int m = chd_pu_syntax(d, x0, y0, (int)n, px, py, pw, ph, (int)i, part, skip, depth, &pu);
-    if (c->err || d->err) { d->err = 1; return; }
+    if (chd_cabac_over(c) || d->err) { d->err = 1; return; }
     if (i == 0) merge0 = m;
     chd_store_pu(d, px, py, pw, ph, &pu);
     chd_mark_pu_edges(d, px, py, pw, ph);
@@ -14213,6 +11843,7 @@ static void chd_coding_unit(chd_ctx *d, int x0, int y0, unsigned log2, unsigned 
     unsigned x, y;
     for (y = (unsigned)y0 >> 2; y < ((unsigned)y0 + n) >> 2; y++) for (x = (unsigned)x0 >> 2; x < ((unsigned)x0 + n) >> 2; x++) d->cus[y * d->minw + x] = (uint16_t)(d->cur_slice + 1);
   }
+  for (i = 0; i < n >> 2; i++) memset(chd_mfat(d, x0, y0 + (int)(i << 2)), 0xff, (size_t)(n >> 2) * sizeof(chd_mf));
   chd_mark_tu_edges(d, x0, y0, n);
   if (!part_nxn && sps->pcm && log2 >= sps->log2_min_pcm && log2 <= sps->log2_max_pcm) pcm = chd_terminate(c);
   if (pcm) {
@@ -14362,7 +11993,7 @@ static int chd_slice_data(chd_ctx *d, const uint8_t *rbsp, size_t n)
     if (pps->wpp && rx == 0 && addr != d->sl.address) {
       /* new substream: re-initialise the arithmetic decoder and synchronise contexts */
       unsigned ok = ry > 0 && d->ctbs_w > 1 && d->ctb_slice[(ry - 1) * d->ctbs_w + 1] == d->cur_slice + 1;
-      chd_cabac_start(c, rbsp, n, c->pos);
+      chd_cabac_start(c, rbsp, n, c->e.pos);
       if (ok) { memcpy(c->st, d->wpp_cb.st, sizeof c->st); memcpy(c->stat_coeff, d->wpp_cb.stat_coeff, 4); }
       else chd_cabac_init_ctx(c, d->slice_qp, itype);
       d->qp_prev = d->slice_qp;
@@ -14374,7 +12005,7 @@ static int chd_slice_data(chd_ctx *d, const uint8_t *rbsp, size_t n)
     if (d->sl.sao_luma || d->sl.sao_chroma) chd_sao_syntax(d, rx, ry);
     else memset(d->sao + addr * 3, 0, 3 * sizeof(chd_sao));
     chd_coding_quadtree(d, (int)(rx << sps->log2_ctb), (int)(ry << sps->log2_ctb), sps->log2_ctb, 0);
-    if (d->err || c->err) return CATS_HEVC_DEC_ERROR;
+    if (d->err || chd_cabac_over(c)) return CATS_HEVC_DEC_ERROR;
     if (pps->wpp && rx == 1) { memcpy(d->wpp_cb.st, c->st, sizeof c->st); memcpy(d->wpp_cb.stat_coeff, c->stat_coeff, 4); }
     end = chd_terminate(c);
     addr++;
@@ -14398,13 +12029,106 @@ static const uint8_t chd_beta_tab[52] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 
 static const uint8_t chd_tc_tab[54] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4,
                                        5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24};
 
-/* Filters one 4-sample luma edge segment. p points at q0 of line 0; step is the distance across the edge, line the distance along it. */
-static void chd_luma_edge(uint16_t *q0p, ptrdiff_t step, ptrdiff_t line, int beta, int tc, int no_p, int no_q, unsigned bd)
+/* the parameters of the 4-sample segments of an edge; tc < 0: the segment is not filtered */
+typedef struct { int beta, tc, no_p, no_q; } chd_seg;
+#ifdef CATS_SIMD128
+static inline void chd_t8(__m128i a[8])
+{
+  __m128i b[8];
+  int i;
+  for (i = 0; i < 4; i++) { b[2 * i] = _mm_unpacklo_epi16(a[2 * i], a[2 * i + 1]); b[2 * i + 1] = _mm_unpackhi_epi16(a[2 * i], a[2 * i + 1]); }
+  for (i = 0; i < 2; i++) {
+    a[i * 4] = _mm_unpacklo_epi32(b[i * 4], b[i * 4 + 2]); a[i * 4 + 1] = _mm_unpackhi_epi32(b[i * 4], b[i * 4 + 2]);
+    a[i * 4 + 2] = _mm_unpacklo_epi32(b[i * 4 + 1], b[i * 4 + 3]); a[i * 4 + 3] = _mm_unpackhi_epi32(b[i * 4 + 1], b[i * 4 + 3]);
+  }
+  for (i = 0; i < 4; i++) { b[2 * i] = _mm_unpacklo_epi64(a[i], a[i + 4]); b[2 * i + 1] = _mm_unpackhi_epi64(a[i], a[i + 4]); }
+  for (i = 0; i < 8; i++) a[i] = b[i];
+}
+#define CHD_ABS(v) _mm_max_epi16(v, _mm_sub_epi16(zero, v))
+#define CHD_SEL(m, a, b) _mm_or_si128(_mm_and_si128(m, a), _mm_andnot_si128(m, b))
+#define CHD_CL(v, l) _mm_max_epi16(_mm_sub_epi16(zero, l), _mm_min_epi16(l, v))
+#define CHD_2(a, b) _mm_unpacklo_epi64(_mm_set1_epi16((short)(a)), _mm_set1_epi16((short)(b)))
+/* Two 4-sample segments of a luma edge. q0p points at q0 of line 0; vert: the edge is vertical. */
+static void chd_luma_edges(uint8_t *q0p, unsigned stride, unsigned hbd, int vert, const chd_seg g[2], unsigned bd)
+{
+  const __m128i zero = _mm_setzero_si128();
+  const ptrdiff_t line = (ptrdiff_t)stride * (1 << hbd);
+  uint8_t *base = vert ? q0p - ((ptrdiff_t)4 << hbd) : q0p - 4 * line;
+  __m128i v[8], dp, dq, p0, p1, p2, p3, q0, q1, q2, q3, tc, tc2, np, nq;
+  int16_t a[8], b[8], f[8], e[8];
+  int on[2], strong[2], dep[2], deq[2], i;
+  for (i = 0; i < 8; i++) v[i] = hbd ? _mm_loadu_si128((const __m128i *)(base + i * line)) : _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(base + i * line)), zero);
+  if (vert) chd_t8(v);
+  p3 = v[0]; p2 = v[1]; p1 = v[2]; p0 = v[3]; q0 = v[4]; q1 = v[5]; q2 = v[6]; q3 = v[7];
+  dp = _mm_sub_epi16(_mm_add_epi16(p2, p0), _mm_slli_epi16(p1, 1)); dp = CHD_ABS(dp);
+  dq = _mm_sub_epi16(_mm_add_epi16(q2, q0), _mm_slli_epi16(q1, 1)); dq = CHD_ABS(dq);
+  _mm_storeu_si128((__m128i *)a, dp);
+  _mm_storeu_si128((__m128i *)b, dq);
+  for (i = 0; i < 2; i++) on[i] = g[i].tc >= 0 && a[4 * i] + a[4 * i + 3] + b[4 * i] + b[4 * i + 3] < g[i].beta;
+  if (!(on[0] | on[1])) return;
+  {
+    __m128i x = _mm_sub_epi16(p3, p0), y = _mm_sub_epi16(q0, q3), z = _mm_sub_epi16(p0, q0);
+    _mm_storeu_si128((__m128i *)e, _mm_add_epi16(CHD_ABS(x), CHD_ABS(y)));
+    _mm_storeu_si128((__m128i *)f, CHD_ABS(z));
+  }
+  for (i = 0; i < 2; i++) {
+    const int beta = g[i].beta, side = (beta + (beta >> 1)) >> 3, lim = (5 * g[i].tc + 1) >> 1, l = 4 * i, m = l + 3;
+    strong[i] = on[i] && 2 * (a[l] + b[l]) < (beta >> 2) && e[l] < (beta >> 3) && f[l] < lim && 2 * (a[m] + b[m]) < (beta >> 2) && e[m] < (beta >> 3) && f[m] < lim;
+    dep[i] = a[l] + a[m] < side; deq[i] = b[l] + b[m] < side;
+  }
+  tc = CHD_2(g[0].tc, g[1].tc); tc2 = _mm_slli_epi16(tc, 1);
+  np = CHD_2(on[0] && !g[0].no_p ? -1 : 0, on[1] && !g[1].no_p ? -1 : 0);
+  nq = CHD_2(on[0] && !g[0].no_q ? -1 : 0, on[1] && !g[1].no_q ? -1 : 0);
+  if ((on[0] && !strong[0]) || (on[1] && !strong[1])) {
+    const __m128i lim = _mm_set1_epi16((short)((1 << bd) - 1)), half = CHD_2(g[0].tc >> 1, g[1].tc >> 1), one = _mm_set1_epi16(1);
+    __m128i d0 = _mm_sub_epi16(q0, p0), d1 = _mm_sub_epi16(q1, p1), d, m, x;
+    d = _mm_sub_epi16(_mm_add_epi16(_mm_slli_epi16(d0, 3), d0), _mm_add_epi16(_mm_slli_epi16(d1, 1), d1));
+    d = _mm_srai_epi16(_mm_add_epi16(d, _mm_set1_epi16(8)), 4);
+    m = _mm_cmpgt_epi16(CHD_2(g[0].tc * 10, g[1].tc * 10), CHD_ABS(d));
+    m = _mm_and_si128(m, CHD_2(strong[0] ? 0 : -1, strong[1] ? 0 : -1));
+    d = CHD_CL(d, tc);
+#define CHD_PIX(v) _mm_max_epi16(zero, _mm_min_epi16(lim, v))
+    x = _mm_sub_epi16(_mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(p2, p0), one), 1), p1);
+    x = _mm_srai_epi16(_mm_add_epi16(x, d), 1);
+    v[2] = CHD_SEL(_mm_and_si128(_mm_and_si128(m, np), CHD_2(dep[0] ? -1 : 0, dep[1] ? -1 : 0)), CHD_PIX(_mm_add_epi16(p1, CHD_CL(x, half))), p1);
+    x = _mm_sub_epi16(_mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(q2, q0), one), 1), q1);
+    x = _mm_srai_epi16(_mm_sub_epi16(x, d), 1);
+    v[5] = CHD_SEL(_mm_and_si128(_mm_and_si128(m, nq), CHD_2(deq[0] ? -1 : 0, deq[1] ? -1 : 0)), CHD_PIX(_mm_add_epi16(q1, CHD_CL(x, half))), q1);
+    v[3] = CHD_SEL(_mm_and_si128(m, np), CHD_PIX(_mm_add_epi16(p0, d)), p0);
+    v[4] = CHD_SEL(_mm_and_si128(m, nq), CHD_PIX(_mm_sub_epi16(q0, d)), q0);
+#undef CHD_PIX
+  }
+  if (strong[0] | strong[1]) {
+    const __m128i st = CHD_2(strong[0] ? -1 : 0, strong[1] ? -1 : 0), four = _mm_set1_epi16(4), two = _mm_set1_epi16(2), s = _mm_add_epi16(p0, q0);
+    __m128i x;
+    np = _mm_and_si128(np, st); nq = _mm_and_si128(nq, st);
+#define CHD_NEAR(old, sum, sh) (x = _mm_sub_epi16(_mm_srli_epi16(sum, sh), old), _mm_add_epi16(old, CHD_CL(x, tc2)))
+    v[3] = CHD_SEL(np, CHD_NEAR(p0, _mm_add_epi16(_mm_add_epi16(_mm_add_epi16(p2, q1), _mm_slli_epi16(_mm_add_epi16(p1, s), 1)), four), 3), v[3]);
+    v[2] = CHD_SEL(np, CHD_NEAR(p1, _mm_add_epi16(_mm_add_epi16(_mm_add_epi16(p2, p1), s), two), 2), v[2]);
+    v[1] = CHD_SEL(np, CHD_NEAR(p2, _mm_add_epi16(_mm_add_epi16(_mm_add_epi16(_mm_slli_epi16(_mm_add_epi16(p3, p2), 1), p2), _mm_add_epi16(p1, s)), four), 3), p2);
+    v[4] = CHD_SEL(nq, CHD_NEAR(q0, _mm_add_epi16(_mm_add_epi16(_mm_add_epi16(q2, p1), _mm_slli_epi16(_mm_add_epi16(q1, s), 1)), four), 3), v[4]);
+    v[5] = CHD_SEL(nq, CHD_NEAR(q1, _mm_add_epi16(_mm_add_epi16(_mm_add_epi16(q2, q1), s), two), 2), v[5]);
+    v[6] = CHD_SEL(nq, CHD_NEAR(q2, _mm_add_epi16(_mm_add_epi16(_mm_add_epi16(_mm_slli_epi16(_mm_add_epi16(q3, q2), 1), q2), _mm_add_epi16(q1, s)), four), 3), q2);
+#undef CHD_NEAR
+  }
+  if (vert) chd_t8(v);
+  for (i = vert ? 0 : 1; i < (vert ? 8 : 7); i++) {
+    if (hbd) _mm_storeu_si128((__m128i *)(base + i * line), v[i]);
+    else _mm_storel_epi64((__m128i *)(base + i * line), _mm_packus_epi16(v[i], v[i]));
+  }
+}
+#undef CHD_ABS
+#undef CHD_SEL
+#undef CHD_CL
+#undef CHD_2
+#else
+/* One 4-sample luma edge segment. q0p points at q0 of line 0; step is the distance across the edge, line the distance along it. */
+static void chd_luma_edge(uint8_t *q0p, unsigned hbd, ptrdiff_t step, ptrdiff_t line, int beta, int tc, int no_p, int no_q, unsigned bd)
 {
   int dp0, dp3, dq0, dq3, dpq0, dpq3, dp, dq, d, i;
   int dsam0, dsam3, strong, dep, deq;
-#define P(i, l) ((int)q0p[(ptrdiff_t)(l) * line - (ptrdiff_t)((i) + 1) * step])
-#define Q(i, l) ((int)q0p[(ptrdiff_t)(l) * line + (ptrdiff_t)(i) * step])
+#define P(i, l) chd_px(q0p, (ptrdiff_t)(l) * line - (ptrdiff_t)((i) + 1) * step, hbd)
+#define Q(i, l) chd_px(q0p, (ptrdiff_t)(l) * line + (ptrdiff_t)(i) * step, hbd)
   dp0 = chd_iabs(P(2, 0) - 2 * P(1, 0) + P(0, 0)); dp3 = chd_iabs(P(2, 3) - 2 * P(1, 3) + P(0, 3));
   dq0 = chd_iabs(Q(2, 0) - 2 * Q(1, 0) + Q(0, 0)); dq3 = chd_iabs(Q(2, 3) - 2 * Q(1, 3) + Q(0, 3));
   dpq0 = dp0 + dq0; dpq3 = dp3 + dq3; dp = dp0 + dp3; dq = dq0 + dq3; d = dpq0 + dpq3;
@@ -14415,35 +12139,35 @@ static void chd_luma_edge(uint16_t *q0p, ptrdiff_t step, ptrdiff_t line, int bet
   dep = dp < ((beta + (beta >> 1)) >> 3); deq = dq < ((beta + (beta >> 1)) >> 3);
   for (i = 0; i < 4; i++) {
     int p0 = P(0, i), p1 = P(1, i), p2 = P(2, i), p3 = P(3, i), q0 = Q(0, i), q1 = Q(1, i), q2 = Q(2, i), q3 = Q(3, i);
-    uint16_t *base = q0p + (ptrdiff_t)i * line;
+    uint8_t *base = q0p + ((ptrdiff_t)i * line) * (1 << hbd);
     int maxv = (1 << bd) - 1;
     if (strong) {
       if (!no_p) {
-        base[-1 * step] = (uint16_t)chd_clip3(p0 - 2 * tc, p0 + 2 * tc, (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
-        base[-2 * step] = (uint16_t)chd_clip3(p1 - 2 * tc, p1 + 2 * tc, (p2 + p1 + p0 + q0 + 2) >> 2);
-        base[-3 * step] = (uint16_t)chd_clip3(p2 - 2 * tc, p2 + 2 * tc, (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
+        chd_put(base, -1 * step, hbd, chd_clip3(p0 - 2 * tc, p0 + 2 * tc, (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3));
+        chd_put(base, -2 * step, hbd, chd_clip3(p1 - 2 * tc, p1 + 2 * tc, (p2 + p1 + p0 + q0 + 2) >> 2));
+        chd_put(base, -3 * step, hbd, chd_clip3(p2 - 2 * tc, p2 + 2 * tc, (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3));
       }
       if (!no_q) {
-        base[0] = (uint16_t)chd_clip3(q0 - 2 * tc, q0 + 2 * tc, (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
-        base[step] = (uint16_t)chd_clip3(q1 - 2 * tc, q1 + 2 * tc, (p0 + q0 + q1 + q2 + 2) >> 2);
-        base[2 * step] = (uint16_t)chd_clip3(q2 - 2 * tc, q2 + 2 * tc, (p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3);
+        chd_put(base, 0, hbd, chd_clip3(q0 - 2 * tc, q0 + 2 * tc, (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3));
+        chd_put(base, step, hbd, chd_clip3(q1 - 2 * tc, q1 + 2 * tc, (p0 + q0 + q1 + q2 + 2) >> 2));
+        chd_put(base, 2 * step, hbd, chd_clip3(q2 - 2 * tc, q2 + 2 * tc, (p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3));
       }
     } else {
       int delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
       if (chd_iabs(delta) < tc * 10) {
         delta = chd_clip3(-tc, tc, delta);
         if (!no_p) {
-          base[-1 * step] = (uint16_t)chd_clip3(0, maxv, p0 + delta);
+          chd_put(base, -1 * step, hbd, chd_clip3(0, maxv, p0 + delta));
           if (dep) {
             int dlt = chd_clip3(-(tc >> 1), tc >> 1, (((p2 + p0 + 1) >> 1) - p1 + delta) >> 1);
-            base[-2 * step] = (uint16_t)chd_clip3(0, maxv, p1 + dlt);
+            chd_put(base, -2 * step, hbd, chd_clip3(0, maxv, p1 + dlt));
           }
         }
         if (!no_q) {
-          base[0] = (uint16_t)chd_clip3(0, maxv, q0 - delta);
+          chd_put(base, 0, hbd, chd_clip3(0, maxv, q0 - delta));
           if (deq) {
             int dlt = chd_clip3(-(tc >> 1), tc >> 1, (((q2 + q0 + 1) >> 1) - q1 - delta) >> 1);
-            base[step] = (uint16_t)chd_clip3(0, maxv, q1 + dlt);
+            chd_put(base, step, hbd, chd_clip3(0, maxv, q1 + dlt));
           }
         }
       }
@@ -14453,15 +12177,22 @@ static void chd_luma_edge(uint16_t *q0p, ptrdiff_t step, ptrdiff_t line, int bet
 #undef Q
 }
 
-static void chd_chroma_edge(uint16_t *q0p, ptrdiff_t step, ptrdiff_t line, int count, int tc, int no_p, int no_q, unsigned bd)
+static void chd_luma_edges(uint8_t *q0p, unsigned stride, unsigned hbd, int vert, const chd_seg g[2], unsigned bd)
+{
+  const ptrdiff_t step = vert ? 1 : (ptrdiff_t)stride, line = vert ? (ptrdiff_t)stride : 1;
+  for (int i = 0; i < 2; i++)
+    if (g[i].tc >= 0) chd_luma_edge(q0p + (4 * i * line) * (1 << hbd), hbd, step, line, g[i].beta, g[i].tc, g[i].no_p, g[i].no_q, bd);
+}
+#endif
+
+static void chd_chroma_edge(uint8_t *q0p, unsigned hbd, ptrdiff_t step, ptrdiff_t line, int count, int tc, int no_p, int no_q, unsigned bd)
 {
   int i, maxv = (1 << bd) - 1;
-  for (i = 0; i < count; i++) {
-    uint16_t *b = q0p + (ptrdiff_t)i * line;
-    int p0 = b[-step], p1 = b[-2 * step], q0 = b[0], q1 = b[step];
+  for (i = 0; i < count; i++, q0p += line * (1 << hbd)) {
+    int p0 = chd_px(q0p, -step, hbd), p1 = chd_px(q0p, -2 * step, hbd), q0 = chd_px(q0p, 0, hbd), q1 = chd_px(q0p, step, hbd);
     int delta = chd_clip3(-tc, tc, ((((q0 - p0) * 4) + p1 - q1 + 4) >> 3));
-    if (!no_p) b[-step] = (uint16_t)chd_clip3(0, maxv, p0 + delta);
-    if (!no_q) b[0] = (uint16_t)chd_clip3(0, maxv, q0 - delta);
+    if (!no_p) chd_put(q0p, -step, hbd, chd_clip3(0, maxv, p0 + delta));
+    if (!no_q) chd_put(q0p, 0, hbd, chd_clip3(0, maxv, q0 - delta));
   }
 }
 
@@ -14498,47 +12229,185 @@ static int chd_bs(const chd_ctx *d, unsigned idx, unsigned pidx, int tu_edge)
   }
 }
 
-static void chd_deblock(chd_ctx *d)
+/* Fills *g for the edge between unit idx and unit pidx (left of it, or above when dir is 1) and filters its chroma. */
+static void chd_deblock_unit(chd_ctx *d, unsigned dir, unsigned ux, unsigned uy, chd_seg *g)
 {
   const chd_sps *sps = d->sps;
-  unsigned dir, ux, uy, cat = sps->ChromaArrayType;
-  for (dir = 0; dir < 2; dir++) {
-    for (uy = 0; uy < d->minh; uy++) {
-      for (ux = 0; ux < d->minw; ux++) {
-        unsigned x = ux << 2, y = uy << 2, idx = uy * d->minw + ux, pidx;
-        const chd_slice *sq;
-        unsigned cq, cp;
-        int qpq, qpp, qpl, beta, tc, no_p, no_q, bs;
-        if (dir == 0) { if ((x & 7) || x == 0 || !(d->flags[idx] & 33)) continue; pidx = idx - 1; cp = ((y >> sps->log2_ctb) * d->ctbs_w) + ((x - 1) >> sps->log2_ctb); }
-        else { if ((y & 7) || y == 0 || !(d->flags[idx] & 66)) continue; pidx = idx - d->minw; cp = (((y - 1) >> sps->log2_ctb) * d->ctbs_w) + (x >> sps->log2_ctb); }
-        cq = ((y >> sps->log2_ctb) * d->ctbs_w) + (x >> sps->log2_ctb);
-        sq = &d->slices[d->ctb_slice[cq] - 1];
-        if (sq->deblock_disabled) continue;
-        if (cp != cq && d->ctb_slice[cp] != d->ctb_slice[cq] && !sq->lf_across_slices) continue;
-        bs = chd_bs(d, idx, pidx, dir == 0 ? (d->flags[idx] & 1) : (d->flags[idx] & 2));
-        if (!bs) continue;
-        qpq = d->qp[idx]; qpp = d->qp[pidx];
-        no_p = (d->flags[pidx] & 16) != 0; no_q = (d->flags[idx] & 16) != 0;
-        qpl = (qpq + qpp + 1) >> 1;
-        beta = chd_beta_tab[chd_clip3(0, 51, qpl + (sq->beta_div2 * 2))] * (1 << (sps->bd_y - 8));
-        tc = chd_tc_tab[chd_clip3(0, 53, qpl + 2 * (bs - 1) + (sq->tc_div2 * 2))] * (1 << (sps->bd_y - 8));
-        {
-          uint16_t *q0 = d->pl[0] + (size_t)y * d->stride[0] + x;
-          chd_luma_edge(q0, dir == 0 ? 1 : (ptrdiff_t)d->stride[0], dir == 0 ? (ptrdiff_t)d->stride[0] : 1, beta, tc, no_p, no_q, sps->bd_y);
+  const unsigned x = ux << 2, y = uy << 2, idx = uy * d->minw + ux, pidx = dir ? idx - d->minw : idx - 1, lg = sps->log2_ctb;
+  const unsigned cq = (y >> lg) * d->ctbs_w + (x >> lg), cp = dir ? ((y - 1) >> lg) * d->ctbs_w + (x >> lg) : (y >> lg) * d->ctbs_w + ((x - 1) >> lg);
+  const chd_slice *sq = &d->slices[d->ctb_slice[cq] - 1];
+  int qpl, bs;
+  g->beta = g->no_p = g->no_q = 0;
+  g->tc = -1;
+  if (!(d->flags[idx] & (dir ? 66 : 33)) || sq->deblock_disabled) return;
+  if (cp != cq && d->ctb_slice[cp] != d->ctb_slice[cq] && !sq->lf_across_slices) return;
+  bs = chd_bs(d, idx, pidx, dir == 0 ? (d->flags[idx] & 1) : (d->flags[idx] & 2));
+  if (!bs) return;
+  g->no_p = (d->flags[pidx] & 16) != 0; g->no_q = (d->flags[idx] & 16) != 0;
+  qpl = (d->qp[idx] + d->qp[pidx] + 1) >> 1;
+  g->beta = chd_beta_tab[chd_clip3(0, 51, qpl + (sq->beta_div2 * 2))] * (1 << (sps->bd_y - 8));
+  g->tc = chd_tc_tab[chd_clip3(0, 53, qpl + 2 * (bs - 1) + (sq->tc_div2 * 2))] * (1 << (sps->bd_y - 8));
+  if (sps->ChromaArrayType && bs == 2) {
+    const unsigned cx = x >> d->subw, cy = y >> d->subh;
+    if ((dir == 0 && (cx & 7)) || (dir == 1 && (cy & 7))) return;
+    for (unsigned c = 1; c <= 2; c++) {
+      const int qpc = chd_chroma_qpc(d, qpl + (c == 1 ? d->pps->cb_qp_offset : d->pps->cr_qp_offset));
+      const int ctc = chd_tc_tab[chd_clip3(0, 53, qpc + 2 + (sq->tc_div2 * 2))] * (1 << (sps->bd_c - 8));
+      const ptrdiff_t stride = (ptrdiff_t)d->stride[c];
+      chd_chroma_edge(chd_at(d, c, cx, cy), d->hbd, dir ? stride : 1, dir ? 1 : stride, dir ? (int)(4u >> d->subw) : (int)(4u >> d->subh), ctc, g->no_p, g->no_q, sps->bd_c);
+    }
+  }
+}
+
+/* Bands of 8 lines: first the vertical edges, then the horizontal edge at the top of the band, whose samples are final by then. */
+static void chd_deblock(chd_ctx *d)
+{
+  unsigned dir, ux, uy, k;
+  for (uy = 0; uy < d->minh; uy += 2)
+    for (dir = 0; dir < (uy ? 2u : 1u); dir++) {
+      const uint8_t *f = d->flags + (size_t)uy * d->minw, mask = dir ? 66 : 33;
+      for (ux = dir ? 0 : 2; ux < d->minw; ux += 2) {
+        chd_seg g[2];
+        if (!((f[ux] | f[ux + (dir ? 1 : d->minw)]) & mask)) continue;
+        for (k = 0; k < 2; k++) chd_deblock_unit(d, dir, ux + (dir ? k : 0), uy + (dir ? 0 : k), &g[k]);
+        if (g[0].tc >= 0 || g[1].tc >= 0) chd_luma_edges(chd_at(d, 0, (size_t)ux << 2, (size_t)uy << 2), d->stride[0], d->hbd, !dir, g, d->sps->bd_y);
+      }
+    }
+}
+
+/* SAO of one coding tree block whose samples and neighbours may all be used */
+static void chd_sao_plain(const uint8_t *src, uint8_t *pl, unsigned hbd, unsigned stride, unsigned w, unsigned h,
+                          unsigned x0, unsigned y0, unsigned x1, unsigned y1, const chd_sao *s, unsigned bd)
+{
+  const int maxv = (1 << bd) - 1;
+  const ptrdiff_t nb = s->cls == 0 ? 1 : s->cls == 1 ? (ptrdiff_t)stride : s->cls == 2 ? (ptrdiff_t)stride + 1 : (ptrdiff_t)stride - 1;
+  int table[32] = {0};
+  if (s->type == 1) for (int k = 0; k < 4; k++) table[(k + s->cls) & 31] = s->off[k];
+  else {
+    if (s->cls != 1) { if (!x0) x0 = 1; if (x1 == w) x1--; }
+    if (s->cls != 0) { if (!y0) y0 = 1; if (y1 == h) y1--; }
+  }
+  for (unsigned y = y0; y < y1; y++) {
+    const uint8_t *c = src + (((size_t)y * stride) << hbd);
+    uint8_t *o = pl + (((size_t)y * stride) << hbd);
+    unsigned x = x0;
+#ifdef CATS_SIMD128
+    if (!hbd) {
+      const __m128i zero = _mm_setzero_si128(), sign = _mm_set1_epi8((char)0x80), one = _mm_set1_epi8(1), two = _mm_set1_epi8(2);
+      __m128i off[4], band[4];
+      for (int k = 0; k < 4; k++) { off[k] = _mm_set1_epi8((char)s->off[k]); band[k] = _mm_set1_epi8((char)((k + s->cls) & 31)); }
+      for (; x + 16 <= x1; x += 16) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(c + x)), v = zero;
+        if (s->type == 1) {
+          const __m128i e = _mm_and_si128(_mm_srli_epi16(a, 3), _mm_set1_epi8(31));
+          for (int k = 0; k < 4; k++) v = _mm_or_si128(v, _mm_and_si128(_mm_cmpeq_epi8(e, band[k]), off[k]));
+        } else {
+          /* e = 2 + sign(a - p) + sign(a - n): 0 at a local minimum, 4 at a maximum */
+          const __m128i p = _mm_loadu_si128((const __m128i *)(c + x - nb)), n = _mm_loadu_si128((const __m128i *)(c + x + nb));
+          __m128i e = _mm_add_epi8(_mm_cmpeq_epi8(_mm_subs_epu8(p, a), zero), _mm_cmpeq_epi8(_mm_subs_epu8(n, a), zero));   /* -(a >= p) - (a >= n) */
+          e = _mm_sub_epi8(_mm_add_epi8(_mm_cmpeq_epi8(_mm_subs_epu8(a, p), zero), _mm_cmpeq_epi8(_mm_subs_epu8(a, n), zero)), e);   /* sign sum */
+          v = _mm_or_si128(_mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(_mm_add_epi8(e, two), zero), off[0]), _mm_and_si128(_mm_cmpeq_epi8(_mm_add_epi8(e, one), zero), off[1])),
+                           _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(e, one), off[2]), _mm_and_si128(_mm_cmpeq_epi8(e, two), off[3])));
         }
-        if (cat && bs == 2) {
-          unsigned c;
-          unsigned cx = x >> d->subw, cy = y >> d->subh;
-          if ((dir == 0 && (cx & 7)) || (dir == 1 && (cy & 7))) continue;
-          for (c = 1; c <= 2; c++) {
-            int off = c == 1 ? d->pps->cb_qp_offset : d->pps->cr_qp_offset;
-            int qpc = chd_chroma_qpc(d, qpl + off), ctc;
-            int count = dir == 0 ? (int)(4u >> d->subh) : (int)(4u >> d->subw);
-            ctc = chd_tc_tab[chd_clip3(0, 53, qpc + 2 + (sq->tc_div2 * 2))] * (1 << (sps->bd_c - 8));
-            chd_chroma_edge(d->pl[c] + (size_t)cy * d->stride[c] + cx, dir == 0 ? 1 : (ptrdiff_t)d->stride[c], dir == 0 ? (ptrdiff_t)d->stride[c] : 1, count, ctc, no_p, no_q, sps->bd_c);
+        _mm_storeu_si128((__m128i *)(o + x), _mm_xor_si128(_mm_adds_epi8(_mm_xor_si128(a, sign), v), sign));
+      }
+    } else if (s->type != 1) {
+      const uint16_t *cw = (const uint16_t *)(const void *)c;
+      const __m128i zero = _mm_setzero_si128(), lim = _mm_set1_epi16((short)maxv), one = _mm_set1_epi16(1), two = _mm_set1_epi16(2);
+      const __m128i o0 = _mm_set1_epi16(s->off[0]), o1 = _mm_set1_epi16(s->off[1]), o2 = _mm_set1_epi16(s->off[2]), o3 = _mm_set1_epi16(s->off[3]);
+      for (; x + 8 <= x1; x += 8) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(cw + x)), p = _mm_loadu_si128((const __m128i *)(cw + x - nb)), n = _mm_loadu_si128((const __m128i *)(cw + x + nb));
+        /* e = sign(a - p) + sign(a - n), -2 at a local minimum */
+        __m128i e = _mm_add_epi16(_mm_sub_epi16(_mm_cmpgt_epi16(p, a), _mm_cmpgt_epi16(a, p)), _mm_sub_epi16(_mm_cmpgt_epi16(n, a), _mm_cmpgt_epi16(a, n)));
+        __m128i m = _mm_sub_epi16(zero, e), v;
+        v = _mm_or_si128(_mm_or_si128(_mm_and_si128(_mm_cmpeq_epi16(m, two), o0), _mm_and_si128(_mm_cmpeq_epi16(m, one), o1)),
+                         _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi16(e, one), o2), _mm_and_si128(_mm_cmpeq_epi16(e, two), o3)));
+        _mm_storeu_si128((__m128i *)((uint16_t *)(void *)o + x), _mm_max_epi16(zero, _mm_min_epi16(lim, _mm_add_epi16(a, v))));
+      }
+    }
+#endif
+    for (; x < x1; x++) {
+      const int a = chd_px(c, x, hbd);
+      if (s->type == 1) chd_put(o, x, hbd, chd_clip3(0, maxv, a + table[a >> (bd - 5)]));
+      else {
+        const int p = chd_px(c, (ptrdiff_t)x - nb, hbd), n = chd_px(c, (ptrdiff_t)x + nb, hbd), e = (a > p) - (a < p) + (a > n) - (a < n);
+        if (e) chd_put(o, x, hbd, chd_clip3(0, maxv, a + s->off[e < 0 ? e + 2 : e + 1]));
+      }
+    }
+  }
+}
+
+/* SAO of block (rx, ry) may look at samples of all blocks around it */
+static int chd_sao_open(const chd_ctx *d, unsigned rx, unsigned ry)
+{
+  const unsigned own = d->ctb_slice[ry * d->ctbs_w + rx];
+  for (unsigned y = ry ? ry - 1 : 0; y <= ry + 1 && y < d->ctbs_h; y++)
+    for (unsigned x = rx ? rx - 1 : 0; x <= rx + 1 && x < d->ctbs_w; x++) {
+      const unsigned s = d->ctb_slice[y * d->ctbs_w + x];
+      if (s != own && !d->slices[(s > own ? s : own) - 1].lf_across_slices) return 0;   /* the later slice decides */
+    }
+  return 1;
+}
+/* SAO of one row of coding tree blocks of a plane; src holds the unfiltered samples; lossless: some blocks must stay as they are */
+static void chd_sao_row(chd_ctx *d, unsigned cidx, unsigned ry, const uint8_t *src, unsigned lossless)
+{
+  const chd_sps *sps = d->sps;
+  const unsigned sw = cidx ? d->subw : 0, sh = cidx ? d->subh : 0, w = d->pw[cidx], h = d->ph[cidx], stride = d->stride[cidx], hbd = d->hbd;
+  const unsigned bd = cidx ? sps->bd_c : sps->bd_y, cw = (1u << sps->log2_ctb) >> sw, chh = (1u << sps->log2_ctb) >> sh;
+  uint8_t *pl = d->pl[cidx];
+  unsigned rx;
+  for (rx = 0; rx < d->ctbs_w; rx++) {
+    unsigned ctb = ry * d->ctbs_w + rx;
+    const chd_sao *s = &d->sao[ctb * 3 + cidx];
+    unsigned x0 = rx * cw, y0 = ry * chh, x1 = x0 + cw < w ? x0 + cw : w, y1 = y0 + chh < h ? y0 + chh : h, x, y;
+    const chd_slice *sc = &d->slices[d->ctb_slice[ctb] - 1];
+    int maxv = (1 << bd) - 1;
+    if (!s->type) continue;
+    const int inner = !lossless && x1 - x0 > 2 && y1 - y0 > 2;     /* only the border needs the slices of the blocks around */
+    if (!lossless && (s->type == 1 || chd_sao_open(d, rx, ry))) {   /* whole rows */
+      chd_sao_plain(src, pl, hbd, stride, w, h, x0, y0, x1, y1, s, bd);
+      continue;
+    }
+    if (s->type == 1) {
+      int table[32], k;
+      unsigned shift = bd - 5;
+      memset(table, 0, sizeof table);
+      for (k = 0; k < 4; k++) table[(k + s->cls) & 31] = s->off[k];
+      for (y = y0; y < y1; y++)
+        for (x = x0; x < x1; x++) {
+          if (d->flags[((y << sh) >> 2) * d->minw + ((x << sw) >> 2)] & 16) continue;
+          const int a = chd_px(src, (ptrdiff_t)((size_t)y * stride + x), hbd);
+          chd_put(pl, (ptrdiff_t)((size_t)y * stride + x), hbd, chd_clip3(0, maxv, a + table[a >> shift]));
+        }
+    } else {
+      static const int8_t hp[4][2] = {{-1, 1}, {0, 0}, {-1, 1}, {1, -1}}, vp[4][2] = {{0, 0}, {-1, 1}, {-1, 1}, {-1, 1}};
+      if (inner) chd_sao_plain(src, pl, hbd, stride, w, h, x0 + 1, y0 + 1, x1 - 1, y1 - 1, s, bd);
+      for (y = y0; y < y1; y++)
+        for (x = x0; x < x1; x++) {
+          int k, edge = 2, skip = 0;
+          if (inner && x == x0 + 1 && y > y0 && y < y1 - 1) x = x1 - 1;
+          if (d->flags[((y << sh) >> 2) * d->minw + ((x << sw) >> 2)] & 16) continue;
+          for (k = 0; k < 2 && !skip; k++) {
+            int xn = (int)x + hp[s->cls][k], yn = (int)y + vp[s->cls][k];
+            int a = chd_px(src, (ptrdiff_t)((size_t)y * stride + x), hbd), b;
+            if (xn < 0 || yn < 0 || (unsigned)xn >= w || (unsigned)yn >= h) { skip = 1; break; }
+            {
+              unsigned cn = ((unsigned)(yn << sh) >> sps->log2_ctb) * d->ctbs_w + ((unsigned)(xn << sw) >> sps->log2_ctb);
+              if (cn != ctb && d->ctb_slice[cn] != d->ctb_slice[ctb]) {
+                const chd_slice *other = &d->slices[d->ctb_slice[cn] - 1];
+                if (d->ctb_slice[cn] < d->ctb_slice[ctb] ? !sc->lf_across_slices : !other->lf_across_slices) { skip = 1; break; }
+              }
+            }
+            b = chd_px(src, (ptrdiff_t)((size_t)yn * stride + (size_t)xn), hbd);
+            edge += (a > b) - (a < b);
+          }
+          if (skip) continue;
+          if (edge == 2) continue;
+          {
+            int ei = edge == 0 ? 0 : edge == 1 ? 1 : edge == 3 ? 2 : 3;
+            chd_put(pl, (ptrdiff_t)((size_t)y * stride + x), hbd, chd_clip3(0, maxv, chd_px(src, (ptrdiff_t)((size_t)y * stride + x), hbd) + s->off[ei]));
           }
         }
-      }
     }
   }
 }
@@ -14547,65 +12416,40 @@ static void chd_sao_apply(chd_ctx *d)
 {
   const chd_sps *sps = d->sps;
   unsigned cidx, ncomp = sps->ChromaArrayType ? 3 : 1;
-  unsigned rx, ry;
+  unsigned rx, ry, lossless = 0;
+  if (d->pps->transquant_bypass || (sps->pcm && sps->pcm_lf_disabled))
+    for (rx = 0; !lossless && rx < d->minw * d->minh; rx++) lossless = d->flags[rx] & 16;
   for (cidx = 0; cidx < ncomp; cidx++) {
-    unsigned sw = cidx ? d->subw : 0, sh = cidx ? d->subh : 0, w = d->pw[cidx], h = d->ph[cidx], stride = d->stride[cidx];
-    unsigned bd = cidx ? sps->bd_c : sps->bd_y, any = 0;
-    uint16_t *src, *pl = d->pl[cidx];
+    unsigned sw = cidx ? d->subw : 0, sh = cidx ? d->subh : 0, w = d->pw[cidx], h = d->ph[cidx], stride = d->stride[cidx], any = 0;
+    const unsigned hbd = d->hbd, cw = (1u << sps->log2_ctb) >> sw, chh = (1u << sps->log2_ctb) >> sh;
+    const size_t bytes = ((size_t)stride * h) << hbd;
+    uint8_t *src, *pl = d->pl[cidx];
     for (rx = 0; rx < d->ctbs_w * d->ctbs_h; rx++) if (d->sao[rx * 3 + cidx].type) any = 1;
     if (!any) continue;
-    src = (uint16_t *)malloc((size_t)stride * h * sizeof(uint16_t));
-    if (!src) { d->err = 1; return; }
-    memcpy(src, pl, (size_t)stride * h * sizeof(uint16_t));
-    for (ry = 0; ry < d->ctbs_h; ry++)
-      for (rx = 0; rx < d->ctbs_w; rx++) {
-        unsigned ctb = ry * d->ctbs_w + rx;
-        const chd_sao *s = &d->sao[ctb * 3 + cidx];
-        unsigned cw = (1u << sps->log2_ctb) >> sw, chh = (1u << sps->log2_ctb) >> sh;
-        unsigned x0 = rx * cw, y0 = ry * chh, x1 = x0 + cw < w ? x0 + cw : w, y1 = y0 + chh < h ? y0 + chh : h, x, y;
-        const chd_slice *sc = &d->slices[d->ctb_slice[ctb] - 1];
-        int maxv = (1 << bd) - 1;
-        if (!s->type) continue;
-        if (s->type == 1) {
-          int table[32], k;
-          unsigned shift = bd - 5;
-          memset(table, 0, sizeof table);
-          for (k = 0; k < 4; k++) table[(k + s->cls) & 31] = s->off[k];
-          for (y = y0; y < y1; y++)
-            for (x = x0; x < x1; x++) {
-              if (d->flags[((y << sh) >> 2) * d->minw + ((x << sw) >> 2)] & 16) continue;
-              pl[y * stride + x] = (uint16_t)chd_clip3(0, maxv, (int)src[y * stride + x] + table[src[y * stride + x] >> shift]);
-            }
-        } else {
-          static const int8_t hp[4][2] = {{-1, 1}, {0, 0}, {-1, 1}, {1, -1}}, vp[4][2] = {{0, 0}, {-1, 1}, {-1, 1}, {-1, 1}};
-          for (y = y0; y < y1; y++)
-            for (x = x0; x < x1; x++) {
-              int k, edge = 2, skip = 0;
-              if (d->flags[((y << sh) >> 2) * d->minw + ((x << sw) >> 2)] & 16) continue;
-              for (k = 0; k < 2 && !skip; k++) {
-                int xn = (int)x + hp[s->cls][k], yn = (int)y + vp[s->cls][k];
-                int a = src[y * stride + x], b;
-                if (xn < 0 || yn < 0 || (unsigned)xn >= w || (unsigned)yn >= h) { skip = 1; break; }
-                {
-                  unsigned cn = ((unsigned)(yn << sh) >> sps->log2_ctb) * d->ctbs_w + ((unsigned)(xn << sw) >> sps->log2_ctb);
-                  if (cn != ctb && d->ctb_slice[cn] != d->ctb_slice[ctb]) {
-                    const chd_slice *other = &d->slices[d->ctb_slice[cn] - 1];
-                    if (d->ctb_slice[cn] < d->ctb_slice[ctb] ? !sc->lf_across_slices : !other->lf_across_slices) { skip = 1; break; }
-                  }
-                }
-                b = src[(unsigned)yn * stride + (unsigned)xn];
-                edge += (a > b) - (a < b);
-              }
-              if (skip) continue;
-              if (edge == 2) continue;
-              {
-                int ei = edge == 0 ? 0 : edge == 1 ? 1 : edge == 3 ? 2 : 3;
-                pl[y * stride + x] = (uint16_t)chd_clip3(0, maxv, (int)src[y * stride + x] + s->off[ei]);
-              }
-            }
-        }
+    if (bytes > d->sao_cap) {
+      free(d->sao_src);
+      d->sao_cap = 0;
+      d->sao_src = (uint8_t *)malloc(bytes);
+      if (!d->sao_src) { d->err = 1; return; }
+      d->sao_cap = bytes;
+    }
+    src = d->sao_src;
+    /* one row of blocks ahead of the filter: copy the blocks that will be filtered with a border of one sample */
+    for (ry = 0; ry <= d->ctbs_h; ry++) {
+      for (rx = 0; ry < d->ctbs_h && rx < d->ctbs_w; rx++) {
+        unsigned x0, x1, y0, y1;
+        if (!d->sao[(ry * d->ctbs_w + rx) * 3 + cidx].type) continue;
+        x0 = rx * cw;
+        while (rx + 1 < d->ctbs_w && d->sao[(ry * d->ctbs_w + rx + 1) * 3 + cidx].type) rx++;
+        x1 = (rx + 1) * cw + 1; y0 = ry * chh; y1 = y0 + chh + 1;
+        if (x0) x0--;
+        if (y0) y0--;
+        if (x1 > w) x1 = w;
+        if (y1 > h) y1 = h;
+        for (; y0 < y1; y0++) memcpy(src + (((size_t)y0 * stride + x0) << hbd), pl + (((size_t)y0 * stride + x0) << hbd), (size_t)(x1 - x0) << hbd);
       }
-    free(src);
+      if (ry) chd_sao_row(d, cidx, ry - 1, src, lossless);
+    }
   }
 }
 
@@ -14621,7 +12465,7 @@ typedef struct {
 
 typedef struct {
   chd_sps *sps; chd_pps *pps;
-  chd_ctx *c; int started, finished;
+  chd_ctx *c, *idle; int started, finished; /* idle: the context of the last picture, for the next one */
   chd_slice prev;
   chd_pic dpb[17]; chd_pic *cur, *last;
   unsigned cvs, n_before, n_after, n_lt, reorder;
@@ -14629,52 +12473,88 @@ typedef struct {
   int prev_lsb, prev_msb, first_pic, after_eos, no_rasl_out, cur_poc, cur_output;
 } chd_dstate;
 
+/* the slot becomes free; its buffers stay for the next picture */
 static void chd_pic_release(chd_pic *p)
 {
-  unsigned i;
-  for (i = 0; i < 3; i++) free(p->pl[i]);
-  free(p->mf);
-  memset(p, 0, sizeof *p);
+  chd_pic keep;
+  memset(&keep, 0, sizeof keep);
+  memcpy(keep.pl, p->pl, sizeof keep.pl);
+  memcpy(keep.pl_cap, p->pl_cap, sizeof keep.pl_cap);
+  keep.mf = p->mf; keep.mf_cap = p->mf_cap;
+  *p = keep;
+}
+
+/* sets the geometry of a picture and gives it buffers; lines are padded for vector kernels */
+static int chd_pic_alloc(chd_pic *p, const chd_sps *sps)
+{
+  const unsigned fmt = sps->chroma_format_idc, units = (sps->width >> 2) * (sps->height >> 2);
+  p->hbd = sps->bd_y > 8 || sps->bd_c > 8;
+  for (unsigned i = 0; i < 3; i++) {
+    const unsigned w = i ? (fmt ? sps->width >> (fmt < 3 ? 1 : 0) : 0) : sps->width, h = i ? (fmt ? sps->height >> (fmt == 1 ? 1 : 0) : 0) : sps->height;
+    const unsigned stride = w ? ((w + 15) & ~15u) + 16 : 0;
+    const size_t bytes = w ? ((size_t)stride * h + 32) << p->hbd : 0;
+    p->pw[i] = w; p->ph[i] = h; p->stride[i] = stride;
+    if (bytes > p->pl_cap[i]) {
+      free(p->pl[i]);
+      p->pl_cap[i] = 0;
+      p->pl[i] = (uint8_t *)calloc(bytes, 1);
+      if (!p->pl[i]) return CATS_HEVC_DEC_NOMEM;
+      p->pl_cap[i] = bytes;
+    }
+  }
+  if (units > p->mf_cap) {
+    free(p->mf);
+    p->mf_cap = 0;
+    p->mf = (chd_mf *)calloc(units, sizeof(chd_mf));
+    if (!p->mf) return CATS_HEVC_DEC_NOMEM;
+    p->mf_cap = units;
+  }
+  return CATS_HEVC_DEC_OK;
 }
 
 static void chd_ctx_free(chd_ctx *c)
 {
-  unsigned i;
   if (!c) return;
-  for (i = 0; i < 3; i++) free(c->pl[i]);
   free(c->cus); free(c->done_slice); free(c->ipm); free(c->ctdepth); free(c->qp); free(c->flags); free(c->ctb_slice); free(c->sao); free(c->slices);
-  free(c->mf); free(c->aux);
+  free(c->aux); free(c->sao_src);
   free(c);
 }
 
 static int chd_start_picture(chd_dstate *D, const chd_sps *sps, const chd_pps *pps)
 {
-  chd_ctx *c = (chd_ctx *)calloc(1, sizeof *c);
-  unsigned i, units, nctb;
-  if (!c) return CATS_HEVC_DEC_NOMEM;
-  chd_init_tables(c);
+  chd_ctx *c = D->idle;
+  const unsigned ctb = 1u << sps->log2_ctb, ctbs_w = (sps->width + ctb - 1) >> sps->log2_ctb, ctbs_h = (sps->height + ctb - 1) >> sps->log2_ctb;
+  const unsigned units = (sps->width >> 2) * (sps->height >> 2), nctb = ctbs_w * ctbs_h;
+  D->idle = NULL;
+  if (c && c->minw * c->minh == units && c->ctbs_w * c->ctbs_h == nctb) {
+    memset(c->cus, 0, units * sizeof *c->cus);
+    memset(c->done_slice, 0, units * sizeof *c->done_slice);
+    memset(c->flags, 0, units);
+    memset(c->aux, 0, units);
+    memset(c->ctb_slice, 0, nctb * sizeof *c->ctb_slice);
+    memset(c->coef, 0, sizeof c->coef);
+    memset(c->rp, 0, sizeof c->rp);
+    c->colpic = NULL;
+    c->have_saved = c->err = c->cur_inter = c->cu_transquant_bypass = 0;
+    c->cu_qp_delta_val = c->is_cu_qp_delta_coded = c->is_cu_chroma_qp_offset_coded = c->cu_qp_off_cb = c->cu_qp_off_cr = 0;
+  } else {
+    chd_ctx_free(c);
+    c = (chd_ctx *)calloc(1, sizeof *c);
+    if (!c) return CATS_HEVC_DEC_NOMEM;
+    chd_init_tables(c);
+    c->cus = (uint16_t *)calloc(units, 2); c->done_slice = (uint16_t *)calloc(units, 2);
+    c->ipm = (uint8_t *)calloc(units, 1); c->ctdepth = (uint8_t *)calloc(units, 1); c->qp = (int8_t *)calloc(units, 1); c->flags = (uint8_t *)calloc(units, 1);
+    c->aux = (uint8_t *)calloc(units, 1);
+    c->ctb_slice = (uint16_t *)calloc(nctb, 2); c->sao = (chd_sao *)calloc((size_t)nctb * 3, sizeof(chd_sao));
+    c->slices_cap = 8; c->slices = (chd_slice *)calloc(c->slices_cap, sizeof(chd_slice));
+    if (!c->cus || !c->done_slice || !c->ipm || !c->ctdepth || !c->qp || !c->flags || !c->ctb_slice || !c->sao || !c->slices || !c->aux) { chd_ctx_free(c); return CATS_HEVC_DEC_NOMEM; }
+  }
   c->sps = sps; c->pps = pps;
-  c->ctb = 1u << sps->log2_ctb;
-  c->ctbs_w = (sps->width + c->ctb - 1) >> sps->log2_ctb; c->ctbs_h = (sps->height + c->ctb - 1) >> sps->log2_ctb;
+  c->ctb = ctb; c->ctbs_w = ctbs_w; c->ctbs_h = ctbs_h;
   c->minw = sps->width >> 2; c->minh = sps->height >> 2;
   c->subw = (sps->chroma_format_idc == 1 || sps->chroma_format_idc == 2) ? 1 : 0;
   c->subh = sps->chroma_format_idc == 1 ? 1 : 0;
   c->qg_log2 = sps->log2_ctb - pps->diff_cu_qp_delta_depth;
-  units = c->minw * c->minh; nctb = c->ctbs_w * c->ctbs_h;
-  for (i = 0; i < (sps->chroma_format_idc ? 3u : 1u); i++) {
-    c->pw[i] = i ? sps->width >> c->subw : sps->width; c->ph[i] = i ? sps->height >> c->subh : sps->height; c->stride[i] = c->pw[i];
-    c->pl[i] = (uint16_t *)malloc((size_t)c->pw[i] * c->ph[i] * sizeof(uint16_t));
-    if (!c->pl[i]) { chd_ctx_free(c); return CATS_HEVC_DEC_NOMEM; }
-    memset(c->pl[i], 0, (size_t)c->pw[i] * c->ph[i] * sizeof(uint16_t));
-  }
-  c->cus = (uint16_t *)calloc(units, 2); c->done_slice = (uint16_t *)calloc(units, 2);
-  c->ipm = (uint8_t *)calloc(units, 1); c->ctdepth = (uint8_t *)calloc(units, 1); c->qp = (int8_t *)calloc(units, 1); c->flags = (uint8_t *)calloc(units, 1);
-  c->aux = (uint8_t *)calloc(units, 1);
-  c->mf = (chd_mf *)malloc((size_t)units * sizeof(chd_mf));
-  c->ctb_slice = (uint16_t *)calloc(nctb, 2); c->sao = (chd_sao *)calloc((size_t)nctb * 3, sizeof(chd_sao));
-  c->slices_cap = 8; c->slices = (chd_slice *)calloc(c->slices_cap, sizeof(chd_slice));
-  if (!c->cus || !c->done_slice || !c->ipm || !c->ctdepth || !c->qp || !c->flags || !c->ctb_slice || !c->sao || !c->slices || !c->aux || !c->mf) { chd_ctx_free(c); return CATS_HEVC_DEC_NOMEM; }
-  memset(c->mf, 0xff, (size_t)units * sizeof(chd_mf));
   D->c = c; D->started = 1;
   return CATS_HEVC_DEC_OK;
 }
@@ -14690,20 +12570,14 @@ static chd_pic *chd_pic_slot(chd_dstate *D)
 static chd_pic *chd_pic_missing(chd_dstate *D, const chd_sps *sps, int poc, int lt)
 {
   chd_pic *p = chd_pic_slot(D);
-  unsigned i, ncomp = sps->chroma_format_idc ? 3 : 1, units = (sps->width >> 2) * (sps->height >> 2);
   if (!p) return NULL;
-  memset(p, 0, sizeof *p);
-  for (i = 0; i < ncomp; i++) {
-    unsigned w = i ? sps->width >> ((sps->chroma_format_idc == 1 || sps->chroma_format_idc == 2) ? 1 : 0) : sps->width;
-    unsigned h = i ? sps->height >> (sps->chroma_format_idc == 1 ? 1 : 0) : sps->height, k;
-    uint16_t v = (uint16_t)(1u << ((i ? sps->bd_c : sps->bd_y) - 1));
-    p->pl[i] = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
-    if (!p->pl[i]) { chd_pic_release(p); return NULL; }
-    for (k = 0; k < w * h; k++) p->pl[i][k] = v;
+  chd_pic_release(p);
+  if (chd_pic_alloc(p, sps)) return NULL;
+  for (unsigned i = 0; i < 3; i++) {
+    const int v = 1 << ((i ? sps->bd_c : sps->bd_y) - 1);
+    for (size_t k = 0; k < (size_t)p->stride[i] * p->ph[i]; k++) chd_put(p->pl[i], (ptrdiff_t)k, p->hbd, v);
   }
-  p->mf = (chd_mf *)malloc((size_t)units * sizeof(chd_mf));
-  if (!p->mf) { chd_pic_release(p); return NULL; }
-  memset(p->mf, 0xff, (size_t)units * sizeof(chd_mf));
+  memset(p->mf, 0xff, (size_t)(sps->width >> 2) * (sps->height >> 2) * sizeof(chd_mf));
   p->used = 1; p->poc = poc; p->ref = lt ? 2 : 1; p->cvs = D->cvs;
   return p;
 }
@@ -14782,7 +12656,10 @@ static int chd_pic_begin(chd_dstate *D, const chd_sps *sps, const chd_slice *sl,
   for (i = 0; i < 17; i++) if (D->dpb[i].used && !D->dpb[i].ref && !D->dpb[i].out) chd_pic_release(&D->dpb[i]);
   D->cur = chd_pic_slot(D);
   if (!D->cur) return CATS_HEVC_DEC_NOMEM;
-  memset(D->cur, 0, sizeof *D->cur);
+  chd_pic_release(D->cur);
+  if (chd_pic_alloc(D->cur, sps)) return CATS_HEVC_DEC_NOMEM;
+  for (i = 0; i < 3; i++) { D->c->pl[i] = D->cur->pl[i]; D->c->pw[i] = D->cur->pw[i]; D->c->ph[i] = D->cur->ph[i]; D->c->stride[i] = D->cur->stride[i]; }
+  D->c->mf = D->cur->mf; D->c->hbd = D->cur->hbd;
   D->cur->used = 1; D->cur->poc = poc; D->cur->cvs = D->cvs;
   D->cur_output = sl->pic_output && !((type == 8 || type == 9) && D->no_rasl_out);
   D->reorder = sps->max_reorder;
@@ -14808,6 +12685,8 @@ static int chd_slice_refs(chd_dstate *D, chd_ctx *c, const chd_slice *sl)
     for (r = 0; r < sl->num_ref[l]; r++) {
       unsigned e = sl->mod[l] ? sl->entry[l][r] : r;
       if (e >= nt) return CATS_HEVC_DEC_ERROR;
+      /* parameter sets may have changed since */
+      if (tmp[e]->pw[0] != c->pw[0] || tmp[e]->ph[0] != c->ph[0] || tmp[e]->pw[1] != c->pw[1] || tmp[e]->ph[1] != c->ph[1] || tmp[e]->hbd != c->hbd) return CATS_HEVC_DEC_ERROR;
       c->rp[l][r] = tmp[e]; c->rlt[l][r] = tlt[e]; c->rpoc[l][r] = tmp[e]->poc;
     }
   }
@@ -14912,8 +12791,6 @@ static int chd_finish_pic(chd_dstate *D)
   chd_deblock(c);
   chd_sao_apply(c);
   if (c->err) return CATS_HEVC_DEC_ERROR;
-  for (i = 0; i < 3; i++) { p->pl[i] = c->pl[i]; c->pl[i] = NULL; p->pw[i] = c->pw[i]; p->ph[i] = c->ph[i]; p->stride[i] = c->stride[i]; }
-  p->mf = c->mf; c->mf = NULL;
   p->fmt = sps->chroma_format_idc; p->bdy = sps->bd_y; p->bdc = sps->bd_c;
   p->crop_l = sps->crop_l; p->crop_t = sps->crop_t;
   p->width = sps->width - sps->crop_l - sps->crop_r; p->height = sps->height - sps->crop_t - sps->crop_b;
@@ -14931,18 +12808,22 @@ static int chd_pic_export(const chd_pic *p, cats_hevc_picture *pic)
   pic->crop_l = p->crop_l; pic->crop_t = p->crop_t; pic->width = p->width; pic->height = p->height;
   pic->has_colour = p->has_colour; pic->full_range = p->full_range; pic->matrix = p->matrix; pic->poc = p->poc;
   for (i = 0; i < 3; i++) {
-    size_t sz;
-    if (!p->pl[i]) continue;
-    sz = (size_t)p->pw[i] * p->ph[i] * sizeof(uint16_t);
-    pic->plane[i] = (uint16_t *)malloc(sz);
+    unsigned x, y;
+    if (!p->pw[i]) continue;
+    pic->plane[i] = (uint16_t *)malloc((size_t)p->pw[i] * p->ph[i] * sizeof(uint16_t));
     if (!pic->plane[i]) {
       unsigned k;
       for (k = 0; k < i; k++) free(pic->plane[k]);
       memset(pic, 0, sizeof *pic);
       return CATS_HEVC_DEC_NOMEM;
     }
-    memcpy(pic->plane[i], p->pl[i], sz);
-    pic->pw[i] = p->pw[i]; pic->ph[i] = p->ph[i]; pic->stride[i] = p->stride[i];
+    pic->pw[i] = p->pw[i]; pic->ph[i] = p->ph[i]; pic->stride[i] = p->pw[i];
+    for (y = 0; y < p->ph[i]; y++) {
+      const uint8_t *s = p->pl[i] + (((size_t)y * p->stride[i]) << p->hbd);
+      uint16_t *o = pic->plane[i] + (size_t)y * p->pw[i];
+      if (p->hbd) memcpy(o, s, p->pw[i] * sizeof *o);
+      else for (x = 0; x < p->pw[i]; x++) o[x] = s[x];
+    }
   }
   return CATS_HEVC_DEC_OK;
 }
@@ -14990,7 +12871,11 @@ static void chd_dec_free(chd_dstate *D)
 {
   unsigned i;
   chd_ctx_free(D->c);
-  for (i = 0; i < 17; i++) if (D->dpb[i].used) chd_pic_release(&D->dpb[i]);
+  chd_ctx_free(D->idle);
+  for (i = 0; i < 17; i++) {
+    for (unsigned k = 0; k < 3; k++) free(D->dpb[i].pl[k]);
+    free(D->dpb[i].mf);
+  }
   free(D->sps); free(D->pps);
 }
 
@@ -15166,8 +13051,11 @@ static inline int cats_hevc_picture_to_rgba(const cats_hevc_picture *pic, unsign
 }
 static void chd_reset_picture(chd_dstate *D)
 {
-  chd_ctx_free(D->c);
-  D->c = NULL;
+  if (D->c) {
+    chd_ctx_free(D->idle);
+    D->idle = D->c;
+    D->c = NULL;
+  }
   if (D->cur) { chd_pic_release(D->cur); D->cur = NULL; }
   D->started = D->finished = 0;
 }
@@ -15311,11 +13199,17 @@ static inline int cats_hevc_image_decode(const uint8_t *src, size_t n, cats_imag
   cats_hevc_picture_free(&pic);
   return r;
 }
-/* The common encoding API has no still-image options for HEVC. */
+/* One intra picture as an Annex B stream. */
 static inline int cats_hevc_image_encode(const cats_image *in, const cats_options *opt,
                                          uint8_t **out, size_t *out_n)
 {
-  (void)in; (void)opt; (void)out; (void)out_n;
-  return CATS_ERR_UNSUPPORTED;
+  cats_video v;
+  if (!in || !in->rgba || !out || !out_n) return CATS_ERR_ARG;
+  memset(&v, 0, sizeof v);
+  v.width = in->width;
+  v.height = in->height;
+  v.frames = 1;
+  v.rgba = in->rgba;
+  return cats_hevc_video_encode(&v, opt, out, out_n);
 }
 #endif /* CATS_HEVC_DECODER_V1 */

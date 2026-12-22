@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "cats_mdct.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -54,9 +55,15 @@ static inline void cats_ac3__put(cats_ac3__writer *w, unsigned n, unsigned x)
     w->bad = 1;
     return;
   }
-  for (unsigned i = n; i; i--) {
-    if (w->p)w->p[w->bits / 8] |= (uint8_t)(((x >> (i - 1)) & 1u) << (7 - w->bits % 8));
-    w->bits++;
+  if (!w->p) { /* dry run: count only */
+    w->bits += n;
+    return;
+  }
+  while (n) {
+    unsigned used = (unsigned)(w->bits & 7u), k = 8u - used < n ? 8u - used : n;
+    n -= k;
+    w->p[w->bits >> 3] |= (uint8_t)(((x >> n) & ((1u << k) - 1u)) << (8u - used - k));
+    w->bits += k;
   }
 }
 static inline int cats_ac3__max(int a, int b)
@@ -457,70 +464,8 @@ typedef struct {
   unsigned mix_present, dmixmod, ltrt_center, loro_center, ltrt_surround, loro_surround, lfe_mix_present, lfe_mix_level;
   int compr[2], dynrng[2][6];
 } cats_ac3_metadata;
-static inline void cats_ac3_metadata_init(cats_ac3_metadata *m)
-{
-  if (m) {
-    memset(m, 0, sizeof(*m));
-    m->original_bit = 1;
-    for (unsigned j = 0; j < 2; j++) {
-      m->compr[j] = -1;
-      for (unsigned b = 0; b < 6; b++)m->dynrng[j][b] = -1;
-    }
-  }
-}
-/* Nearest representable A/52 dynrng gain (linear, nonnegative finite).
- * Endpoints are saturated; NaN/negative/inf are rejected. */
-static inline int cats_ac3_dynrng_word(double gain, unsigned *word)
-{
-  if (!word || !isfinite(gain) || gain < 0)return -1;
-  if (gain <= 0.0625) {
-    *word = 128;
-    return 0;
-  }
-  if (gain >= 15.75) {
-    *word = 127;
-    return 0;
-  }
-  unsigned best = 0;
-  double err = HUGE_VAL;
-  for (unsigned i = 0; i < 256; i++) {
-    int e = (int)(i >> 5);
-    if (e >= 4)e -= 8;
-    double g = ldexp(1.0 + (double)(i & 31u) / 32.0, e), d = fabs(g - gain);
-    if (d < err) {
-      err = d;
-      best = i;
-    }
-  }
-  *word = best;
-  return 0;
-}
-/* Heavy compression gain has a signed four-bit exponent and four-bit fraction. */
-static inline int cats_ac3_compr_word(double gain, unsigned *word)
-{
-  if (!word || !isfinite(gain) || gain < 0)return -1;
-  if (gain <= 1.0 / 256.0) {
-    *word = 128;
-    return 0;
-  }
-  if (gain >= 248.0) {
-    *word = 127;
-    return 0;
-  }
-  unsigned best = 0;
-  double err = HUGE_VAL;
-  for (unsigned i = 0; i < 256; i++) {
-    int e = (int)(i >> 4);
-    if (e >= 8)e -= 16;
-    double g = ldexp(1.0 + (double)(i & 15u) / 16.0, e), d = fabs(g - gain);
-    if (d < err) {
-      err = d;
-      best = i;
-    }
-  }
-  *word = best;
-  return 0;
-}
+
+
 static inline void cats_ac3__gain_word(cats_ac3__writer *w, int v)
 {
   cats_ac3__put(w, 1, v >= 0);
@@ -612,10 +557,19 @@ static inline void cats_ac3__ecrc(uint8_t *p, size_t n)
   p[n - 2] = (uint8_t)(r >> 8);
   p[n - 1] = (uint8_t)r;
 }
+/* Long-block forward transform: 512 samples -> 256 coefficients, window and -1/256 scale included. */
+static inline void cats_ac3__mdct512(const double x[512], const double win[512], double out[256])
+{
+  double t[512], work[256];
+  for (unsigned n = 0; n < 512; n++)t[n] = x[n] * win[n];
+  cats_mdct_forward(t, 256, out, work);
+  for (unsigned k = 0; k < 256; k++)out[k] *= -1.0 / 256;
+}
 /* PCM order: mono, stereo, L R C (3.0), L R C S (4.0), L R C Ls Rs
  * (5.0), or L R C LFE Ls Rs (5.1). Output allocated by malloc, atomic
  * publication; count is the number of interleaved scalar samples. */
-static inline int cats_ac3__encode(const int16_t *pcm, size_t samples, const cats_ac3_config *cfg, int enhanced, uint8_t **out, size_t *bytes, cats_ac3_stats *stats)
+/* high: pcm is double normalized to +-1, else int16_t */
+static inline int cats_ac3__encode(const void *pcm, unsigned high, size_t samples, const cats_ac3_config *cfg, int enhanced, uint8_t **out, size_t *bytes, cats_ac3_stats *stats)
 {
   static const unsigned rates[3] = {48000, 44100, 32000}, br[19] = {32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640};
   static const unsigned modes[7] = {0, 1, 2, 3, 5, 7, 7};
@@ -637,16 +591,13 @@ static inline int cats_ac3__encode(const int16_t *pcm, size_t samples, const cat
   size_t maxframe = 2 * ((size_t)cfg->bitrate * 96 / cfg->sample_rate + 1), cap = frames * maxframe;
   uint8_t *data = (uint8_t*)malloc(cap);
   cats_ac3__channel (*c)[6] = (cats_ac3__channel (*)[6])calloc(6, sizeof(*c));
-  double (*kernel)[512] = (double (*)[512])malloc(256 * sizeof(*kernel));
-  if (!data || !c || !kernel) {
+  if (!data || !c) {
     free(data);
     free(c);
-    free(kernel);
     return -1;
   }
   double win[512];
   cats_ac3__window(win);
-  for (unsigned k = 0; k < 256; k++)for (unsigned n = 0; n < 512; n++)kernel[k][n] = -win[n] * cos(3.14159265358979323846 / 256 * (n + 128.5) * (k + 0.5)) / 256;
   size_t pos = 0, nz = 0;
   uint64_t clock = 0;
   for (size_t frame = 0; frame < frames; frame++) {
@@ -659,13 +610,10 @@ static inline int cats_ac3__encode(const int16_t *pcm, size_t samples, const cat
         size_t base = frame * 1536 + b * 256;
         for (unsigned n = 0; n < 512; n++) {
           size_t t = base + n;
-          x[n] = (t >= 256 && t - 256 < len) ? pcm[(t - 256) * ch + map[ch][j]] / 32768.0 : 0;
+          size_t k = (t - 256) * ch + map[ch][j];
+          x[n] = (t >= 256 && t - 256 < len) ? (high ? ((const double*)pcm)[k] : ((const int16_t*)pcm)[k] / 32768.0) : 0;
         }
-        for (unsigned k = 0; k < 256; k++) {
-          double sum = 0;
-          for (unsigned n = 0; n < 512; n++)sum += x[n] * kernel[k][n];
-          c[b][j].c[k] = sum;
-        }
+        cats_ac3__mdct512(x, win, c[b][j].c);
       }
     unsigned bw = cfg->bitrate / (ch * 1000) >= 160 ? 60 : cfg->bitrate / (ch * 1000) >= 96 ? 48 : cfg->bitrate / (ch * 1000) >= 48 ? 36 : 20;
     int best = -1;
@@ -698,7 +646,6 @@ static inline int cats_ac3__encode(const int16_t *pcm, size_t samples, const cat
     if (best < 0) {
       free(data);
       free(c);
-      free(kernel);
       return -1;
     }
     memset(data + pos, 0, size);
@@ -713,7 +660,6 @@ static inline int cats_ac3__encode(const int16_t *pcm, size_t samples, const cat
     if (w.bad) {
       free(data);
       free(c);
-      free(kernel);
       return -1;
     }
     if (enhanced)cats_ac3__ecrc(data + pos, size);
@@ -721,7 +667,6 @@ static inline int cats_ac3__encode(const int16_t *pcm, size_t samples, const cat
     pos += size;
   }
   free(c);
-  free(kernel);
   *out = data;
   *bytes = pos;
   if (stats) {
@@ -732,11 +677,11 @@ static inline int cats_ac3__encode(const int16_t *pcm, size_t samples, const cat
 }
 static inline int cats_ac3_encode(const int16_t *pcm, size_t samples, const cats_ac3_config *cfg, uint8_t **out, size_t *bytes, cats_ac3_stats *stats)
 {
-  return cats_ac3__encode(pcm, samples, cfg, 0, out, bytes, stats);
+  return cats_ac3__encode(pcm, 0, samples, cfg, 0, out, bytes, stats);
 }
 static inline int cats_ac3_encode_eac3(const int16_t *pcm, size_t samples, const cats_ac3_config *cfg, uint8_t **out, size_t *bytes, cats_ac3_stats *stats)
 {
-  return cats_ac3__encode(pcm, samples, cfg, 1, out, bytes, stats);
+  return cats_ac3__encode(pcm, 0, samples, cfg, 1, out, bytes, stats);
 }
 static inline unsigned cats_ac3__full(unsigned mode)
 {
@@ -1110,10 +1055,7 @@ static inline void cats_ac3__eheader_ad_v1649(cats_ac3__writer *w, unsigned rate
   cats_ac3__put(w, 10, (unsigned)snr);
   if (nb > 1)cats_ac3__put(w, 1, 0);
 }
-static inline void cats_ac3__eheader_ad(cats_ac3__writer *w, unsigned rate, unsigned words, unsigned acmod, unsigned lfe, int snr, cats_ac3__channel c[6][6], unsigned ch, unsigned nb, unsigned switch_syntax, size_t frame, unsigned dn, unsigned dn2, const cats_ac3_metadata *m, const cats_ac3__ba *ba, const cats_ac3__dba *map)
-{
-  cats_ac3__eheader_ad_v1649(w, rate, words, acmod, lfe, snr, c, ch, nb, switch_syntax, frame, dn, dn2, m, ba, map, 0);
-}
+
 static inline size_t cats_ac3__write_ad_delta_plan(cats_ac3__writer *w, cats_ac3__channel c[6][6], unsigned ch, unsigned acmod, unsigned lfe, unsigned ri, unsigned code, unsigned words, unsigned bw, int snr, unsigned enhanced, const unsigned flags[6], unsigned nb, const unsigned sw[6][6], unsigned switch_syntax, size_t frame, unsigned dn, unsigned dn2, const int *snrs, const cats_ac3_metadata *m, const cats_ac3__ba *ba, const cats_ac3__dba *map, const cats_ac3__ba *plan, const int (*block_snrs)[6])
 {
   unsigned full = ch - lfe;
@@ -1249,7 +1191,7 @@ typedef struct cats_ac3_encoder {
    * normalized high-precision PCM. Legacy integer values are exact doubles. */
   double history[256 * 6];
   cats_ac3__channel (*c)[6], (*bestc)[6];
-  double (*src)[6][256], (*kernel)[512], (*short_kernel)[128];
+  double (*src)[6][256];
   double win[512];
   cats_ac3_stats stats;
   cats_ac3_adaptive_stats detail;
@@ -1260,8 +1202,6 @@ static inline void cats_ac3_encoder_destroy(cats_ac3_encoder *s)
     free(s->c);
     free(s->bestc);
     free(s->src);
-    free(s->kernel);
-    free(s->short_kernel);
     free(s);
   }
 }
@@ -1303,15 +1243,11 @@ static inline int cats_ac3_encoder_create(cats_ac3_encoder **out, const cats_ac3
   s->c = (cats_ac3__channel (*)[6])calloc(6, sizeof(*s->c));
   s->bestc = (cats_ac3__channel (*)[6])calloc(6, sizeof(*s->bestc));
   s->src = (double (*)[6][256])malloc(6 * sizeof(*s->src));
-  s->kernel = (double (*)[512])malloc(256 * sizeof(*s->kernel));
-  s->short_kernel = (double (*)[128])malloc(128 * sizeof(*s->short_kernel));
-  if (!s->c || !s->bestc || !s->src || !s->kernel || !s->short_kernel) {
+  if (!s->c || !s->bestc || !s->src) {
     cats_ac3_encoder_destroy(s);
     return -1;
   }
   cats_ac3__window(s->win);
-  for (unsigned k = 0; k < 128; k++)for (unsigned i = 0; i < 128; i++)s->short_kernel[k][i] = cos(3.14159265358979323846 / 128 * (128.5 + i) * (k + 0.5)) / 128;
-  for (unsigned k = 0; k < 256; k++)for (unsigned n = 0; n < 512; n++)s->kernel[k][n] = -s->win[n] * cos(3.14159265358979323846 / 256 * (n + 128.5) * (k + 0.5)) / 256;
   *out = s;
   return 0;
 }
@@ -1414,7 +1350,7 @@ static inline int cats_ac3__adaptive_frame_input_v1767(cats_ac3_encoder *s, cons
   if (size < 8 || size > capacity || size > 4096)return -1;
   unsigned code = 2 * bi + ((ri & 3u) == 1 && words > (uint64_t)cfg->bitrate * 16 * nb / cfg->sample_rate);
   cats_ac3__channel (*c)[6] = s->c, (*bestc)[6] = s->bestc;
-  double (*src)[6][256] = s->src, (*kernel)[512] = s->kernel, (*short_kernel)[128] = s->short_kernel,*win = s->win;
+  double (*src)[6][256] = s->src,*win = s->win;
   cats_ac3_adaptive_stats d;
   memset(&d, 0, sizeof(d));
   unsigned sw[6][6] = {{0}}, switch_syntax = 0;
@@ -1447,20 +1383,19 @@ static inline int cats_ac3__adaptive_frame_input_v1767(cats_ac3_encoder *s, cons
     for (unsigned j = 0; j < ch; j++) {
       double *x = block[j];
       if (sw[b][j]) {
+        /* two 128-point transforms; cos(pi/128 (128.5 + i)(k + .5)) is minus the DCT-IV kernel at 127 - i */
+        double u[2][128], t[2][128];
+        for (unsigned i = 0; i < 128; i++) {
+          u[0][i] = x[255 - i] * win[255 - i] - x[i] * win[i];
+          u[1][127 - i] = x[256 + i] * win[255 - i] + x[511 - i] * win[i];
+        }
+        cats_mdct_dct4(u[0], 128, t[0]);
+        cats_mdct_dct4(u[1], 128, t[1]);
         for (unsigned k = 0; k < 128; k++) {
-          double a = 0, v = 0;
-          for (unsigned i = 0; i < 128; i++) {
-            a += (x[i] * win[i] - x[255 - i] * win[255 - i]) * short_kernel[k][127 - i];
-            v -= (x[256 + i] * win[255 - i] + x[511 - i] * win[i]) * short_kernel[k][i];
-          }
-          src[b][j][2 * k] = a;
-          src[b][j][2 * k + 1] = v;
+          src[b][j][2 * k] = t[0][k] / 128;
+          src[b][j][2 * k + 1] = t[1][k] / 128;
         }
-      } else for (unsigned k = 0; k < 256; k++) {
-          double sum = 0;
-          for (unsigned n = 0; n < 512; n++)sum += x[n] * kernel[k][n];
-          src[b][j][k] = sum;
-        }
+      } else cats_ac3__mdct512(x, win, src[b][j]);
     }
   }
   unsigned original = cfg->bitrate / (ch * 1000) >= 160 ? 60 : cfg->bitrate / (ch * 1000) >= 96 ? 48 : cfg->bitrate / (ch * 1000) >= 48 ? 36 : 20;
@@ -2112,91 +2047,8 @@ static inline int cats_ac3_encoder_finish_f64_v1767(cats_ac3_encoder *s, const d
   if (detail) * detail = s->detail;
   return 0;
 }
-/* Explicit layout batch encode. NULL layout is legacy channel selection. */
-static inline int cats_ac3_encode_layout_metadata(const int16_t *pcm, size_t samples, const cats_ac3_config *cfg, const cats_ac3_layout *layout, unsigned enhanced, unsigned effort, unsigned nb, unsigned transient, const cats_ac3_metadata *meta, uint8_t **out, size_t *bytes, cats_ac3_stats *stats, cats_ac3_adaptive_stats *detail)
-{
-  if (!pcm || !samples || !cfg || !cfg->channels || samples % cfg->channels || !out || !bytes)return -1;
-  cats_ac3_encoder *s = NULL;
-  if (cats_ac3_encoder_create(&s, cfg, layout, enhanced, effort, nb, transient))return -1;
-  if (cats_ac3_encoder_set_metadata(s, meta)) {
-    cats_ac3_encoder_destroy(s);
-    return -1;
-  }
-  size_t len = samples / cfg->channels, fs = s->frame_samples;
-  if (len > SIZE_MAX - fs - 255) {
-    cats_ac3_encoder_destroy(s);
-    return -1;
-  }
-  size_t frames = (len + fs + 255) / fs;
-  if (frames > SIZE_MAX / s->max_packet || frames >= SIZE_MAX / 65536u) {
-    cats_ac3_encoder_destroy(s);
-    return -1;
-  }
-  size_t capacity = frames * s->max_packet, pos = 0, consumed = 0;
-  uint8_t *p = (uint8_t*)malloc(capacity);
-  if (!p) {
-    cats_ac3_encoder_destroy(s);
-    return -1;
-  }
-  for (size_t f = 0; f < frames; f++) {
-    size_t valid = len - consumed, n = 0;
-    if (valid > fs)valid = fs;
-    if (cats_ac3__adaptive_frame(s, valid ? pcm + consumed * cfg->channels : NULL, valid, p + pos, capacity - pos, &n)) {
-      free(p);
-      cats_ac3_encoder_destroy(s);
-      return -1;
-    }
-    pos += n;
-    consumed += valid;
-  }
-  s->stats.end_padding = frames * fs - len - 256;
-  *out = p;
-  *bytes = pos;
-  if (stats) * stats = s->stats;
-  if (detail) * detail = s->detail;
-  cats_ac3_encoder_destroy(s);
-  return 0;
-}
-static inline int cats_ac3_encode_layout(const int16_t *pcm, size_t samples, const cats_ac3_config *cfg, const cats_ac3_layout *layout, unsigned enhanced, unsigned effort, unsigned nb, unsigned transient, uint8_t **out, size_t *bytes, cats_ac3_stats *stats, cats_ac3_adaptive_stats *detail)
-{
-  return cats_ac3_encode_layout_metadata(pcm, samples, cfg, layout, enhanced, effort, nb, transient, NULL, out, bytes, stats, detail);
-}
-static inline int cats_ac3_encode_adaptive_ex(const int16_t *pcm, size_t samples, const cats_ac3_config *cfg, unsigned enhanced, unsigned effort, unsigned nb, unsigned transient, uint8_t **out, size_t *bytes, cats_ac3_stats *stats, cats_ac3_adaptive_stats *detail)
-{
-  return cats_ac3_encode_layout(pcm, samples, cfg, NULL, enhanced, effort, nb, transient, out, bytes, stats, detail);
-}
-static inline int cats_ac3_encode_adaptive(const int16_t *pcm, size_t samples, const cats_ac3_config *cfg, unsigned enhanced, unsigned effort, uint8_t **out, size_t *bytes, cats_ac3_stats *stats, cats_ac3_adaptive_stats *detail)
-{
-  return cats_ac3_encode_adaptive_ex(pcm, samples, cfg, enhanced, effort, 6, 0, out, bytes, stats, detail);
-}
-/* v1508: original MPL-2.0 variable syncframe rate planner. Native A/52 syntax
- * and continuous analysis history are provided by the existing encoder.
- * Rate candidates are sorted ascending, actual bps (including half/quarter
- * AC-3 rates). cfg->bitrate must equal the largest candidate. The plan, if
- * supplied, includes the drain frame(s); weight is a positive extra-budget
- * weight. NULL plan uses a deterministic PCM activity weight. Output, trace
- * and statistics are published only on success. The budget is an offline
- * heuristic, not global optimization or a real-time buffer model. */
-typedef struct {
-  unsigned first_rate, last_rate, weight;
-} cats_ac3_rate_frame;
-typedef struct {
-  unsigned bitrate;
-  size_t bytes, trials;
-  double spectral_sse;
-} cats_ac3_rate_trace;
-typedef struct {
-  uint64_t minimum, weights;
-  cats_ac3_rate_frame plan;
-  cats_ac3_rate_trace trace;
-} cats_ac3__rate_work;
-static inline size_t cats_ac3_rate_frame_count(size_t samples, unsigned channels, unsigned nb)
-{
-  if (!samples || !channels || channels > 6 || samples % channels || (nb != 1 && nb != 2 && nb != 3 && nb != 6))return 0;
-  size_t len = samples / channels, fs = 256u * nb;
-  if (len > SIZE_MAX - fs - 255)return 0;
-  return (len + fs + 255) / fs;
-}
+
+
 static inline int cats_ac3__rate_index(const cats_ac3_encoder *s, unsigned rate, unsigned *bi)
 {
   static const unsigned br[19] = {32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640};
@@ -2223,302 +2075,15 @@ static inline int cats_ac3_encoder_set_bitrate(cats_ac3_encoder *s, unsigned bit
   s->max_packet = (size_t)(2 * (((uint64_t)bitrate * 16 * s->nb + s->cfg.sample_rate - 1) / s->cfg.sample_rate));
   return 0;
 }
-static inline unsigned cats_ac3__rate_activity(const int16_t *pcm, size_t len, unsigned ch, size_t start, size_t fs)
-{
-  size_t a = start > 256 ? start - 256 : 0, b = start + fs;
-  if (b > len)b = len;
-  uint64_t activity = 0;
-  size_t count = 0;
-  for (size_t i = a; i < b; i++)for (unsigned j = 0; j < ch; j++) {
-      int v = pcm[i * ch + j], prev = i ? pcm[(i - 1) * ch + j] : 0;
-      activity += (unsigned)abs(v) + (unsigned)abs(v - prev);
-      count++;
-    }
-  return 1u+(count ? (unsigned)(activity / count / 256) : 0u);
-}
-static inline int cats_ac3_encode_rate_plan(const int16_t *pcm, size_t samples, const cats_ac3_config *cfg, const cats_ac3_layout *layout, unsigned enhanced, unsigned effort, unsigned nb, unsigned transient, const cats_ac3_metadata *meta, const unsigned *rates, size_t rate_count, const cats_ac3_rate_frame *plan, size_t plan_count, size_t max_bytes, uint8_t **out, size_t *bytes, cats_ac3_stats *stats, cats_ac3_adaptive_stats *detail, cats_ac3_rate_trace *trace, size_t trace_count)
-{
-  if (!pcm || !cfg || !out || !bytes || !rates || !rate_count || rate_count > 64 || cfg->bitrate != rates[rate_count - 1])return -1;
-  size_t frames = cats_ac3_rate_frame_count(samples, cfg->channels, nb);
-  if (!frames || frames >= SIZE_MAX / 65536u || frames > SIZE_MAX / sizeof(cats_ac3__rate_work) -1 ||
-      (plan ? plan_count != frames : plan_count != 0) || (trace ? trace_count < frames : trace_count != 0))return -1;
-  cats_ac3_encoder *s = NULL;
-  if (cats_ac3_encoder_create(&s, cfg, layout, enhanced, effort, nb, transient))return -1;
-  int rc = -1;
-  cats_ac3__rate_work *w = NULL;
-  uint8_t *p = NULL;
-  unsigned indexes[64];
-  uint64_t units[64];
-  size_t len = samples / cfg->channels, fs = s->frame_samples, pos = 0;
-  for (size_t i = 0; i < rate_count; i++) {
-    if ((i && rates[i] <= rates[i - 1]) || cats_ac3__rate_index(s, rates[i], &indexes[i]))goto done;
-    units[i] = (uint64_t)rates[i] * 16u * nb;
-  }
-  if (cats_ac3_encoder_set_metadata(s, meta) || frames > SIZE_MAX / s->max_packet ||
-      frames > (UINT64_MAX - cfg->sample_rate) / units[rate_count - 1])goto done;
-  w = (cats_ac3__rate_work*)calloc(frames + 1, sizeof(*w));
-  if (!w)goto done;
-  for (size_t f = frames; f > 0; f--) {
-    size_t i = f - 1;
-    cats_ac3_rate_frame a = {0, (unsigned)rate_count - 1, 1};
-    if (plan)a = plan[i];
-    else a.weight = cats_ac3__rate_activity(pcm, len, cfg->channels, i * fs, fs);
-    if (a.first_rate > a.last_rate || a.last_rate >= rate_count || !a.weight || w[f].weights > UINT64_MAX - a.weight)goto done;
-    w[i].plan = a;
-    w[i].weights = w[f].weights + a.weight;
-    w[i].minimum = w[f].minimum + units[a.first_rate];
-  }
-  {
-    size_t capacity = frames * s->max_packet;
-    if (max_bytes && max_bytes < capacity)capacity = max_bytes;
-    if (w[0].minimum / cfg->sample_rate > capacity / 2)goto done;
-    p = (uint8_t*)malloc(capacity);
-    if (!p)goto done;
-    for (size_t f = 0; f < frames; f++) {
-      cats_ac3_rate_frame a = w[f].plan;
-      size_t start = f * fs, valid = start < len ? len - start : 0;
-      if (valid > fs)valid = fs;
-      size_t available = capacity - pos, min_total = (size_t)((s->clock + w[f].minimum) / cfg->sample_rate) * 2;
-      if (min_total > available)goto done;
-      size_t min_frame = (size_t)((s->clock + units[a.first_rate]) / cfg->sample_rate) * 2;
-      size_t extra = available - min_total, local = available;
-      if (max_bytes) {
-        double share = (double)extra * ((double)a.weight / (double)w[f].weights);
-        /* Clamp before conversion, including floating-point rounding at SIZE_MAX. */
-        size_t part = share >= (double)extra ? extra : (size_t)share;
-        local = min_frame + part; /* <= available */
-      }
-      cats_ac3_encoder chosen = *s;
-      double best = 0;
-      size_t bestn = 0, trials = 0;
-      unsigned best_rate = 0, within = 0;
-      uint8_t packet[4096];
-      for (unsigned k = a.first_rate; k <= a.last_rate; k++) {
-        uint64_t sum = s->clock + units[k];
-        size_t n = (size_t)(sum / cfg->sample_rate) * 2;
-        uint64_t future = (sum % cfg->sample_rate + w[f + 1].minimum) / cfg->sample_rate;
-        if (n > available || future > (available - n) / 2)continue;
-        unsigned fits = n <= local;
-        if (within && !fits)continue;
-        /* If no local candidate succeeds, the smallest feasible global candidate
-         * is a fallback, preserving as much future budget as possible. */
-        if (bestn && !within && !fits && n > bestn)break;
-        cats_ac3_encoder trial = *s;
-        trial.cfg.bitrate = rates[k];
-        trial.bi = indexes[k];
-        trial.detail.spectral_sse = 0;
-        size_t got = 0;
-        trials++;
-        if (cats_ac3__adaptive_frame(&trial, valid ? pcm + start * cfg->channels : NULL, valid, packet, sizeof(packet), &got) || got != n || !isfinite(trial.detail.spectral_sse))continue;
-        double err = trial.detail.spectral_sse;
-        if (!bestn || (fits && !within) || (fits == within && (err < best || (err == best && n < bestn)))) {
-          best = err;
-          bestn = n;
-          best_rate = rates[k];
-          within = fits;
-          chosen = trial;
-          memcpy(p + pos, packet, n);
-        }
-      }
-      if (!bestn)goto done;
-      chosen.detail.spectral_sse += s->detail.spectral_sse;
-      *s = chosen;
-      w[f].trace.bitrate = best_rate;
-      w[f].trace.bytes = bestn;
-      w[f].trace.trials = trials;
-      w[f].trace.spectral_sse = best;
-      pos += bestn;
-    }
-  }
-  s->stats.end_padding = frames * fs - len - 256;
-  if (trace)for (size_t f = 0; f < frames; f++)trace[f] = w[f].trace;
-  if (stats) * stats = s->stats;
-  if (detail) * detail = s->detail;
-  *out = p;
-  *bytes = pos;
-  p = NULL;
-  rc = 0;
-done: free(p);
-  free(w);
-  cats_ac3_encoder_destroy(s);
-  return rc;
-}
+
 /* v1647: bounded live AC-3/E-AC-3 measured rate selection (MPL-2.0).
  * Scratch pointers in trial encoders are borrowed, never published; every
  * adaptive_frame rebuilds them. Committed overlap, word clock, rate credit,
  * counters and caller outputs change only after an entire push succeeds. */
 #define CATS_AC3_LIVE_MAX_OUTPUT_V1647 8192u
 #define CATS_AC3_LIVE_MAX_RATES_V1647 64u
-typedef struct {
-  unsigned rate_count, rates[CATS_AC3_LIVE_MAX_RATES_V1647];
-  unsigned target_bps, bucket_bytes, max_packet_bytes;
-} cats_ac3_live_control_v1647;
-typedef struct {
-  cats_ac3_encoder *encoder;
-  cats_ac3_live_control_v1647 control;
-  uint64_t credit, remainder;
-} cats_ac3_live_v1647;
-typedef struct {
-  cats_ac3_rate_trace frame[2];
-  uint64_t credit_after[2], total_source_frames;
-  cats_ac3_stats stats;
-  unsigned count, final_packet;
-  size_t bytes;
-} cats_ac3_live_packet_v1647;
-static inline int cats_ac3__live_control_valid_v1647(const cats_ac3_encoder *s, const cats_ac3_live_control_v1647 *c)
-{
-  unsigned bi;
-  if (!s || !c || !c->rate_count || c->rate_count > CATS_AC3_LIVE_MAX_RATES_V1647 || c->target_bps > 1000000000u ||
-      (!!c->target_bps != !!c->bucket_bytes) || c->max_packet_bytes > 4096u)return -1;
-  for (unsigned i = 0; i < c->rate_count; i++)if ((i && c->rates[i] <= c->rates[i - 1]) || cats_ac3__rate_index(s, c->rates[i], &bi))return -1;
-  return 0;
-}
-/* Init a fresh caller-owned object. Destroy once, never copy a live owner.
- * cfg->bitrate must match the largest candidate. Credit counts elementary
- * bytes only; every coded frame, including overlap drain, earns its duration. */
-static inline int cats_ac3_live_init_v1647(cats_ac3_live_v1647 *out, const cats_ac3_config *cfg, const cats_ac3_layout *layout,
-    unsigned enhanced, unsigned effort, unsigned nb, unsigned transient, const cats_ac3_live_control_v1647 *control, unsigned initial_credit)
-{
-  if (!out || !cfg || !control || !control->rate_count || control->rate_count > CATS_AC3_LIVE_MAX_RATES_V1647 ||
-      cfg->bitrate != control->rates[control->rate_count - 1] || initial_credit > control->bucket_bytes)return -1;
-  cats_ac3_encoder *e = NULL;
-  if (cats_ac3_encoder_create(&e, cfg, layout, enhanced, effort, nb, transient))return -1;
-  if (cats_ac3__live_control_valid_v1647(e, control)) {
-    cats_ac3_encoder_destroy(e);
-    return -1;
-  }
-  cats_ac3_live_v1647 s;
-  memset(&s, 0, sizeof(s));
-  s.encoder = e;
-  s.control = *control;
-  s.credit = initial_credit;
-  *out = s;
-  return 0;
-}
-static inline void cats_ac3_live_destroy_v1647(cats_ac3_live_v1647 *s)
-{
-  if (s) {
-    cats_ac3_encoder_destroy(s->encoder);
-    memset(s, 0, sizeof(*s));
-  }
-}
-static inline int cats_ac3_live_set_control_v1647(cats_ac3_live_v1647 *s, const cats_ac3_live_control_v1647 *c)
-{
-  if (!s || !s->encoder || s->encoder->finished || cats_ac3__live_control_valid_v1647(s->encoder, c))return -1;
-  if (!s->control.target_bps || !c->target_bps)s->credit = s->remainder = 0;
-  if (s->credit > c->bucket_bytes)s->credit = c->bucket_bytes;
-  s->control = *c;
-  return 0;
-}
-static inline int cats_ac3_live_set_metadata_v1647(cats_ac3_live_v1647 *s, const cats_ac3_metadata *m)
-{
-  return s ? cats_ac3_encoder_set_metadata(s->encoder, m) : -1;
-}
-static inline void cats_ac3__live_earn_v1647(const cats_ac3_encoder *e, const cats_ac3_live_control_v1647 *c, uint64_t *credit, uint64_t *rem)
-{
-  if (c->target_bps) {
-    uint64_t den = (uint64_t)e->cfg.sample_rate * 8u, acc = *rem + (uint64_t)c->target_bps * e->frame_samples;
-    *credit += acc / den;
-    *rem = acc % den;
-    if (*credit > c->bucket_bytes) * credit = c->bucket_bytes;
-  }
-}
-static inline int cats_ac3__live_frame_input_v1767(cats_ac3_encoder *e, const cats_ac3_live_control_v1647 *c,
-    uint64_t *credit, uint64_t *rem, const int16_t *pcm, const double *prec, size_t len, unsigned reserve_drain, uint8_t *out, cats_ac3_rate_trace *trace)
-{
-  cats_ac3__live_earn_v1647(e, c, credit, rem);
-  size_t bestn = 0, trials = 0;
-  double besterr = 0;
-  unsigned best_rate = 0;
-  cats_ac3_encoder best = *e;
-  uint8_t packet[4096];
-  for (unsigned i = 0; i < c->rate_count; i++) {
-    unsigned rate = c->rates[i];
-    uint64_t sum = e->clock + (uint64_t)rate * 16u * e->nb;
-    size_t n = (size_t)(sum / e->cfg.sample_rate) * 2u;
-    if ((c->max_packet_bytes && n > c->max_packet_bytes) || (c->target_bps && n > *credit))continue;
-    if (reserve_drain) { /* Keep at least the smallest next frame affordable. */
-      uint64_t cr = c->target_bps ? *credit - n : 0, r = *rem;
-      cats_ac3__live_earn_v1647(e, c, &cr, &r);
-      size_t min_next = (size_t)((sum % e->cfg.sample_rate + (uint64_t)c->rates[0] * 16u * e->nb) / e->cfg.sample_rate) * 2u;
-      if ((c->target_bps && min_next > cr) || (c->max_packet_bytes && min_next > c->max_packet_bytes))continue;
-    }
-    cats_ac3_encoder trial = *e;
-    size_t got = 0;
-    if (cats_ac3_encoder_set_bitrate(&trial, rate))return -1;
-    trial.detail.spectral_sse = 0;
-    trials++;
-    if (cats_ac3__adaptive_frame_input_v1767(&trial, pcm, prec, len, packet, sizeof(packet), &got) || got != n || !isfinite(trial.detail.spectral_sse))continue;
-    double err = trial.detail.spectral_sse;
-    if (!bestn || err < besterr || (err == besterr && n < bestn)) {
-      best = trial;
-      bestn = n;
-      besterr = err;
-      best_rate = rate;
-      memcpy(out, packet, n);
-    }
-  }
-  if (!bestn)return -4;
-  best.detail.spectral_sse += e->detail.spectral_sse;
-  *e = best;
-  if (c->target_bps) * credit -= bestn;
-  trace->bitrate = best_rate;
-  trace->bytes = bestn;
-  trace->trials = trials;
-  trace->spectral_sse = besterr;
-  return 0;
-}
-/* Non-final input is exactly one full frame (interleaved scalar samples).
- * Final input is strictly shorter, possibly zero after a full push. One or
- * two standard syncframes are returned. Caller supplies nonaliasing output
- * and metadata. -1 invalid, -2 output capacity, -4 no feasible candidate.
- * The entire final call is atomic; the drain reserve is a lower bound, not
- * a global optimization. Change controls and retry if the cap is infeasible. */
-static inline int cats_ac3__live_push_input_v1767(cats_ac3_live_v1647 *s, const int16_t *pcm, const double *prec, size_t samples, unsigned end,
-    uint8_t *out, size_t capacity, cats_ac3_live_packet_v1647 *meta)
-{
-  if (!s || !s->encoder || s->encoder->finished || !out || !meta || end > 1)return -1;
-  cats_ac3_encoder next = *s->encoder;
-  unsigned ch = next.cfg.channels;
-  size_t fs = next.frame_samples;
-  if (samples % ch || (samples && !pcm && !prec) || (!end && samples != fs * ch) || (end && (samples >= fs * ch || (!samples && !next.input_samples))))return -1;
-  if (prec)for (size_t i = 0; i < samples; i++)if (!(prec[i] >= -1.0 && prec[i] <= 1.0))return -1;
-  size_t len = samples / ch;
-  unsigned count = 1u+(end && len > fs - 256u);
-  uint64_t credit = s->credit, rem = s->remainder;
-  uint8_t staged[CATS_AC3_LIVE_MAX_OUTPUT_V1647];
-  cats_ac3_live_packet_v1647 m;
-  memset(&m, 0, sizeof(m));
-  for (unsigned i = 0; i < count; i++) {
-    int rc = cats_ac3__live_frame_input_v1767(&next, &s->control, &credit, &rem, i ? NULL : pcm, i ? NULL : prec, i ? 0 : len, i + 1 < count, staged + m.bytes, &m.frame[i]);
-    if (rc)return rc;
-    m.bytes += m.frame[i].bytes;
-    m.credit_after[i] = credit;
-  }
-  if (m.bytes > capacity)return -2;
-  if (end) {
-    next.finished = 1;
-    next.stats.end_padding = next.stats.frames * fs - next.input_samples - 256u;
-  }
-  m.stats = next.stats;
-  m.count = count;
-  m.final_packet = end;
-  m.total_source_frames = next.input_samples;
-  *s->encoder = next;
-  s->credit = credit;
-  s->remainder = rem;
-  memcpy(out, staged, m.bytes);
-  *meta = m;
-  return 0;
-}
-static inline int cats_ac3_live_push_v1647(cats_ac3_live_v1647 *s, const int16_t *pcm, size_t samples, unsigned end, uint8_t *out, size_t capacity, cats_ac3_live_packet_v1647 *meta)
-{
-  return cats_ac3__live_push_input_v1767(s, pcm, NULL, samples, end, out, capacity, meta);
-}
-static inline int cats_ac3_live_push_f64_v1767(cats_ac3_live_v1647 *s, const double *pcm, size_t samples, unsigned end, uint8_t *out, size_t capacity, cats_ac3_live_packet_v1647 *meta)
-{
-  return cats_ac3__live_push_input_v1767(s, NULL, pcm, samples, end, out, capacity, meta);
-}
+
+
 /* v1649: native E-AC-3 7.1 access-unit streaming. MPL-2.0 new code.
  * Each access unit contains an independent 5.1 syncframe followed by a
  * dependent substream 0. WAVE order FL FR FC LFE BL BR SL SR (0x63f).
@@ -2528,163 +2093,8 @@ static inline int cats_ac3_live_push_f64_v1767(cats_ac3_live_v1647 *s, const dou
  * Exact word-clock rates and measured total AU limit; all-or-nothing push.
  */
 #define CATS_EAC3_SURROUND_MAX_OUTPUT_V1649 16384u
-typedef struct {
-  unsigned sample_rate, core_bitrate, dependent_bitrate, blocks, effort, transient, max_au_bytes;
-} cats_eac3_surround_config_v1649;
-typedef struct {
-  cats_ac3_encoder *core,*dependent;
-  unsigned max_au_bytes;
-} cats_eac3_surround_v1649;
-typedef struct {
-  size_t bytes, core_bytes[2], dependent_bytes[2], source_frames, access_units, priming_samples, end_padding;
-  unsigned count, final_packet;
-} cats_eac3_surround_packet_v1649;
-static inline void cats_eac3_surround_destroy_v1649(cats_eac3_surround_v1649 *s)
-{
-  if (s) {
-    cats_ac3_encoder_destroy(s->core);
-    cats_ac3_encoder_destroy(s->dependent);
-    memset(s, 0, sizeof(*s));
-  }
-}
-static inline int cats_eac3_surround_init_v1649(cats_eac3_surround_v1649 *out, const cats_eac3_surround_config_v1649 *c)
-{
-  if (!out || !c || c->max_au_bytes > 8192u || (uint64_t)c->core_bitrate + c->dependent_bitrate > 6144000u)return -1;
-  cats_eac3_surround_v1649 s;
-  memset(&s, 0, sizeof(s));
-  cats_ac3_config a = {c->sample_rate, 6, c->core_bitrate}, b = {c->sample_rate, 4u, c->dependent_bitrate};
-  cats_ac3_layout al = {7, 1, 31, 31, 0}, bl = {6u, 0, 31, 31, 0};
-  if (cats_ac3_encoder_create(&s.core, &a, &al, 1, c->effort, c->blocks, c->transient) ||
-      cats_ac3_encoder_create(&s.dependent, &b, &bl, 1, c->effort, c->blocks, c->transient)) {
-    cats_eac3_surround_destroy_v1649(&s);
-    return -1;
-  }
-  s.dependent->enhanced = 2; /* private Annex E dependent syntax selector */
-  s.max_au_bytes = c->max_au_bytes;
-  *out = s;
-  return 0;
-}
-static inline int cats_eac3_surround_set_rates_v1649(cats_eac3_surround_v1649 *s, unsigned core, unsigned dep, unsigned cap)
-{
-  if (!s || !s->core || !s->dependent || s->core->finished || s->dependent->finished || cap > 8192u || (uint64_t)core + dep > 6144000u)return -1;
-  cats_ac3_encoder a = *s->core, b = *s->dependent;
-  if (cats_ac3_encoder_set_bitrate(&a, core) || cats_ac3_encoder_set_bitrate(&b, dep))return -1;
-  *s->core = a;
-  *s->dependent = b;
-  s->max_au_bytes = cap;
-  return 0;
-}
-static inline int16_t cats_eac3__mix_v1649(int16_t side, int16_t rear)
-{
-  int32_t v = ((int32_t)side + rear) * 23170; /* Q15 1/sqrt(2); no signed shift */
-  int32_t q = v >= 0 ? (v + 16384) / 32768 : -((-v + 16384) / 32768);
-  return (int16_t)cats_ac3__max(-32768, cats_ac3__min(32767, q));
-}
-static inline int cats_eac3_surround_push_v1649(cats_eac3_surround_v1649 *s, const int16_t *pcm, size_t samples, unsigned end,
-    uint8_t *out, size_t capacity, cats_eac3_surround_packet_v1649 *meta)
-{
-  if (!s || !s->core || !s->dependent || s->core->finished || s->dependent->finished || !out || !meta || end > 1)return -1;
-  cats_ac3_encoder a = *s->core, b = *s->dependent;
-  size_t fs = a.frame_samples;
-  if (samples % 8u || (samples && !pcm) || (!end && samples != fs * 8u) || (end && (samples >= fs * 8u || (!samples && !a.input_samples))))return -1;
-  size_t len = samples / 8u;
-  unsigned count = 1u+(end && len > fs - 256u);
-  int16_t core[1536 * 6], dep[1536 * 4];
-  uint8_t staged[CATS_EAC3_SURROUND_MAX_OUTPUT_V1649];
-  cats_eac3_surround_packet_v1649 m;
-  memset(&m, 0, sizeof(m));
-  for (size_t i = 0; i < len; i++) {
-    const int16_t *x = pcm + i * 8u;
-    int16_t *y = core + i * 6u,*z = dep + i * b.cfg.channels;
-    memcpy(y, x, 4 * sizeof(int16_t));
-    y[4] = cats_eac3__mix_v1649(x[6], x[4]);
-    y[5] = cats_eac3__mix_v1649(x[7], x[5]);
-    z[0] = x[6];
-    z[1] = x[7];
-    z[2] = x[4];
-    z[3] = x[5];
-  }
-  for (unsigned i = 0; i < count; i++) {
-    size_t n = 0, k = 0, ca = (size_t)((a.clock + (uint64_t)a.cfg.bitrate * 16u * a.nb) / a.cfg.sample_rate) * 2u,
-                         cb = (size_t)((b.clock + (uint64_t)b.cfg.bitrate * 16u * b.nb) / b.cfg.sample_rate) * 2u;
-    if (s->max_au_bytes && ca + cb > s->max_au_bytes)return -4;
-    if (cats_ac3__adaptive_frame(&a, i ? NULL : core, i ? 0 : len, staged + m.bytes, 4096, &n) || n != ca ||
-        cats_ac3__adaptive_frame(&b, i ? NULL : dep, i ? 0 : len, staged + m.bytes + n, 4096, &k) || k != cb)return -4;
-    m.core_bytes[i] = n;
-    m.dependent_bytes[i] = k;
-    m.bytes += n + k;
-  }
-  if (m.bytes > capacity)return -2;
-  if (end) {
-    a.finished = b.finished = 1;
-    a.stats.end_padding = b.stats.end_padding = a.stats.frames * fs - a.input_samples - 256u;
-  }
-  m.count = count;
-  m.final_packet = end;
-  m.source_frames = a.input_samples;
-  m.access_units = a.stats.frames;
-  m.priming_samples = 256;
-  m.end_padding = a.stats.end_padding;
-  *s->core = a;
-  *s->dependent = b;
-  memcpy(out, staged, m.bytes);
-  *meta = m;
-  return 0;
-}
-/* v1767: normalized double 7.1 input, with exact side/rear samples in
- * the dependent substream. Downmix uses double Q15 coefficient matching
- * the legacy gain, but without integer rounding. All state commits atomically. */
-static inline int cats_eac3_surround_push_f64_v1767(cats_eac3_surround_v1649 *s, const double *pcm, size_t samples, unsigned end, uint8_t *out, size_t capacity, cats_eac3_surround_packet_v1649 *meta)
-{
-  if (!s || !s->core || !s->dependent || s->core->finished || s->dependent->finished || !out || !meta || end > 1)return -1;
-  cats_ac3_encoder a = *s->core, b = *s->dependent;
-  size_t fs = a.frame_samples;
-  if (samples % 8u || (samples && !pcm) || (!end && samples != fs * 8u) || (end && (samples >= fs * 8u || (!samples && !a.input_samples))))return -1;
-  for (size_t i = 0; i < samples; i++)if (!(pcm[i] >= -1.0 && pcm[i] <= 1.0))return -1;
-  size_t len = samples / 8u;
-  unsigned count = 1u+(end && len > fs - 256u);
-  double core[1536 * 6], dep[1536 * 4];
-  uint8_t staged[CATS_EAC3_SURROUND_MAX_OUTPUT_V1649];
-  cats_eac3_surround_packet_v1649 m;
-  memset(&m, 0, sizeof(m));
-  for (size_t i = 0; i < len; i++) {
-    const double *x = pcm + i * 8u;
-    double *y = core + i * 6u,*z = dep + i * 4u;
-    memcpy(y, x, 4 * sizeof(double));
-    y[4] = fmax(-1.0, fmin(1.0, (x[6] + x[4]) * (23170.0 / 32768.0)));
-    y[5] = fmax(-1.0, fmin(1.0, (x[7] + x[5]) * (23170.0 / 32768.0)));
-    z[0] = x[6];
-    z[1] = x[7];
-    z[2] = x[4];
-    z[3] = x[5];
-  }
-  for (unsigned i = 0; i < count; i++) {
-    size_t n = 0, k = 0, ca = (size_t)((a.clock + (uint64_t)a.cfg.bitrate * 16u * a.nb) / a.cfg.sample_rate) * 2u,
-                         cb = (size_t)((b.clock + (uint64_t)b.cfg.bitrate * 16u * b.nb) / b.cfg.sample_rate) * 2u;
-    if (s->max_au_bytes && ca + cb > s->max_au_bytes)return -4;
-    if (cats_ac3__adaptive_frame_input_v1767(&a, NULL, i ? NULL : core, i ? 0 : len, staged + m.bytes, 4096, &n) || n != ca ||
-        cats_ac3__adaptive_frame_input_v1767(&b, NULL, i ? NULL : dep, i ? 0 : len, staged + m.bytes + n, 4096, &k) || k != cb)return -4;
-    m.core_bytes[i] = n;
-    m.dependent_bytes[i] = k;
-    m.bytes += n + k;
-  }
-  if (m.bytes > capacity)return -2;
-  if (end) {
-    a.finished = b.finished = 1;
-    a.stats.end_padding = b.stats.end_padding = a.stats.frames * fs - a.input_samples - 256u;
-  }
-  m.count = count;
-  m.final_packet = end;
-  m.source_frames = a.input_samples;
-  m.access_units = a.stats.frames;
-  m.priming_samples = 256;
-  m.end_padding = a.stats.end_padding;
-  *s->core = a;
-  *s->dependent = b;
-  memcpy(out, staged, m.bytes);
-  *meta = m;
-  return 0;
-}
+
+
 /* v1422: native A/52 AC-3 and E-AC-3 independent-substream decoder.
  * Normative allocation/strategy tables and compatible deterministic dither
  * reference: ATSC A/52:2018 (tables, Annex E) and a seeded lagged-Fibonacci dither.
@@ -3162,22 +2572,13 @@ static inline int cats_ac3__coeffs(cats_ac3__reader *r, cats_ac3__dec_ch *c, cat
   }
   return r->bad ? -1 : 0;
 }
-/* Direct middle-half IMDCT; cosine recurrence avoids a per-sample FFT plan
- * or external transform library. Long/short blocks share the same KBD OLA. */
+/* Middle half of the IMDCT, i.e. a time-reversed DCT-IV. Long/short blocks share the same KBD OLA. */
 static inline void cats_ac3__middle(const int32_t *c, unsigned stride, unsigned N, double *x)
 {
-  const double pi = 3.14159265358979323846;
-  for (unsigned n = 0; n < N; n++) {
-    double a = pi / N * (n + N + 0.5), z = cos(a), prev = cos(-a * 0.5), cur = prev, sum = 0;
-    /* cos(a*(k+0.5)): cos(-a/2) == cos(a/2). */
-    for (unsigned k = 0; k < N; k++) {
-      sum += c[k * stride] * cur;
-      double next = 2 * z * cur - prev;
-      prev = cur;
-      cur = next;
-    }
-    x[n] = -sum / 4194304.0;
-  }
+  double u[256], t[256];
+  for (unsigned k = 0; k < N; k++)u[k] = c[k * stride];
+  cats_mdct_dct4(u, N, t);
+  for (unsigned n = 0; n < N; n++)x[n] = t[N - 1 - n] / 4194304.0;
 }
 static inline void cats_ac3__synth(cats_ac3_decoder *d, unsigned j, const int32_t *c, unsigned short_block, const double win[512], double *out, unsigned channels, unsigned map)
 {
@@ -3352,104 +2753,8 @@ static inline int cats_ac3__decode_frame_pcm(cats_ac3_decoder *state, const uint
   if (info) * info = f.info;
   return 0;
 }
-static inline int cats_ac3__decode_frame_info_v1649(cats_ac3_decoder *state, const uint8_t *p, size_t n, float *pcm, size_t pcm_capacity, cats_ac3_decode_info *info, const cats_ac3_decode_info *parsed)
-{
-  return cats_ac3__decode_frame_pcm(state, p, n, pcm, NULL, 0, pcm_capacity, info, parsed);
-}
-static inline int cats_ac3_decode_frame(cats_ac3_decoder *state, const uint8_t *p, size_t n, float *pcm, size_t pcm_capacity, cats_ac3_decode_info *info)
-{
-  cats_ac3_decode_info z;
-  if (cats_ac3_probe_frame(p, n, &z))return -1;
-  return cats_ac3__decode_frame_info_v1649(state, p, n, pcm, pcm_capacity, info, &z);
-}
-/* Strict dependent subset: single dependent substream 0, side replacement
- * plus rear pair, full rates, explicit channel map. */
-static inline int cats_eac3__probe_dep_v1649(const uint8_t *p, size_t n, cats_ac3_decode_info *info, unsigned *map)
-{
-  static const unsigned rates[3] = {48000, 44100, 32000}, blocks[4] = {1, 2, 3, 6};
-  if (!p || !info || !map || n < 9 || p[0] != 0x0b || p[1] != 0x77)return -1;
-  cats_ac3__reader r = {p, 16, n > 4096u ? 32768u : n * 8u, 0};
-  cats_ac3_decode_info z;
-  memset(&z, 0, sizeof z);
-  if (cats_ac3__get(&r, 5) != 8u)return -1;
-  z.frame_bytes = 2u * (1u+cats_ac3__get(&r, 11));
-  unsigned ri = cats_ac3__get(&r, 2);
-  z.blocks = blocks[cats_ac3__get(&r, 2)];
-  z.acmod = cats_ac3__get(&r, 3);
-  z.lfe = cats_ac3__get(&r, 1);
-  z.bsid = cats_ac3__get(&r, 5);
-  if (ri >= 3 || z.lfe || z.bsid < 11 || z.bsid > 16 || z.acmod != 6 || z.frame_bytes < 12 || z.frame_bytes > n)return -1;
-  r.cap = z.frame_bytes * 8u-16u;
-  cats_ac3__skip(&r, 5);
-  if (cats_ac3__get(&r, 1))cats_ac3__skip(&r, 8);
-  if (!cats_ac3__get(&r, 1))return -1;
-  unsigned m = cats_ac3__get(&r, 16);
-  if (r.bad || m != 0x1a00u)return -1;
-  z.sample_rate = rates[ri];
-  z.enhanced = 1;
-  z.channels = cats_ac3__full(z.acmod);
-  z.samples_per_channel = 256u * z.blocks;
-  z.frames = 1;
-  z.channel_mask = 0x630u;
-  *info = z;
-  *map = m;
-  return 0;
-}
-typedef struct {
-  cats_ac3_decoder core, dependent;
-  unsigned map;
-} cats_eac3_surround_decoder_v1649;
-typedef struct {
-  size_t core_bytes, dependent_bytes, bytes, samples_per_channel;
-  unsigned sample_rate, blocks, channel_mask, dependent_map;
-} cats_eac3_surround_info_v1649;
-static inline void cats_eac3_surround_decoder_init_v1649(cats_eac3_surround_decoder_v1649 *s)
-{
-  if (s) {
-    memset(s, 0, sizeof(*s));
-    cats_ac3_decoder_init(&s->core);
-    cats_ac3_decoder_init(&s->dependent);
-  }
-}
-/* Probe exactly one pair at the start of a byte range; return pair size.
- * Only the explicitly supported maps and matched sample clocks are accepted. */
-static inline int cats_eac3_surround_probe_v1649(const uint8_t *p, size_t n, cats_eac3_surround_info_v1649 *info)
-{
-  cats_ac3_decode_info a, b;
-  unsigned map;
-  if (!info || cats_ac3_probe_frame(p, n, &a) || !a.enhanced || a.acmod != 7 || !a.lfe || a.frame_bytes >= n ||
-      cats_eac3__probe_dep_v1649(p + a.frame_bytes, n - a.frame_bytes, &b, &map) || a.sample_rate != b.sample_rate || a.blocks != b.blocks)return -1;
-  cats_eac3_surround_info_v1649 m = {a.frame_bytes, b.frame_bytes, a.frame_bytes + b.frame_bytes, a.samples_per_channel, a.sample_rate, a.blocks, 0x63fu, map};
-  *info = m;
-  return 0;
-}
-/* Decode a complete access unit; preserve both overlap histories and publish
- * PCM in WAVE order FL FR FC LFE BL BR SL SR. No gain metadata applied. */
-static inline int cats_eac3_surround_decode_v1649(cats_eac3_surround_decoder_v1649 *s, const uint8_t *p, size_t n, float *pcm, size_t capacity, cats_eac3_surround_info_v1649 *info)
-{
-  cats_eac3_surround_info_v1649 m;
-  cats_ac3_decode_info a, b;
-  unsigned map;
-  if (!s || !pcm || cats_eac3_surround_probe_v1649(p, n, &m) || m.bytes != n || capacity < m.samples_per_channel * 8u ||
-      (s->map && s->map != m.dependent_map) || cats_ac3_probe_frame(p, n, &a) || cats_eac3__probe_dep_v1649(p + m.core_bytes, m.dependent_bytes, &b, &map))return -1;
-  cats_eac3_surround_decoder_v1649 d = *s;
-  float x[1536 * 6], y[1536 * 4];
-  if (cats_ac3__decode_frame_info_v1649(&d.core, p, m.core_bytes, x, 1536u * 6u, NULL, &a) ||
-      cats_ac3__decode_frame_info_v1649(&d.dependent, p + m.core_bytes, m.dependent_bytes, y, 1536u * 4u, NULL, &b))return -1;
-  for (size_t i = 0; i < m.samples_per_channel; i++) {
-    float *z = pcm + i * 8u;
-    const float *u = x + i * 6u,*v = y + i * b.channels;
-    memcpy(z, u, 4 * sizeof(float));
-    z[4] = v[2];
-    z[5] = v[3];
-    z[6] = v[0];
-    z[7] = v[1];
-  }
-  d.map = map;
-  *s = d;
-  if (info) * info = m;
-  return 0;
-}
+
+
 /* Strict contiguous syncframes; bounded allocation and atomic publication. */
 static inline int cats_ac3__decode_pcm(const uint8_t *p, size_t n, size_t max_pcm_bytes, float **out, int32_t **integer, unsigned bits, size_t *samples, cats_ac3_decode_info *info)
 {
@@ -3512,1495 +2817,8 @@ static inline int cats_ac3_decode(const uint8_t *p, size_t n, size_t max_pcm_byt
  * Rate-distortion selection includes the exact coupling side information
  * and grouped mantissas. Existing encoder APIs remain unchanged. */
 #define CATS_AC3_COUPLING_MAX_OUTPUT_V1650 8192u
-typedef struct {
-  unsigned sample_rate, bitrate, enhanced, blocks, mode, effort; /* mode 0 off, 1 auto, 2 require coupling */
-} cats_ac3_coupling_config_v1650;
-typedef struct {
-  cats_ac3_encoder *base;
-  unsigned mode, effort;
-  size_t coupled_frames, coupled_blocks, phase_bands, candidates;
-  double spectral_sse;
-  size_t merged_blocks, reused_coord_blocks, coord_saved_bits;
-  size_t partial_coord_blocks, variable_band_blocks;
-} cats_ac3_coupling_v1650;
-typedef struct {
-  cats_ac3_stats audio;
-  size_t coupled_frames, coupled_blocks, phase_bands, candidates;
-  double spectral_sse;
-} cats_ac3_coupling_stats_v1650;
-typedef struct {
-  cats_ac3__channel q[6][3]; /* mantissa order L, coupling (if present), R */
-  unsigned a, z, end, nb, step, span, remat[6], initial[6], fresh[6], group, bands, coordspan;
-  unsigned partition, updates[6];
-  uint8_t edges[19], band_index[18];
-  uint8_t coord[6][2][18], phase[6][18];
-  double gain[6][2][18];
-} cats_ac3__cpl_candidate_v1650;
-static inline void cats_ac3__cpl_coord_v1650(double gain, uint8_t *code, double *actual)
-{
-  double err = HUGE_VAL;
-  unsigned best = 0;
-  double value = 0;
-  for (unsigned e = 0; e < 16; e++)for (unsigned m = 0; m < 16; m++) {
-      double v = e == 15 ? ldexp((double)m, -16) : ldexp((double)(m + 16), -(int)(e + 2));
-      double d = fabs(v - gain);
-      if (d < err) {
-        err = d;
-        best = e * 16 + m;
-        value = v;
-      }
-    }
-  *code = (uint8_t)best;
-  *actual = value;
-}
-/* Coupling exponents start with an even absolute exponent; unlike normal
- * channel exponents, that initial value is not itself a coded bin. */
-static inline unsigned cats_ac3__cpl_exps_v1650(cats_ac3__channel *q, unsigned count, unsigned step)
-{
-  int x[217] = {0};
-  unsigned n = count / step;
-  for (unsigned i = 1; i <= n; i++) {
-    x[i] = 24;
-    for (unsigned k = (i - 1) * step; k < i * step; k++)x[i] = cats_ac3__min(x[i], cats_ac3__exponent(q->c[k]));
-  }
-  for (unsigned i = n; i > 1; i--)x[i - 1] = cats_ac3__min(x[i - 1], x[i] + 2);
-  x[0] = cats_ac3__min(24, x[1] + 2) & ~1;
-  for (unsigned i = 1; i <= n; i++)x[i] = cats_ac3__min(x[i], x[i - 1] + 2);
-  q->end = count;
-  q->step = step;
-  q->groups = n / 3;
-  for (unsigned i = 0; i < count; i++)q->exp[i] = (uint8_t)x[1 + i / step];
-  return (unsigned)x[0];
-}
-static inline void cats_ac3__cpl_write_exps_v1650(cats_ac3__writer *w, const cats_ac3__channel *q, unsigned initial)
-{
-  cats_ac3__put(w, 4, initial / 2);
-  unsigned last = initial;
-  for (unsigned g = 0; g < q->groups; g++) {
-    unsigned v = 0;
-    for (unsigned j = 0; j < 3; j++) {
-      unsigned next = q->exp[(3 * g + j) * q->step];
-      v = 5 * v + (unsigned)((int)next - (int)last + 2);
-      last = next;
-    }
-    cats_ac3__put(w, 7, v);
-  }
-}
-/* v1652: explicit band structure and coordinate-reuse candidate profiles.
- * group is the maximum number of adjacent 12-bin subbands per band.
- * coordspan is the number of blocks sharing one quantized direction.
- * 0 is exactly the legacy candidate. The added bank is bounded. */
-static inline int cats_ac3__cpl_profile_v1652(unsigned profile, unsigned sub, unsigned nb, unsigned *group, unsigned *coordspan)
-{
-  static const unsigned widths[4] = {1, 2, 4, 18};
-  if (profile >= 12)return 0;
-  unsigned w = profile < 8 ? profile / 2 : profile - 8;
-  *group = widths[w];
-  *coordspan = profile >= 8 ? 2 : (profile & 1) ? nb : 1;
-  if (!profile)return 1;
-  if (!sub || (*coordspan > 1 && nb == 1) || (profile >= 8 && nb <= 2))return 0;
-  if (w && sub <= widths[w - 1])return 0;
-  return 1;
-}
-static inline size_t cats_ac3__cpl_saved_v1652(unsigned sub, unsigned bands, unsigned nb, unsigned coordspan, unsigned channels, unsigned phase)
-{
-  unsigned updates = (nb + coordspan - 1) / coordspan;
-  return (size_t)nb * (sub * (8 * channels + phase) +2 * channels) - (size_t)updates * (bands * (8 * channels + phase) +2 * channels);
-}
-/* v1653: optimize the partition of adjacent 12-bin subbands with a
- * small dynamic program on covariance-derived rank-one residual cost.
- * All candidate partitions are explicitly signalled, with no added SDK. */
-static inline unsigned cats_ac3__cpl_pop_v1653(unsigned mask)
-{
-  unsigned n = 0;
-  for (; mask; mask >>= 1)n += mask & 1u;
-  return n;
-}
-static inline double cats_ac3__cpl_energy_v1653(double cov[5][5], unsigned full, unsigned mask, unsigned stereo)
-{
-  if (stereo)return 0.5 * (cov[0][0] + cov[1][1] + hypot(cov[0][0] - cov[1][1], 2 * cov[0][1]));
-  double best = 0;
-  for (unsigned seed = 0; seed < full; seed++)if (mask & (1u << seed)) {
-      double x[5] = {0};
-      x[seed] = 1;
-      for (unsigned it = 0; it < 8; it++) {
-        double y[5] = {0}, n = 0;
-        for (unsigned j = 0; j < full; j++)if (mask & (1u << j)) {
-            for (unsigned h = 0; h < full; h++)y[j] += cov[j][h] * x[h];
-            y[j] = fmax(0, y[j]);
-            n += y[j] * y[j];
-          }
-        if (n <= 0)break;
-        n = sqrt(n);
-        for (unsigned j = 0; j < full; j++)x[j] = y[j] / n;
-      }
-      double score = 0;
-      for (unsigned j = 0; j < full; j++)for (unsigned h = 0; h < full; h++)score += x[j] * cov[j][h] * x[h];
-      best = fmax(best, score);
-    }
-  return best;
-}
-static inline unsigned cats_ac3__cpl_partition_v1653(const cats_ac3_encoder *s, unsigned a, unsigned z, unsigned mask, unsigned stereo, unsigned strength)
-{
-  unsigned sub = z - a, full = stereo ? 2 : s->cfg.channels - s->layout.lfe;
-  double part[18][5][5] = {{{0}}}, energy = 0, dp[19] = {0};
-  unsigned path[19] = {0};
-  for (unsigned i = 0; i < sub; i++)for (unsigned b = 0; b < s->nb; b++)for (unsigned k = 37 + 12 * (a + i); k < 37 + 12 * (a + i + 1); k++)
-        for (unsigned j = 0; j < full; j++)if (mask & (1u << j))for (unsigned h = 0; h < full; h++)if (mask & (1u << h))part[i][j][h] += s->src[b][j][k] * s->src[b][h][k];
-  for (unsigned i = 0; i < sub; i++)for (unsigned j = 0; j < full; j++)energy += part[i][j][j];
-  double penalty = energy * (strength == 1 ? 0.002 : 0.025) / sub;
-  for (unsigned e = 1; e <= sub; e++) {
-    double cov[5][5] = {{0}}, trace = 0;
-    dp[e] = HUGE_VAL;
-    for (unsigned l = e; l > 0;) {
-      --l;
-      for (unsigned j = 0; j < full; j++) {
-        trace += part[l][j][j];
-        for (unsigned h = 0; h < full; h++)cov[j][h] += part[l][j][h];
-      }
-      double cost = dp[l] + fmax(0, trace - cats_ac3__cpl_energy_v1653(cov, full, mask, stereo)) + penalty;
-      if (cost <= dp[e]) {
-        dp[e] = cost;
-        path[e] = path[l] | (1u << l);
-      }
-    }
-  }
-  return path[sub];
-}
-/* A boundary bit marks the start of a band; edges are in subband units. */
-static inline unsigned cats_ac3__cpl_layout_v1653(unsigned sub, unsigned group, unsigned *partition, uint8_t *edges, uint8_t *index)
-{
-  unsigned p = *partition, bands = 0;
-  if (!sub)return 0;
-  if (!p)for (unsigned i = 0; i < sub; i += group)p |= 1u << i;
-  p = (p & ((1u << sub) -1u)) | 1u;
-  *partition = p;
-  for (unsigned i = 0; i < sub; i++) {
-    if (p & (1u << i))edges[bands++] = (uint8_t)i;
-    index[i] = (uint8_t)(bands - 1);
-  }
-  edges[bands] = (uint8_t)sub;
-  return bands;
-}
-static inline unsigned cats_ac3__cpl_irregular_v1653(unsigned bands, const uint8_t *edges)
-{
-  unsigned width = bands ? (unsigned)edges[1] - edges[0] : 0;
-  for (unsigned j = 1; j < bands; j++) {
-    unsigned w = (unsigned)edges[j + 1] - edges[j];
-    if (w > width || (j + 1 < bands && w != width))return 1;
-  }
-  return 0;
-}
-/* Evaluate every possible refresh subset for one block. The candidate
- * gain vector is assembled from newly fitted and already decoded gains.
- * Covariance supplies exact unquantized projection error; the price on
- * refresh bits is heuristic. Final selection still uses coded SSE/bits. */
-static inline unsigned cats_ac3__cpl_refresh_v1653(const cats_ac3_encoder *s, unsigned b, unsigned mask, unsigned stereo, unsigned start, unsigned bands, const uint8_t *edges, double (*fresh)[18], double (*prior)[18], const uint8_t *phase, const uint8_t *prevphase, unsigned hold)
-{
-  unsigned full = stereo ? 2 : s->cfg.channels - s->layout.lfe, chosen = mask;
-  double cov[18][5][5] = {{{0}}}, energy = 0, best = HUGE_VAL;
-  for (unsigned i = 0; i < bands; i++)for (unsigned k = start + 12u * edges[i]; k < start + 12u * edges[i + 1]; k++)for (unsigned j=0; j<full; j++)if (mask & (1u << j))for (unsigned h = 0; h < full; h++)if (mask & (1u << h))cov[i][j][h] += s->src[b][j][k] * s->src[b][h][k];
-  for (unsigned i = 0; i < bands; i++)for (unsigned j = 0; j < full; j++)energy += cov[i][j][j];
-  double price = energy * (hold == 1 ? 0.002 : 0.025) / (cats_ac3__cpl_pop_v1653(mask) * (2 + 8 * bands) + stereo * bands);
-  for (unsigned u = mask;; u = (u - 1)&mask) {
-    double cost = price * (cats_ac3__cpl_pop_v1653(u) * (2 + 8 * bands) + (u ? stereo*bands : 0));
-    for (unsigned i = 0; i < bands; i++) {
-      double g[5] = {0}, norm = 0, score = 0, trace = 0;
-      for (unsigned j = 0; j < full; j++)if (mask & (1u << j)) {
-          g[j] = (u & (1u << j)) ? fresh[j][i] : prior[j][i];
-          if (stereo && j == 1 && (u ? phase[i] : prevphase[i]))g[j] = -g[j];
-          norm += g[j] * g[j];
-          trace += cov[i][j][j];
-        }
-      for (unsigned j = 0; j < full; j++)for (unsigned h = 0; h < full; h++)score += g[j] * cov[i][j][h] * g[h];
-      cost += fmax(0, trace - (norm > 0 ? score / norm : 0));
-    }
-    if (cost < best || (cost == best && cats_ac3__cpl_pop_v1653(u) < cats_ac3__cpl_pop_v1653(chosen))) {
-      best = cost;
-      chosen = u;
-    }
-    if (!u)break;
-  }
-  return chosen;
-}
-static inline void cats_ac3__cpl_diag_v1653(unsigned sub, unsigned bands, unsigned nb, unsigned members, unsigned phase, const uint8_t *edges, const unsigned *updates, size_t *merged, size_t *reused, size_t *partial, size_t *variable, size_t *saved)
-{
-  size_t baseline = (size_t)nb * (members * (2 + 8 * sub) + phase * sub), payload = 0;
-  *merged += bands < sub ? nb : 0;
-  *variable += cats_ac3__cpl_irregular_v1653(bands, edges) ? nb : 0;
-  for (unsigned b = 0; b < nb; b++) {
-    unsigned n = cats_ac3__cpl_pop_v1653(updates[b]);
-    *reused += !n;
-    *partial += n > 0 && n < members;
-    payload += n * (2 + 8 * bands) + (n ? phase*bands : 0);
-  }
-  *saved += baseline - payload;
-}
-/* Legacy profiles 0..11 retained; additional candidates use independent
- * refresh masks or DP partitions, including one-block E-AC-3 frames. */
-static inline int cats_ac3__cpl_profile_v1653(const cats_ac3_encoder *s, unsigned a, unsigned z, unsigned mask, unsigned stereo, unsigned profile, unsigned *group, unsigned *span, unsigned *partition, unsigned *hold)
-{
-  *partition = *hold = 0;
-  if (profile < 12)return cats_ac3__cpl_profile_v1652(profile, mask ? z - a : 0, s->nb, group, span);
-  if (!mask || a >= z)return 0;
-  *span = 1;
-  *group = 1;
-  if (profile < 16) {
-    if (s->nb == 1)return 0;
-    *group = profile == 13 ? 2 : profile == 14 ? 4 : 1;
-    *hold = profile == 15 ? 2 : 1;
-    return 1;
-  }
-  if (profile >= 20 || (profile >= 18 && s->nb == 1))return 0;
-  *partition = cats_ac3__cpl_partition_v1653(s, a, z, mask, stereo, (profile & 1) ? 2 : 1);
-  *hold = profile >= 18 ? 2 : 0;
-  return 1;
-}
-static inline void cats_ac3__cpl_prepare_ex_v1653(cats_ac3__cpl_candidate_v1650 *v, const cats_ac3_encoder *s, unsigned a, unsigned z, unsigned end, unsigned step, unsigned span, unsigned group, unsigned coordspan, unsigned partition, unsigned hold)
-{
-  memset(v, 0, sizeof(*v));
-  v->a = a;
-  v->z = z;
-  v->nb = s->nb;
-  v->end = end;
-  v->step = step;
-  v->span = span;
-  v->group = group;
-  v->coordspan = coordspan;
-  v->partition = partition;
-  v->bands = cats_ac3__cpl_layout_v1653(z ? z - a : 0, group, &v->partition, v->edges, v->band_index);
-  for (unsigned b = 0; b < v->nb; b++)v->updates[b] = z && b % coordspan == 0 ? 3 : 0;
-  unsigned coupled = z != 0, start = coupled ? 37 + 12 * a : end, right = coupled ? 2 : 1, ch = coupled ? 3 : 2;
-  for (unsigned b = 0; b < v->nb; b++) {
-    cats_ac3__channel *q = v->q[b];
-    const double *l = s->src[b][0],*r = s->src[b][1];
-    q[0].end = q[right].end = start;
-    memcpy(q[0].c, l, start * sizeof(double));
-    memcpy(q[right].c, r, start * sizeof(double));
-    /* Normal stereo sum/difference prediction in the independently coded region. */
-    for (unsigned band = 0; band < 4; band++) {
-      unsigned lo = cats_ac3__remat[band], hi = (unsigned)cats_ac3__min((int)start, (int)cats_ac3__remat[band + 1]);
-      double ll = 0, rr = 0, mm = 0, ss = 0;
-      for (unsigned k = lo; k < hi; k++) {
-        double m = (l[k] + r[k]) * 0.5, d = (l[k] - r[k]) * 0.5;
-        ll += l[k] * l[k];
-        rr += r[k] * r[k];
-        mm += m * m;
-        ss += d * d;
-      }
-      if (2 * fmin(mm, ss) < 0.95 * fmin(ll, rr)) {
-        v->remat[b] |= 1u << (3 - band);
-        for (unsigned k = lo; k < hi; k++) {
-          q[0].c[k] = (l[k] + r[k]) * 0.5;
-          q[right].c[k] = (l[k] - r[k]) * 0.5;
-        }
-      }
-    }
-    if (coupled)q[1].end = end - start;
-  }
-  if (coupled)for (unsigned b = 0; b < v->nb; b += coordspan) {
-      unsigned stop = (unsigned)cats_ac3__min((int)v->nb, (int)(b + coordspan));
-      for (unsigned band = 0; band < v->bands; band++) {
-        unsigned k0 = start + 12u * v->edges[band], k1 = start + 12u * v->edges[band + 1];
-        double ll = 0, rr = 0, lr = 0;
-        for (unsigned t = b; t < stop; t++)for (unsigned k = k0; k < k1; k++) {
-            double l = s->src[t][0][k], r = s->src[t][1][k];
-            ll += l * l;
-            rr += r * r;
-            lr += l * r;
-          }
-        double theta = 0.5 * atan2(2 * fabs(lr), ll - rr), u = 2 * cos(theta), t = 2 * sin(theta);
-        cats_ac3__cpl_coord_v1650(u, &v->coord[b][0][band], &v->gain[b][0][band]);
-        cats_ac3__cpl_coord_v1650(t, &v->coord[b][1][band], &v->gain[b][1][band]);
-        u = v->gain[b][0][band];
-        t = v->gain[b][1][band];
-        if (lr < 0) {
-          t = -t;
-          v->phase[b][band] = 1;
-        }
-        double norm = u * u + t * t;
-        for (unsigned h = b; h < stop; h++) {
-          for (unsigned j = 0; j < 2; j++) {
-            v->coord[h][j][band] = v->coord[b][j][band];
-            v->gain[h][j][band] = v->gain[b][j][band];
-          }
-          v->phase[h][band] = v->phase[b][band];
-          for (unsigned k = k0; k < k1; k++)v->q[h][1].c[k - start] = norm > 0 ? (u * s->src[h][0][k] + t * s->src[h][1][k]) / norm : 0;
-        }
-      }
-    }
-  if (coupled && hold)for (unsigned b = 1; b < v->nb; b++) {
-      unsigned u = cats_ac3__cpl_refresh_v1653(s, b, 3, 1, start, v->bands, v->edges, v->gain[b], v->gain[b - 1], v->phase[b], v->phase[b - 1], hold);
-      v->updates[b] = u;
-      for (unsigned i = 0; i < v->bands; i++) {
-        for (unsigned j = 0; j < 2; j++)if (!(u & (1u << j))) {
-            v->gain[b][j][i] = v->gain[b - 1][j][i];
-            v->coord[b][j][i] = v->coord[b - 1][j][i];
-          }
-        if (!u)v->phase[b][i] = v->phase[b - 1][i];
-        double l = v->gain[b][0][i], r = v->gain[b][1][i] * (v->phase[b][i] ? -1 : 1), norm = l * l + r * r;
-        for (unsigned k = start + 12u * v->edges[i]; k < start + 12u * v->edges[i + 1]; k++)v->q[b][1].c[k - start] = norm > 0 ? (l * s->src[b][0][k] + r * s->src[b][1][k]) / norm : 0;
-      }
-    }
-  for (unsigned b = 0; b < v->nb; b += span) {
-    unsigned stop = (unsigned)cats_ac3__min((int)v->nb, (int)(b + span));
-    v->fresh[b] = 1;
-    for (unsigned j = 0; j < ch; j++) {
-      cats_ac3__channel env;
-      memset(&env, 0, sizeof(env));
-      unsigned len = v->q[b][j].end;
-      for (unsigned t = b; t < stop; t++)for (unsigned k = 0; k < len; k++)env.c[k] = fmax(env.c[k], fabs(v->q[t][j].c[k]));
-      unsigned init = 0;
-      if (coupled && j == 1)init = cats_ac3__cpl_exps_v1650(&env, len, step);
-      else {
-        cats_ac3__exponents(&env, len, step);
-        cats_ac3__mask(&env, s->ri);
-      }
-      for (unsigned t = b; t < stop; t++) {
-        cats_ac3__channel *q = &v->q[t][j];
-        q->step = step;
-        q->groups = env.groups;
-        memcpy(q->exp, env.exp, sizeof(q->exp));
-        memcpy(q->mask, env.mask, sizeof(q->mask));
-        if (coupled && j == 1)v->initial[t] = init;
-      }
-    }
-  }
-}
-static inline void cats_ac3__cpl_prepare_v1652(cats_ac3__cpl_candidate_v1650 *v, const cats_ac3_encoder *s, unsigned a, unsigned z, unsigned end, unsigned step, unsigned span, unsigned group, unsigned coordspan)
-{
-  cats_ac3__cpl_prepare_ex_v1653(v, s, a, z, end, step, span, group, coordspan, 0, 0);
-}
-/* Compute exactly the normative BAP on the nonzero-start coupling range.
- * Reuse the general native allocator used by the independent decoder. */
-static inline void cats_ac3__cpl_allocate_v1650(cats_ac3__cpl_candidate_v1650 *v, unsigned ri, int snr)
-{
-  unsigned coupled = v->z != 0, ch = coupled ? 3 : 2;
-  for (unsigned b = 0; b < v->nb; b++)for (unsigned j = 0; j < ch; j++) {
-      cats_ac3__channel *q = &v->q[b][j];
-      if (coupled && j == 1) {
-        cats_ac3__frame f;
-        memset(&f, 0, sizeof(f));
-        unsigned start = 37 + 12 * v->a;
-        f.ri = ri & 3u;
-        f.shift = ri >> 2;
-        f.sd = 19 >> f.shift;
-        f.fd = 83 >> f.shift;
-        f.sg = 1240;
-        f.db = 2816;
-        f.floor = -2048;
-        f.fl = 0;
-        f.sl = 0;
-        f.c[0].valid = 1;
-        f.c[0].start = start;
-        f.c[0].end = v->end;
-        f.c[0].snr = snr;
-        f.c[0].fg = 640;
-        memcpy(f.c[0].exp + start, q->exp, q->end);
-        (void)cats_ac3__dec_alloc(&f, 0);
-        memcpy(q->bap, f.c[0].bap + start, q->end);
-      } else cats_ac3__allocation(q, snr);
-    }
-}
-static inline size_t cats_ac3__cpl_write_v1650(cats_ac3__writer *w, cats_ac3__cpl_candidate_v1650 *v, const cats_ac3_encoder *s, unsigned code, unsigned words, int snr)
-{
-  unsigned enh = s->enhanced, coupled = v->z != 0, right = coupled ? 2 : 1, ch = coupled ? 3 : 2;
-  if (!enh)cats_ac3__header(w, s->ri, code, 2, 0);
-  else {
-    cats_ac3__put(w, 16, 0x0b77);
-    cats_ac3__put(w, 5, 0);
-    cats_ac3__put(w, 11, words - 1);
-    cats_ac3__put(w, 2, s->ri);
-    cats_ac3__put(w, 2, v->nb == 6 ? 3 : v->nb - 1);
-    cats_ac3__put(w, 3, 2);
-    cats_ac3__put(w, 1, 0);
-    cats_ac3__put(w, 5, 16);
-    cats_ac3__put(w, 5, 31);
-    cats_ac3__put(w, 3, 0); /* compr/mix/info */
-    if (v->nb != 6)cats_ac3__put(w, 1, s->stats.frames % (6 / v->nb) == 0);
-    cats_ac3__put(w, 1, 0); /* addbsi */
-    if (v->nb == 6) {
-      cats_ac3__put(w, 1, 1);
-      cats_ac3__put(w, 1, 0);
-    }
-    cats_ac3__put(w, 2, 0);
-    cats_ac3__put(w, 8, 0x30); /* dither and bit allocation syntax */
-    cats_ac3__put(w, 1, coupled);
-    for (unsigned b = 1; b < v->nb; b++)cats_ac3__put(w, 1, 0);
-    for (unsigned b = 0; b < v->nb; b++)for (unsigned j = 0; j < ch; j++)cats_ac3__put(w, 2, v->fresh[b] ? cats_ac3__strategy(v->step) : 0);
-    if (v->nb == 6)cats_ac3__put(w, 10, 1023);
-    else cats_ac3__put(w, 1, 0); /* conversion */
-    cats_ac3__put(w, 10, (unsigned)snr);
-    if (v->nb > 1)cats_ac3__put(w, 1, 0);
-  }
-  size_t nz = 0;
-  for (unsigned b = 0; b < v->nb; b++) {
-    cats_ac3__channel *q = v->q[b];
-    if (!enh)cats_ac3__put(w, 2, 0); /* long windows */
-    cats_ac3__put(w, 2, 0);
-    cats_ac3__put(w, 1, 0); /* no dither, no dynrng */
-    if (enh)cats_ac3__put(w, 1, 0); /* SPX */
-    if (!enh) {
-      cats_ac3__put(w, 1, b == 0);
-      if (!b)cats_ac3__put(w, 1, coupled);
-    }
-    if (coupled) {
-      if (!b) {
-        if (enh)cats_ac3__put(w, 1, 0);
-        else cats_ac3__put(w, 2, 3); /* conventional coupling */
-        cats_ac3__put(w, 1, 1);
-        cats_ac3__put(w, 4, v->a);
-        cats_ac3__put(w, 4, v->z - 3);
-        if (enh)cats_ac3__put(w, 1, 1);
-        for (unsigned i = v->a + 1; i < v->z; i++)cats_ac3__put(w, 1, !(v->partition & (1u << (i - v->a))));
-      }
-      for (unsigned j = 0; j < 2; j++) {
-        unsigned update = (v->updates[b] >> j) & 1u;
-        if (!enh || b)cats_ac3__put(w, 1, update);
-        if (update) {
-          cats_ac3__put(w, 2, 0);
-          for (unsigned i = 0; i < v->bands; i++)cats_ac3__put(w, 8, v->coord[b][j][i]);
-        }
-      }
-      if (v->updates[b])for (unsigned i = 0; i < v->bands; i++)cats_ac3__put(w, 1, v->phase[b][i]);
-    }
-    unsigned remfresh = !b || v->remat[b] != v->remat[b - 1];
-    if (!enh || b)cats_ac3__put(w, 1, remfresh);
-    if (remfresh)cats_ac3__put(w, 4, v->remat[b]);
-    if (!enh)for (unsigned j = 0; j < ch; j++)cats_ac3__put(w, 2, v->fresh[b] ? cats_ac3__strategy(v->step) : 0);
-    if (v->fresh[b]) {
-      if (!coupled)for (unsigned j = 0; j < 2; j++)cats_ac3__put(w, 6, (v->end - 73) / 3);
-      if (coupled)cats_ac3__cpl_write_exps_v1650(w, &q[1], v->initial[b]);
-      cats_ac3__write_exps(w, &q[0], 0);
-      cats_ac3__write_exps(w, &q[right], 0);
-    }
-    cats_ac3__put(w, 1, b == 0);
-    if (!b) {
-      cats_ac3__put(w, 2, 2);
-      cats_ac3__put(w, 2, 1);
-      cats_ac3__put(w, 2, 1);
-      cats_ac3__put(w, 2, 3);
-      cats_ac3__put(w, 3, 7);
-    }
-    if (!enh) {
-      cats_ac3__put(w, 1, b == 0);
-      if (!b) {
-        cats_ac3__put(w, 6, (unsigned)snr >> 4);
-        for (unsigned j = 0; j < ch; j++) {
-          cats_ac3__put(w, 4, (unsigned)snr & 15);
-          cats_ac3__put(w, 3, 4);
-        }
-      }
-    }
-    if (enh)cats_ac3__put(w, 1, 0); /* converter SNR */
-    if (coupled) {
-      if (!enh || b)cats_ac3__put(w, 1, b == 0);
-      if (!b)cats_ac3__put(w, 6, 0); /* coupling leak */
-    }
-    if (!enh)cats_ac3__put(w, 2, 0); /* DBA/skip */
-    if (w->p)nz += cats_ac3__mantissas(w, q, ch);
-    else cats_ac3__advance(w, cats_ac3__mantissa_bits(q, ch));
-  }
-  return nz;
-}
-static inline double cats_ac3__cpl_error_v1650(const cats_ac3__cpl_candidate_v1650 *v, const cats_ac3_encoder *s)
-{
-  double err = 0;
-  unsigned coupled = v->z != 0, right = coupled ? 2 : 1, start = v->q[0][0].end;
-  for (unsigned b = 0; b < v->nb; b++) {
-    const cats_ac3__channel *q = v->q[b];
-    unsigned band = 0;
-    for (unsigned k = 0; k < 256; k++) {
-      double l = 0, r = 0;
-      if (k < start) {
-        l = cats_ac3__recon(q[0].c[k], q[0].exp[k], q[0].bap[k]);
-        r = cats_ac3__recon(q[right].c[k], q[right].exp[k], q[right].bap[k]);
-        while (band < 4 && k >= cats_ac3__remat[band + 1])band++;
-        if (k >= 13 && band < 4 && (v->remat[b] & (1u << (3 - band)))) {
-          double m = l;
-          l = m + r;
-          r = m - r;
-        }
-      } else if (coupled && k < v->end) {
-        unsigned i = k - start, h = v->band_index[i / 12];
-        double x = cats_ac3__recon(q[1].c[i], q[1].exp[i], q[1].bap[i]);
-        l = x * v->gain[b][0][h];
-        r = x * v->gain[b][1][h] * (v->phase[b][h] ? -1 : 1);
-      }
-      double dl = l - s->src[b][0][k], dr = r - s->src[b][1][k];
-      err += dl * dl + dr * dr;
-    }
-  }
-  return err;
-}
-static inline int cats_ac3_coupling_init_v1650(cats_ac3_coupling_v1650 *s, const cats_ac3_coupling_config_v1650 *cfg)
-{
-  if (!s || !cfg || cfg->mode > 2 || cfg->effort > 1)return -1;
-  cats_ac3_config c = {cfg->sample_rate, 2, cfg->bitrate};
-  cats_ac3_encoder *base = NULL;
-  if (cats_ac3_encoder_create(&base, &c, NULL, cfg->enhanced, 0, cfg->blocks, 0))return -1;
-  cats_ac3_coupling_v1650 t;
-  memset(&t, 0, sizeof(t));
-  t.base = base;
-  t.mode = cfg->mode;
-  t.effort = cfg->effort;
-  *s = t;
-  return 0;
-}
-static inline void cats_ac3_coupling_destroy_v1650(cats_ac3_coupling_v1650 *s)
-{
-  if (s) {
-    cats_ac3_encoder_destroy(s->base);
-    memset(s, 0, sizeof(*s));
-  }
-}
-/* Atomic controls for the next frame, preserving overlap and word clock. */
-static inline int cats_ac3_coupling_set_v1650(cats_ac3_coupling_v1650 *s, unsigned bitrate, unsigned mode, unsigned effort)
-{
-  if (!s || !s->base || mode > 2 || effort > 1)return -1;
-  if (cats_ac3_encoder_set_bitrate(s->base, bitrate))return -1;
-  s->mode = mode;
-  s->effort = effort;
-  return 0;
-}
-static inline int cats_ac3__cpl_frame_input_v1768(cats_ac3_coupling_v1650 *s, cats_ac3_encoder *base, const int16_t *pcm, const double *prec, size_t len, uint8_t *data, size_t capacity, size_t *bytes)
-{
-  size_t fs = base->frame_samples;
-  if (len > fs || (len && !pcm && !prec) || base->input_samples > SIZE_MAX - len || base->stats.frames >= SIZE_MAX / 65536u)return -1;
-  if (prec)for (size_t i = 0; i < len * 2; i++)if (!(prec[i] >= -1.0 && prec[i] <= 1.0))return -1;
-  uint64_t clock = base->clock + (uint64_t)base->cfg.bitrate * 16 * base->nb;
-  unsigned words = (unsigned)(clock / base->cfg.sample_rate);
-  clock %= base->cfg.sample_rate;
-  size_t size = 2u * words;
-  if (size < 8 || size > 4096 || size > capacity)return -2;
-  unsigned code = 2 * base->bi + ((base->ri & 3u) == 1 && words > (uint64_t)base->cfg.bitrate * 16 * base->nb / base->cfg.sample_rate);
-  for (unsigned b = 0; b < base->nb; b++)for (unsigned j = 0; j < 2; j++) {
-      double x[512];
-      for (unsigned n = 0; n < 512; n++) {
-        size_t t = b * 256u+n;
-        x[n] = t < 256 ? base->history[t * 2 + j] / 32768.0 : t - 256 < len ? (prec ? prec[(t - 256) * 2 + j] : pcm[(t - 256) * 2 + j] / 32768.0) : 0;
-      }
-      for (unsigned k = 0; k < 256; k++) {
-        double sum = 0;
-        for (unsigned n = 0; n < 512; n++)sum += x[n] * base->kernel[k][n];
-        base->src[b][j][k] = sum;
-      }
-    }
-  cats_ac3__cpl_candidate_v1650 *v = (cats_ac3__cpl_candidate_v1650*)malloc(sizeof(*v)),*best = (cats_ac3__cpl_candidate_v1650*)malloc(sizeof(*best));
-  if (!v || !best) {
-    free(v);
-    free(best);
-    return -2;
-  }
-  double besterr = HUGE_VAL;
-  int bestsnr = -1;
-  size_t bestbits = 0, trials = 0;
-  /* Independent bandwidth candidates and coupling ranges. Test exact bits
-   * for every candidate, and compare reconstructed full-band stereo SSE. */
-  for (unsigned kind = 0; kind < 2; kind++) {
-    if ((!kind && s->mode == 2) || (kind && !s->mode))continue;
-    for (unsigned a = kind ? 3 : 0; a <= (kind ? 11u : 5u); a += kind ? 2 : 1) {
-      for (unsigned z = kind ? 12 : 0; z <= (kind ? 18u : 0u); z += kind ? 3 : 1) {
-        if (kind && z <= a)continue;
-        unsigned end = kind ? 37 + 12 * z : 73 + 36 * a;
-        for (unsigned step = 4; step >= 2; step /= 2) {
-          if (step == 2 && !s->effort)continue;
-          for (unsigned span = 1; span <= base->nb; span += base->nb > 1 ? base->nb - 1 : 1) {
-            unsigned profiles = s->effort >= 2 && kind && step == 4 && span == base->nb ? (s->effort == 3 ? 20 : 12) : 1;
-            for (unsigned profile = 0; profile < profiles; profile++) {
-              unsigned group, cs, partition, hold;
-              if (!cats_ac3__cpl_profile_v1653(base, a, kind ? z : 0, kind ? 3 : 0, 1, profile, &group, &cs, &partition, &hold))continue;
-              cats_ac3__cpl_prepare_ex_v1653(v, base, a, z, end, step, span, group, cs, partition, hold);
-              trials++;
-              int lo = 0, hi = 1023, chosen = -1;
-              size_t bits = 0;
-              while (lo <= hi) {
-                int mid = (lo + hi) / 2;
-                cats_ac3__cpl_allocate_v1650(v, base->ri, mid);
-                cats_ac3__writer w = {NULL, 0, size * 8 - 18, 0};
-                cats_ac3__cpl_write_v1650(&w, v, base, code, words, mid);
-                if (!w.bad) {
-                  chosen = mid;
-                  bits = w.bits;
-                  lo = mid + 1;
-                } else hi = mid - 1;
-              }
-              if (chosen < 0)continue;
-              cats_ac3__cpl_allocate_v1650(v, base->ri, chosen);
-              double err = cats_ac3__cpl_error_v1650(v, base);
-              if (err < besterr || (err == besterr && bits < bestbits)) {
-                besterr = err;
-                bestbits = bits;
-                bestsnr = chosen;
-                *best = *v;
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-  if (bestsnr < 0) {
-    free(v);
-    free(best);
-    return -4;
-  }
-  memset(data, 0, size);
-  cats_ac3__writer w = {data, 0, size * 8 - 18, 0};
-  size_t nz = cats_ac3__cpl_write_v1650(&w, best, base, code, words, bestsnr);
-  if (w.bad || w.bits != bestbits) {
-    free(v);
-    free(best);
-    return -4;
-  }
-  if (base->enhanced)cats_ac3__ecrc(data, size);
-  else cats_ac3__crcs(data, size);
-  if (best->z) {
-    s->coupled_frames++;
-    s->coupled_blocks += base->nb;
-    for (unsigned b = 0; b < base->nb; b++)for (unsigned i = 0; i < best->bands; i++)s->phase_bands += best->phase[b][i];
-    cats_ac3__cpl_diag_v1653(best->z - best->a, best->bands, base->nb, 2, 1, best->edges, best->updates, &s->merged_blocks, &s->reused_coord_blocks, &s->partial_coord_blocks, &s->variable_band_blocks, &s->coord_saved_bits);
-  }
-  s->spectral_sse += besterr;
-  s->candidates += trials;
-  memset(base->history, 0, sizeof(base->history));
-  if (len > fs - 256)for (size_t i = 0; i < (len - (fs - 256)) * 2; i++)base->history[i] = prec ? prec[(fs - 256) * 2 + i] * 32768.0 : pcm[(fs - 256) * 2 + i];
-  base->clock = clock;
-  base->input_samples += len;
-  base->stats.frames++;
-  base->stats.bytes += size;
-  base->stats.nonzero_coefficients += nz;
-  *bytes = size;
-  free(v);
-  free(best);
-  return 0;
-}
-static inline int cats_ac3__cpl_frame_v1650(cats_ac3_coupling_v1650 *s, cats_ac3_encoder *base, const int16_t *pcm, size_t len, uint8_t *data, size_t capacity, size_t *bytes)
-{
-  return cats_ac3__cpl_frame_input_v1768(s, base, pcm, NULL, len, data, capacity, bytes);
-}
-/* Full block or final strictly shorter tail (empty only after earlier input).
- * Stage both drain frames and publish state/output only on success. */
-static inline int cats_ac3_coupling__push_input_v1768(cats_ac3_coupling_v1650 *s, const int16_t *pcm, const double *prec, size_t samples, unsigned end, uint8_t *out, size_t capacity, size_t *bytes, cats_ac3_coupling_stats_v1650 *stats)
-{
-  if (!s || !s->base || s->base->finished || !out || !bytes || end > 1 || samples % 2 || (samples && !pcm && !prec))return -1;
-  size_t len = samples / 2, fs = s->base->frame_samples;
-  if ((!end && len != fs) || (end && (len >= fs || (!len && !s->base->input_samples))))return -1;
-  cats_ac3_coupling_v1650 next = *s;
-  cats_ac3_encoder base = *s->base;
-  uint8_t staged[8192];
-  size_t n = 0, extra = 0;
-  int rc = cats_ac3__cpl_frame_input_v1768(&next, &base, pcm, prec, len, staged, sizeof(staged), &n);
-  if (rc)return rc;
-  if (end && len > fs - 256) {
-    rc = cats_ac3__cpl_frame_input_v1768(&next, &base, NULL, NULL, 0, staged + n, sizeof(staged) - n, &extra);
-    if (rc)return rc;
-  }
-  if (n + extra > capacity)return -2;
-  if (end) {
-    base.finished = 1;
-    base.stats.end_padding = base.stats.frames * fs - base.input_samples - 256;
-  }
-  *s->base = base;
-  *s = next;
-  memcpy(out, staged, n + extra);
-  *bytes = n + extra;
-  if (stats) {
-    cats_ac3_coupling_stats_v1650 m = {base.stats, next.coupled_frames, next.coupled_blocks, next.phase_bands, next.candidates, next.spectral_sse};
-    *stats = m;
-  }
-  return 0;
-}
-static inline int cats_ac3_coupling_push_v1650(cats_ac3_coupling_v1650 *s, const int16_t *pcm, size_t samples, unsigned end, uint8_t *out, size_t capacity, size_t *bytes, cats_ac3_coupling_stats_v1650 *stats)
-{
-  return cats_ac3_coupling__push_input_v1768(s, pcm, NULL, samples, end, out, capacity, bytes, stats);
-}
-/* v1768: finite normalized F64 input; same coupling state, overlap and drain. */
-static inline int cats_ac3_coupling_push_f64_v1768(cats_ac3_coupling_v1650 *s, const double *pcm, size_t samples, unsigned end, uint8_t *out, size_t capacity, size_t *bytes, cats_ac3_coupling_stats_v1650 *stats)
-{
-  return cats_ac3_coupling__push_input_v1768(s, NULL, pcm, samples, end, out, capacity, bytes, stats);
-}
-/* v1651: conventional multichannel coupling, explicit channel subsets.
- * Full-band channels are in normative coded order; LFE is never coupled.
- * Nonnegative band direction (no multichannel phase flag in A/52).
- * All actual mantissa and side-information bits are accounted for. */
-typedef struct {
-  unsigned sample_rate, bitrate, enhanced, blocks, acmod, lfe, mode, effort, mask;
-} cats_ac3_multi_coupling_config_v1651;
-typedef struct {
-  cats_ac3_encoder *base;
-  unsigned mode, effort, mask;
-  size_t coupled_frames, coupled_blocks, coupled_channel_blocks, candidates;
-  double spectral_sse;
-  size_t merged_blocks, reused_coord_blocks, coord_saved_bits;
-  size_t partial_coord_blocks, variable_band_blocks;
-} cats_ac3_multi_coupling_v1651;
-typedef struct {
-  cats_ac3_stats audio;
-  size_t coupled_frames, coupled_blocks, coupled_channel_blocks, candidates;
-  double spectral_sse;
-} cats_ac3_multi_coupling_stats_v1651;
-typedef struct {
-  cats_ac3__channel q[6][7]; /* 0=shared; 1..full, optional LFE */
-  unsigned a, z, end, mask, nb, step, initial[6], fresh[6], group, bands, coordspan;
-  unsigned partition, updates[6];
-  uint8_t edges[19], band_index[18];
-  uint8_t coord[6][5][18];
-  double gain[6][5][18];
-} cats_ac3__mc_candidate_v1651;
-static inline unsigned cats_ac3__mc_pop_v1651(unsigned m)
-{
-  unsigned n = 0;
-  for (; m; m >>= 1)n += m & 1u;
-  return n;
-}
-static inline int cats_ac3__mc_mask_v1651(unsigned full, unsigned m)
-{
-  return !m || (!(m >> full) && cats_ac3__mc_pop_v1651(m) >= 2);
-}
-static inline void cats_ac3__mc_prepare_ex_v1653(cats_ac3__mc_candidate_v1651 *v, const cats_ac3_encoder *s, unsigned mask, unsigned a, unsigned z, unsigned end, unsigned step, unsigned span, unsigned group, unsigned coordspan, unsigned partition, unsigned hold)
-{
-  memset(v, 0, sizeof(*v));
-  v->mask = mask;
-  v->a = a;
-  v->z = z;
-  v->end = end;
-  v->nb = s->nb;
-  v->step = step;
-  v->group = group;
-  v->coordspan = coordspan;
-  v->partition = partition;
-  v->bands = cats_ac3__cpl_layout_v1653(mask ? z - a : 0, group, &v->partition, v->edges, v->band_index);
-  for (unsigned b = 0; b < v->nb; b++)v->updates[b] = b % coordspan == 0 ? mask : 0;
-  unsigned full = s->cfg.channels - s->layout.lfe, ch = s->cfg.channels, start = mask ? 37 + 12 * a : end;
-  for (unsigned b = 0; b < v->nb; b++) {
-    cats_ac3__channel *q = v->q[b];
-    for (unsigned j = 0; j < ch; j++) {
-      unsigned len = j == full ? 7u : (mask & (1u << j)) ? start : end;
-      q[j + 1].end = len;
-      memcpy(q[j + 1].c, s->src[b][j], len * sizeof(double));
-    }
-    if (mask)q[0].end = end - start;
-  }
-  if (mask)for (unsigned b = 0; b < v->nb; b += coordspan) {
-      unsigned stop = (unsigned)cats_ac3__min((int)v->nb, (int)(b + coordspan));
-      for (unsigned band = 0; band < v->bands; band++) {
-        unsigned k0 = start + 12u * v->edges[band], k1 = start + 12u * v->edges[band + 1];
-        double cov[5][5] = {{0}}, u[5] = {0}, norm = 0;
-        /* Search a nonnegative rank-one direction from each active channel.
-         * Negative correlations cannot be signalled for non-stereo acmod. */
-        for (unsigned j = 0; j < full; j++)if (mask & (1u << j))for (unsigned h = 0; h < full; h++)if (mask & (1u << h))for (unsigned t = b; t < stop; t++)for (unsigned k = k0; k < k1; k++)cov[j][h] += s->src[t][j][k] * s->src[t][h][k];
-        double best = -1;
-        for (unsigned seed = 0; seed < full; seed++)if (mask & (1u << seed)) {
-            double x[5] = {0};
-            x[seed] = 1;
-            for (unsigned it = 0; it < 8; it++) {
-              double y[5] = {0}, n = 0;
-              for (unsigned j = 0; j < full; j++)if (mask & (1u << j)) {
-                  for (unsigned h = 0; h < full; h++)y[j] += cov[j][h] * x[h];
-                  y[j] = fmax(0, y[j]);
-                  n += y[j] * y[j];
-                }
-              if (n <= 0)break;
-              n = sqrt(n);
-              for (unsigned j = 0; j < full; j++)x[j] = y[j] / n;
-            }
-            double score = 0;
-            for (unsigned j = 0; j < full; j++)for (unsigned h = 0; h < full; h++)score += x[j] * cov[j][h] * x[h];
-            if (score > best) {
-              best = score;
-              memcpy(u, x, sizeof(u));
-            }
-          }
-        for (unsigned j = 0; j < full; j++)if (mask & (1u << j)) {
-            cats_ac3__cpl_coord_v1650(2 * u[j], &v->coord[b][j][band], &v->gain[b][j][band]);
-            u[j] = v->gain[b][j][band];
-            norm += u[j] * u[j];
-          }
-        for (unsigned t = b; t < stop; t++) {
-          for (unsigned j = 0; j < full; j++)if (mask & (1u << j)) {
-              v->coord[t][j][band] = v->coord[b][j][band];
-              v->gain[t][j][band] = v->gain[b][j][band];
-            }
-          for (unsigned k = k0; k < k1; k++) {
-            double x = 0;
-            for (unsigned j = 0; j < full; j++)if (mask & (1u << j))x += u[j] * s->src[t][j][k];
-            v->q[t][0].c[k - start] = norm > 0 ? x / norm : 0;
-          }
-        }
-      }
-    }
-  if (mask && hold)for (unsigned b = 1; b < v->nb; b++) {
-      unsigned u = cats_ac3__cpl_refresh_v1653(s, b, mask, 0, start, v->bands, v->edges, v->gain[b], v->gain[b - 1], NULL, NULL, hold);
-      v->updates[b] = u;
-      for (unsigned i = 0; i < v->bands; i++) {
-        double norm = 0;
-        for (unsigned j = 0; j < full; j++)if (mask & (1u << j)) {
-            if (!(u & (1u << j))) {
-              v->gain[b][j][i] = v->gain[b - 1][j][i];
-              v->coord[b][j][i] = v->coord[b - 1][j][i];
-            }
-            norm += v->gain[b][j][i] * v->gain[b][j][i];
-          }
-        for (unsigned k = start + 12u * v->edges[i]; k < start + 12u * v->edges[i + 1]; k++) {
-          double x = 0;
-          for (unsigned j = 0; j < full; j++)if (mask & (1u << j))x += v->gain[b][j][i] * s->src[b][j][k];
-          v->q[b][0].c[k - start] = norm > 0 ? x / norm : 0;
-        }
-      }
-    }
-  for (unsigned b = 0; b < v->nb; b += span) {
-    unsigned stop = (unsigned)cats_ac3__min((int)v->nb, (int)(b + span));
-    v->fresh[b] = 1;
-    for (unsigned j = !mask; j <= ch; j++) {
-      cats_ac3__channel env;
-      memset(&env, 0, sizeof(env));
-      unsigned len = v->q[b][j].end, st = j > full ? 1 : step;
-      for (unsigned t = b; t < stop; t++)for (unsigned k = 0; k < len; k++)env.c[k] = fmax(env.c[k], fabs(v->q[t][j].c[k]));
-      unsigned init = 0;
-      if (!j)init = cats_ac3__cpl_exps_v1650(&env, len, st);
-      else {
-        cats_ac3__exponents(&env, len, st);
-        cats_ac3__mask(&env, s->ri);
-      }
-      for (unsigned t = b; t < stop; t++) {
-        cats_ac3__channel *q = &v->q[t][j];
-        q->step = st;
-        q->groups = env.groups;
-        memcpy(q->exp, env.exp, sizeof(q->exp));
-        memcpy(q->mask, env.mask, sizeof(q->mask));
-        if (!j)v->initial[t] = init;
-      }
-    }
-  }
-}
-static inline void cats_ac3__mc_prepare_v1652(cats_ac3__mc_candidate_v1651 *v, const cats_ac3_encoder *s, unsigned mask, unsigned a, unsigned z, unsigned end, unsigned step, unsigned span, unsigned group, unsigned coordspan)
-{
-  cats_ac3__mc_prepare_ex_v1653(v, s, mask, a, z, end, step, span, group, coordspan, 0, 0);
-}
-static inline void cats_ac3__mc_allocate_v1651(cats_ac3__mc_candidate_v1651 *v, const cats_ac3_encoder *s, int snr)
-{
-  for (unsigned b = 0; b < v->nb; b++)for (unsigned j = !v->mask; j <= s->cfg.channels; j++) {
-      cats_ac3__channel *q = &v->q[b][j];
-      if (j) {
-        cats_ac3__allocation(q, snr);
-        continue;
-      }
-      cats_ac3__frame f;
-      memset(&f, 0, sizeof(f));
-      unsigned start = 37 + 12 * v->a, ri = s->ri;
-      f.ri = ri & 3u;
-      f.shift = ri >> 2;
-      f.sd = 19 >> f.shift;
-      f.fd = 83 >> f.shift;
-      f.sg = 1240;
-      f.db = 2816;
-      f.floor = -2048;
-      f.c[0].valid = 1;
-      f.c[0].start = start;
-      f.c[0].end = v->end;
-      f.c[0].snr = snr;
-      f.c[0].fg = 640;
-      memcpy(f.c[0].exp + start, q->exp, q->end);
-      (void)cats_ac3__dec_alloc(&f, 0);
-      memcpy(q->bap, f.c[0].bap + start, q->end);
-    }
-}
-static inline size_t cats_ac3__mc_write_v1651(cats_ac3__writer *w, cats_ac3__mc_candidate_v1651 *v, const cats_ac3_encoder *s, unsigned code, unsigned words, int snr)
-{
-  unsigned enh = s->enhanced, dep = enh == 2, coupled = v->mask != 0, full = s->cfg.channels - s->layout.lfe, ch = s->cfg.channels, lfe = s->layout.lfe, mode = s->layout.acmod;
-  if (!enh)cats_ac3__header(w, s->ri, code, mode, lfe);
-  else {
-    cats_ac3__put(w, 16, 0x0b77);
-    cats_ac3__put(w, 5, dep ? 8 : 0);
-    cats_ac3__put(w, 11, words - 1);
-    cats_ac3__put(w, 2, s->ri);
-    cats_ac3__put(w, 2, v->nb == 6 ? 3 : v->nb - 1);
-    cats_ac3__put(w, 3, mode);
-    cats_ac3__put(w, 1, lfe);
-    cats_ac3__put(w, 5, 16);
-    cats_ac3__put(w, 5, 31);
-    cats_ac3__put(w, 1, 0);
-    if (dep) {
-      cats_ac3__put(w, 1, 1);
-      cats_ac3__put(w, 16, 0x1a00);
-    }
-    cats_ac3__put(w, 2, 0);
-    if (!dep && v->nb != 6)cats_ac3__put(w, 1, s->stats.frames % (6 / v->nb) == 0);
-    cats_ac3__put(w, 1, 0);
-    if (v->nb == 6) {
-      cats_ac3__put(w, 1, 1);
-      cats_ac3__put(w, 1, 0);
-    }
-    cats_ac3__put(w, 2, 0);
-    cats_ac3__put(w, 8, 0x30);
-    cats_ac3__put(w, 1, coupled);
-    for (unsigned b = 1; b < v->nb; b++)cats_ac3__put(w, 1, 0);
-    for (unsigned b = 0; b < v->nb; b++)for (unsigned j = !coupled; j <= full; j++)cats_ac3__put(w, 2, v->fresh[b] ? cats_ac3__strategy(v->step) : 0);
-    if (lfe)for (unsigned b = 0; b < v->nb; b++)cats_ac3__put(w, 1, v->fresh[b]);
-    if (!dep) {
-      if (v->nb == 6) {
-        for (unsigned j = 0; j < full; j++)cats_ac3__put(w, 5, 31);
-      } else cats_ac3__put(w, 1, 0);
-    }
-    cats_ac3__put(w, 10, (unsigned)snr);
-    if (v->nb > 1)cats_ac3__put(w, 1, 0);
-  }
-  size_t nz = 0;
-  for (unsigned b = 0; b < v->nb; b++) {
-    cats_ac3__channel *q = v->q[b];
-    if (!enh)cats_ac3__put(w, full, 0);
-    cats_ac3__put(w, full, 0);
-    cats_ac3__put(w, 1, 0);
-    if (enh)cats_ac3__put(w, 1, 0);
-    if (!enh) {
-      cats_ac3__put(w, 1, b == 0);
-      if (!b)cats_ac3__put(w, 1, coupled);
-    }
-    if (coupled) {
-      if (!b) {
-        if (enh)cats_ac3__put(w, 1, 0);
-        for (unsigned j = 0; j < full; j++)cats_ac3__put(w, 1, (v->mask >> j) & 1u);
-        cats_ac3__put(w, 4, v->a);
-        cats_ac3__put(w, 4, v->z - 3);
-        if (enh)cats_ac3__put(w, 1, 1);
-        for (unsigned i = v->a + 1; i < v->z; i++)cats_ac3__put(w, 1, !(v->partition & (1u << (i - v->a))));
-      }
-      for (unsigned j = 0; j < full; j++)if (v->mask & (1u << j)) {
-          unsigned update = (v->updates[b] >> j) & 1u;
-          if (!enh || b)cats_ac3__put(w, 1, update);
-          if (update) {
-            cats_ac3__put(w, 2, 0);
-            for (unsigned i = 0; i < v->bands; i++)cats_ac3__put(w, 8, v->coord[b][j][i]);
-          }
-        }
-    }
-    if (!enh) {
-      for (unsigned j = !coupled; j <= full; j++)cats_ac3__put(w, 2, v->fresh[b] ? cats_ac3__strategy(v->step) : 0);
-      if (lfe)cats_ac3__put(w, 1, v->fresh[b]);
-    }
-    if (v->fresh[b]) {
-      for (unsigned j = 0; j < full; j++)if (!(v->mask & (1u << j)))cats_ac3__put(w, 6, (v->end - 73) / 3);
-      if (coupled)cats_ac3__cpl_write_exps_v1650(w, &q[0], v->initial[b]);
-      for (unsigned j = 1; j <= ch; j++)cats_ac3__write_exps(w, &q[j], j > full);
-    }
-    cats_ac3__put(w, 1, b == 0);
-    if (!b) {
-      cats_ac3__put(w, 2, 2);
-      cats_ac3__put(w, 2, 1);
-      cats_ac3__put(w, 2, 1);
-      cats_ac3__put(w, 2, 3);
-      cats_ac3__put(w, 3, 7);
-    }
-    if (!enh) {
-      cats_ac3__put(w, 1, b == 0);
-      if (!b) {
-        cats_ac3__put(w, 6, (unsigned)snr >> 4);
-        for (unsigned j = !coupled; j <= ch; j++) {
-          cats_ac3__put(w, 4, (unsigned)snr & 15);
-          cats_ac3__put(w, 3, 4);
-        }
-      }
-    }
-    if (enh && !dep)cats_ac3__put(w, 1, 0);
-    if (coupled) {
-      if (!enh || b)cats_ac3__put(w, 1, b == 0);
-      if (!b)cats_ac3__put(w, 6, 0);
-    }
-    if (!enh)cats_ac3__put(w, 2, 0);
-    if (w->p) {
-      /* Coupling mantissas follow the FIRST participating channel, not
-       * necessarily channel one. Groups must span all coded channels. */
-      cats_ac3__channel ordered[7];
-      unsigned n = 0, inserted = 0;
-      for (unsigned j = 1; j <= ch; j++) {
-        ordered[n++] = q[j];
-        if (!inserted && (v->mask & (1u << (j - 1)))) {
-          ordered[n++] = q[0];
-          inserted = 1;
-        }
-      }
-      nz += cats_ac3__mantissas(w, ordered, n);
-    } else cats_ac3__advance(w, cats_ac3__mantissa_bits(q + !coupled, ch + coupled));
-  }
-  return nz;
-}
-static inline double cats_ac3__mc_error_v1651(const cats_ac3__mc_candidate_v1651 *v, const cats_ac3_encoder *s)
-{
-  double err = 0;
-  unsigned full = s->cfg.channels - s->layout.lfe, start = v->mask ? 37 + 12 * v->a : v->end;
-  for (unsigned b = 0; b < v->nb; b++)for (unsigned j = 0; j < s->cfg.channels; j++) {
-      const cats_ac3__channel *q = &v->q[b][j + 1],*c = &v->q[b][0];
-      unsigned member = j < full && (v->mask & (1u << j));
-      for (unsigned k = 0; k < (j == full ? 7u : 256u); k++) {
-        double x = 0;
-        if (k < q->end)x = cats_ac3__recon(q->c[k], q->exp[k], q->bap[k]);
-        else if (member && k < v->end) {
-          unsigned i = k - start;
-          x = cats_ac3__recon(c->c[i], c->exp[i], c->bap[i]) * v->gain[b][j][v->band_index[i / 12]];
-        }
-        double d = x - s->src[b][j][k];
-        err += d * d;
-      }
-    }
-  return err;
-}
-static inline int cats_ac3_multi_coupling_init_v1651(cats_ac3_multi_coupling_v1651 *s, const cats_ac3_multi_coupling_config_v1651 *cfg)
-{
-  if (!s || !cfg || cfg->acmod < 3 || cfg->acmod > 7 || cfg->lfe > 1 || cfg->mode > 2 || cfg->effort > 1 || !cats_ac3__mc_mask_v1651(cats_ac3__full(cfg->acmod), cfg->mask))return -1;
-  cats_ac3_config c = {cfg->sample_rate, cats_ac3__full(cfg->acmod) + cfg->lfe, cfg->bitrate};
-  cats_ac3_layout l = {cfg->acmod, cfg->lfe, 31, 31, 0};
-  cats_ac3_encoder *base = NULL;
-  if (cats_ac3_encoder_create(&base, &c, &l, cfg->enhanced, 0, cfg->blocks, 0))return -1;
-  cats_ac3_multi_coupling_v1651 t;
-  memset(&t, 0, sizeof(t));
-  t.base = base;
-  t.mode = cfg->mode;
-  t.effort = cfg->effort;
-  t.mask = cfg->mask;
-  *s = t;
-  return 0;
-}
-static inline void cats_ac3_multi_coupling_destroy_v1651(cats_ac3_multi_coupling_v1651 *s)
-{
-  if (s) {
-    cats_ac3_encoder_destroy(s->base);
-    memset(s, 0, sizeof(*s));
-  }
-}
-static inline int cats_ac3_multi_coupling_set_v1651(cats_ac3_multi_coupling_v1651 *s, unsigned bitrate, unsigned mode, unsigned effort, unsigned mask)
-{
-  if (!s || !s->base || mode > 2 || effort > 1 || !cats_ac3__mc_mask_v1651(s->base->cfg.channels - s->base->layout.lfe, mask) || cats_ac3_encoder_set_bitrate(s->base, bitrate))return -1;
-  s->mode = mode;
-  s->effort = effort;
-  s->mask = mask;
-  return 0;
-}
-static inline int cats_ac3__mc_frame_input_v1768(cats_ac3_multi_coupling_v1651 *s, cats_ac3_encoder *base, const int16_t *pcm, const double *prec, size_t len, uint8_t *data, size_t capacity, size_t *bytes)
-{
-  size_t fs = base->frame_samples;
-  unsigned ch = base->cfg.channels, full = ch - base->layout.lfe;
-  if (len > fs || (len && !pcm && !prec) || base->input_samples > SIZE_MAX - len || base->stats.frames >= SIZE_MAX / 131072u)return -1;
-  if (prec)for (size_t i = 0; i < len * ch; i++)if (!(prec[i] >= -1.0 && prec[i] <= 1.0))return -1;
-  uint64_t clock = base->clock + (uint64_t)base->cfg.bitrate * 16 * base->nb;
-  unsigned words = (unsigned)(clock / base->cfg.sample_rate);
-  clock %= base->cfg.sample_rate;
-  size_t size = 2u * words;
-  if (size < 8 || size > 4096 || size > capacity)return -2;
-  unsigned code = 2 * base->bi + ((base->ri & 3u) == 1 && words > (uint64_t)base->cfg.bitrate * 16 * base->nb / base->cfg.sample_rate);
-  for (unsigned b = 0; b < base->nb; b++)for (unsigned j = 0; j < ch; j++) {
-      unsigned map = base->map[j];
-      double x[512];
-      for (unsigned n = 0; n < 512; n++) {
-        size_t t = b * 256u+n;
-        x[n] = t < 256 ? base->history[t * ch + map] / 32768.0 : t - 256 < len ? (prec ? prec[(t - 256) * ch + map] : pcm[(t - 256) * ch + map] / 32768.0) : 0;
-      }
-      for (unsigned k = 0; k < 256; k++) {
-        double sum = 0;
-        for (unsigned n = 0; n < 512; n++)sum += x[n] * base->kernel[k][n];
-        base->src[b][j][k] = sum;
-      }
-    }
-  cats_ac3__mc_candidate_v1651 *v = (cats_ac3__mc_candidate_v1651*)malloc(sizeof(*v)),*best = (cats_ac3__mc_candidate_v1651*)malloc(sizeof(*best));
-  if (!v || !best) {
-    free(v);
-    free(best);
-    return -2;
-  }
-  double besterr = HUGE_VAL;
-  int bestsnr = -1;
-  size_t bestbits = 0, trials = 0;
-  unsigned masks[12], nm = 0, all = (1u << full) -1;
-  if (s->mode != 2)masks[nm++] = 0;
-  if (s->mode) {
-    if (s->mask)masks[nm++] = s->mask;
-    else {
-      masks[nm++] = all;
-      for (unsigned j = 0; j < full; j++)for (unsigned h = j + 1; h < full; h++)masks[nm++] = (1u << j) | (1u << h);
-    }
-  }
-  for (unsigned mi = 0; mi < nm; mi++) {
-    unsigned m = masks[mi];
-    for (unsigned a = m ? 3 : 0; a <= (m ? 11u : 5u); a += m ? 4 : 1) {
-      for (unsigned z = m ? 15 : 0; z <= (m ? 18u : 0u); z += m ? 3 : 1) {
-        unsigned end = m ? 37 + 12 * z : 73 + 36 * a;
-        for (unsigned step = 4; step >= 2; step /= 2) {
-          if (step == 2 && !s->effort)continue;
-          for (unsigned span = base->nb;; span = 1) {
-            unsigned profiles = s->effort >= 2 && m && step == 4 && span == base->nb ? (s->effort == 3 ? 20 : 12) : 1;
-            for (unsigned profile = 0; profile < profiles; profile++) {
-              unsigned group, cs, partition, hold;
-              if (!cats_ac3__cpl_profile_v1653(base, a, m ? z : 0, m, 0, profile, &group, &cs, &partition, &hold))continue;
-              cats_ac3__mc_prepare_ex_v1653(v, base, m, a, z, end, step, span, group, cs, partition, hold);
-              trials++;
-              int lo = 0, hi = 1023, chosen = -1;
-              size_t bits = 0;
-              while (lo <= hi) {
-                int mid = (lo + hi) / 2;
-                cats_ac3__mc_allocate_v1651(v, base, mid);
-                cats_ac3__writer w = {NULL, 0, size * 8 - 18, 0};
-                cats_ac3__mc_write_v1651(&w, v, base, code, words, mid);
-                if (!w.bad) {
-                  chosen = mid;
-                  bits = w.bits;
-                  lo = mid + 1;
-                } else hi = mid - 1;
-              }
-              if (chosen >= 0) {
-                cats_ac3__mc_allocate_v1651(v, base, chosen);
-                double err = cats_ac3__mc_error_v1651(v, base);
-                if (err < besterr || (err == besterr && bits < bestbits)) {
-                  besterr = err;
-                  bestbits = bits;
-                  bestsnr = chosen;
-                  *best = *v;
-                }
-              }
-            }
-            if (span == 1 || !s->effort)break;
-          }
-        }
-      }
-    }
-  }
-  if (bestsnr < 0) {
-    free(v);
-    free(best);
-    return -4;
-  }
-  memset(data, 0, size);
-  cats_ac3__writer w = {data, 0, size * 8 - 18, 0};
-  size_t nz = cats_ac3__mc_write_v1651(&w, best, base, code, words, bestsnr);
-  if (w.bad || w.bits != bestbits) {
-    free(v);
-    free(best);
-    return -4;
-  }
-  if (base->enhanced)cats_ac3__ecrc(data, size);
-  else cats_ac3__crcs(data, size);
-  if (best->mask) {
-    unsigned channels = cats_ac3__mc_pop_v1651(best->mask);
-    s->coupled_frames++;
-    s->coupled_blocks += base->nb;
-    s->coupled_channel_blocks += base->nb * channels;
-    cats_ac3__cpl_diag_v1653(best->z - best->a, best->bands, base->nb, channels, 0, best->edges, best->updates, &s->merged_blocks, &s->reused_coord_blocks, &s->partial_coord_blocks, &s->variable_band_blocks, &s->coord_saved_bits);
-  }
-  s->spectral_sse += besterr;
-  s->candidates += trials;
-  memset(base->history, 0, sizeof(base->history));
-  if (len > fs - 256)for (size_t i = 0; i < (len - (fs - 256)) * ch; i++)base->history[i] = prec ? prec[(fs - 256) * ch + i] * 32768.0 : pcm[(fs - 256) * ch + i];
-  base->clock = clock;
-  base->input_samples += len;
-  base->stats.frames++;
-  base->stats.bytes += size;
-  base->stats.nonzero_coefficients += nz;
-  *bytes = size;
-  free(v);
-  free(best);
-  return 0;
-}
-static inline int cats_ac3__mc_frame_v1651(cats_ac3_multi_coupling_v1651 *s, cats_ac3_encoder *base, const int16_t *pcm, size_t len, uint8_t *data, size_t capacity, size_t *bytes)
-{
-  return cats_ac3__mc_frame_input_v1768(s, base, pcm, NULL, len, data, capacity, bytes);
-}
-static inline int cats_ac3_multi_coupling__push_input_v1768(cats_ac3_multi_coupling_v1651 *s, const int16_t *pcm, const double *prec, size_t samples, unsigned end, uint8_t *out, size_t capacity, size_t *bytes, cats_ac3_multi_coupling_stats_v1651 *stats)
-{
-  if (!s || !s->base || s->base->finished || !out || !bytes || end > 1 || samples % s->base->cfg.channels || (samples && !pcm && !prec))return -1;
-  size_t len = samples / s->base->cfg.channels, fs = s->base->frame_samples;
-  if ((!end && len != fs) || (end && (len >= fs || (!len && !s->base->input_samples))))return -1;
-  cats_ac3_multi_coupling_v1651 next = *s;
-  cats_ac3_encoder base = *s->base;
-  uint8_t staged[8192];
-  size_t n = 0, extra = 0;
-  int rc = cats_ac3__mc_frame_input_v1768(&next, &base, pcm, prec, len, staged, sizeof(staged), &n);
-  if (rc)return rc;
-  if (end && len > fs - 256) {
-    rc = cats_ac3__mc_frame_input_v1768(&next, &base, NULL, NULL, 0, staged + n, sizeof(staged) - n, &extra);
-    if (rc)return rc;
-  }
-  if (n + extra > capacity)return -2;
-  if (end) {
-    base.finished = 1;
-    base.stats.end_padding = base.stats.frames * fs - base.input_samples - 256;
-  }
-  *s->base = base;
-  *s = next;
-  memcpy(out, staged, n + extra);
-  *bytes = n + extra;
-  if (stats) {
-    cats_ac3_multi_coupling_stats_v1651 m = {base.stats, next.coupled_frames, next.coupled_blocks, next.coupled_channel_blocks, next.candidates, next.spectral_sse};
-    *stats = m;
-  }
-  return 0;
-}
-static inline int cats_ac3_multi_coupling_push_v1651(cats_ac3_multi_coupling_v1651 *s, const int16_t *pcm, size_t samples, unsigned end, uint8_t *out, size_t capacity, size_t *bytes, cats_ac3_multi_coupling_stats_v1651 *stats)
-{
-  return cats_ac3_multi_coupling__push_input_v1768(s, pcm, NULL, samples, end, out, capacity, bytes, stats);
-}
-/* v1768: finite normalized F64 input; same coupling state, overlap and drain. */
-static inline int cats_ac3_multi_coupling_push_f64_v1768(cats_ac3_multi_coupling_v1651 *s, const double *pcm, size_t samples, unsigned end, uint8_t *out, size_t capacity, size_t *bytes, cats_ac3_multi_coupling_stats_v1651 *stats)
-{
-  return cats_ac3_multi_coupling__push_input_v1768(s, NULL, pcm, samples, end, out, capacity, bytes, stats);
-}
-/* v1651: conventional coupling in BOTH 7.1 substreams. Retain the v1649
- * 5.1-compatible downmix and explicit side-replacement/rear-addition map. */
-typedef struct {
-  unsigned sample_rate, core_bitrate, dependent_bitrate, blocks, mode, effort, core_mask, dependent_mask, max_au_bytes;
-} cats_eac3_surround_coupling_config_v1651;
-typedef struct {
-  cats_ac3_multi_coupling_v1651 core, dependent;
-  unsigned max_au_bytes;
-} cats_eac3_surround_coupling_v1651;
-static inline void cats_eac3_surround_coupling_destroy_v1651(cats_eac3_surround_coupling_v1651 *s)
-{
-  if (s) {
-    cats_ac3_multi_coupling_destroy_v1651(&s->core);
-    cats_ac3_multi_coupling_destroy_v1651(&s->dependent);
-    memset(s, 0, sizeof(*s));
-  }
-}
-static inline int cats_eac3_surround_coupling_init_v1651(cats_eac3_surround_coupling_v1651 *out, const cats_eac3_surround_coupling_config_v1651 *c)
-{
-  if (!out || !c || c->max_au_bytes > 8192u || (uint64_t)c->core_bitrate + c->dependent_bitrate > 6144000u)return -1;
-  cats_eac3_surround_coupling_v1651 s;
-  memset(&s, 0, sizeof(s));
-  cats_ac3_multi_coupling_config_v1651 a = {c->sample_rate, c->core_bitrate, 1, c->blocks, 7, 1, c->mode, c->effort, c->core_mask}, b = {c->sample_rate, c->dependent_bitrate, 1, c->blocks, 6, 0, c->mode, c->effort, c->dependent_mask};
-  if (cats_ac3_multi_coupling_init_v1651(&s.core, &a) || cats_ac3_multi_coupling_init_v1651(&s.dependent, &b)) {
-    cats_eac3_surround_coupling_destroy_v1651(&s);
-    return -1;
-  }
-  s.dependent.base->enhanced = 2;
-  s.max_au_bytes = c->max_au_bytes;
-  *out = s;
-  return 0;
-}
-static inline int cats_eac3_surround_coupling_set_v1651(cats_eac3_surround_coupling_v1651 *s, unsigned core, unsigned dep, unsigned mode, unsigned effort, unsigned core_mask, unsigned dep_mask, unsigned cap)
-{
-  if (!s || !s->core.base || !s->dependent.base || cap > 8192u || (uint64_t)core + dep > 6144000u)return -1;
-  cats_eac3_surround_coupling_v1651 next = *s;
-  cats_ac3_encoder a = *s->core.base, b = *s->dependent.base;
-  next.core.base = &a;
-  next.dependent.base = &b;
-  if (cats_ac3_multi_coupling_set_v1651(&next.core, core, mode, effort, core_mask) || cats_ac3_multi_coupling_set_v1651(&next.dependent, dep, mode, effort, dep_mask))return -1;
-  *s->core.base = a;
-  *s->dependent.base = b;
-  next.core.base = s->core.base;
-  next.dependent.base = s->dependent.base;
-  next.max_au_bytes = cap;
-  *s = next;
-  return 0;
-}
-static inline int cats_eac3_surround_coupling_push_v1651(cats_eac3_surround_coupling_v1651 *s, const int16_t *pcm, size_t samples, unsigned end, uint8_t *out, size_t capacity, cats_eac3_surround_packet_v1649 *meta)
-{
-  if (!s || !s->core.base || !s->dependent.base || s->core.base->finished || s->dependent.base->finished || !out || !meta || end > 1)return -1;
-  cats_eac3_surround_coupling_v1651 next = *s;
-  cats_ac3_encoder a = *s->core.base, b = *s->dependent.base;
-  size_t fs = a.frame_samples;
-  if (samples % 8u || (samples && !pcm) || (!end && samples != fs * 8u) || (end && (samples >= fs * 8u || (!samples && !a.input_samples))))return -1;
-  size_t len = samples / 8u;
-  unsigned count = 1u+(end && len > fs - 256u);
-  int16_t core[1536 * 6], dep[1536 * 4];
-  uint8_t staged[CATS_EAC3_SURROUND_MAX_OUTPUT_V1649];
-  cats_eac3_surround_packet_v1649 m;
-  memset(&m, 0, sizeof(m));
-  for (size_t i = 0; i < len; i++) {
-    const int16_t *x = pcm + i * 8u;
-    int16_t *y = core + i * 6u,*z = dep + i * 4u;
-    memcpy(y, x, 4 * sizeof(int16_t));
-    y[4] = cats_eac3__mix_v1649(x[6], x[4]);
-    y[5] = cats_eac3__mix_v1649(x[7], x[5]);
-    z[0] = x[6];
-    z[1] = x[7];
-    z[2] = x[4];
-    z[3] = x[5];
-  }
-  for (unsigned i = 0; i < count; i++) {
-    size_t n = 0, k = 0, ca = (size_t)((a.clock + (uint64_t)a.cfg.bitrate * 16u * a.nb) / a.cfg.sample_rate) * 2u, cb = (size_t)((b.clock + (uint64_t)b.cfg.bitrate * 16u * b.nb) / b.cfg.sample_rate) * 2u;
-    if (s->max_au_bytes && ca + cb > s->max_au_bytes)return -4;
-    int rc = cats_ac3__mc_frame_v1651(&next.core, &a, i ? NULL : core, i ? 0 : len, staged + m.bytes, 4096, &n);
-    if (rc)return rc;
-    rc = cats_ac3__mc_frame_v1651(&next.dependent, &b, i ? NULL : dep, i ? 0 : len, staged + m.bytes + n, 4096, &k);
-    if (rc)return rc;
-    if (n != ca || k != cb)return -4;
-    m.core_bytes[i] = n;
-    m.dependent_bytes[i] = k;
-    m.bytes += n + k;
-  }
-  if (m.bytes > capacity)return -2;
-  if (end) {
-    a.finished = b.finished = 1;
-    a.stats.end_padding = b.stats.end_padding = a.stats.frames * fs - a.input_samples - 256u;
-  }
-  m.count = count;
-  m.final_packet = end;
-  m.source_frames = a.input_samples;
-  m.access_units = a.stats.frames;
-  m.priming_samples = 256;
-  m.end_padding = a.stats.end_padding;
-  *s->core.base = a;
-  *s->dependent.base = b;
-  *s = next;
-  memcpy(out, staged, m.bytes);
-  *meta = m;
-  return 0;
-}
-/* v1768: conventional coupling in both 7.1 substreams, no PCM16 downmix. */
-static inline int cats_eac3_surround_coupling_push_f64_v1768(cats_eac3_surround_coupling_v1651 *s, const double *pcm, size_t samples, unsigned end, uint8_t *out, size_t capacity, cats_eac3_surround_packet_v1649 *meta)
-{
-  if (!s || !s->core.base || !s->dependent.base || s->core.base->finished || s->dependent.base->finished || !out || !meta || end > 1)return -1;
-  cats_eac3_surround_coupling_v1651 next = *s;
-  cats_ac3_encoder a = *s->core.base, b = *s->dependent.base;
-  size_t fs = a.frame_samples;
-  if (samples % 8u || (samples && !pcm) || (!end && samples != fs * 8u) || (end && (samples >= fs * 8u || (!samples && !a.input_samples))))return -1;
-  for (size_t i = 0; i < samples; i++)if (!(pcm[i] >= -1.0 && pcm[i] <= 1.0))return -1;
-  size_t len = samples / 8u;
-  unsigned count = 1u+(end && len > fs - 256u);
-  double core[1536 * 6], dep[1536 * 4];
-  uint8_t staged[CATS_EAC3_SURROUND_MAX_OUTPUT_V1649];
-  cats_eac3_surround_packet_v1649 m;
-  memset(&m, 0, sizeof(m));
-  for (size_t i = 0; i < len; i++) {
-    const double *x = pcm + i * 8u;
-    double *y = core + i * 6u,*z = dep + i * 4u;
-    memcpy(y, x, 4 * sizeof(double));
-    y[4] = fmax(-1.0, fmin(1.0, (x[6] + x[4]) * (23170.0 / 32768.0)));
-    y[5] = fmax(-1.0, fmin(1.0, (x[7] + x[5]) * (23170.0 / 32768.0)));
-    z[0] = x[6];
-    z[1] = x[7];
-    z[2] = x[4];
-    z[3] = x[5];
-  }
-  for (unsigned i = 0; i < count; i++) {
-    size_t n = 0, k = 0, ca = (size_t)((a.clock + (uint64_t)a.cfg.bitrate * 16u * a.nb) / a.cfg.sample_rate) * 2u, cb = (size_t)((b.clock + (uint64_t)b.cfg.bitrate * 16u * b.nb) / b.cfg.sample_rate) * 2u;
-    if (s->max_au_bytes && ca + cb > s->max_au_bytes)return -4;
-    int rc = cats_ac3__mc_frame_input_v1768(&next.core, &a, NULL, i ? NULL : core, i ? 0 : len, staged + m.bytes, 4096, &n);
-    if (rc)return rc;
-    rc = cats_ac3__mc_frame_input_v1768(&next.dependent, &b, NULL, i ? NULL : dep, i ? 0 : len, staged + m.bytes + n, 4096, &k);
-    if (rc)return rc;
-    if (n != ca || k != cb)return -4;
-    m.core_bytes[i] = n;
-    m.dependent_bytes[i] = k;
-    m.bytes += n + k;
-  }
-  if (m.bytes > capacity)return -2;
-  if (end) {
-    a.finished = b.finished = 1;
-    a.stats.end_padding = b.stats.end_padding = a.stats.frames * fs - a.input_samples - 256u;
-  }
-  m.count = count;
-  m.final_packet = end;
-  m.source_frames = a.input_samples;
-  m.access_units = a.stats.frames;
-  m.priming_samples = 256;
-  m.end_padding = a.stats.end_padding;
-  *s->core.base = a;
-  *s->dependent.base = b;
-  *s = next;
-  memcpy(out, staged, m.bytes);
-  *meta = m;
-  return 0;
-}
-/* v1652 controls: effort 0/1 retain their exact legacy candidate banks;
- * effort 2 also searches merged bands and block-pair/whole-frame reuse.
- * Existing state types and push/destroy APIs are shared. Recompile users
- * of the header; diagnostic fields have been appended to state structs. */
-static inline int cats_ac3_coupling_init_v1652(cats_ac3_coupling_v1650 *s, const cats_ac3_coupling_config_v1650 *cfg)
-{
-  if (!cfg || cfg->effort > 2)return -1;
-  cats_ac3_coupling_config_v1650 c = *cfg;
-  c.effort = c.effort == 2 ? 1 : c.effort;
-  int rc = cats_ac3_coupling_init_v1650(s, &c);
-  if (!rc)s->effort = cfg->effort;
-  return rc;
-}
-static inline int cats_ac3_coupling_set_v1652(cats_ac3_coupling_v1650 *s, unsigned bitrate, unsigned mode, unsigned effort)
-{
-  if (effort > 2)return -1;
-  int rc = cats_ac3_coupling_set_v1650(s, bitrate, mode, effort == 2 ? 1 : effort);
-  if (!rc)s->effort = effort;
-  return rc;
-}
-static inline int cats_ac3_multi_coupling_init_v1652(cats_ac3_multi_coupling_v1651 *s, const cats_ac3_multi_coupling_config_v1651 *cfg)
-{
-  if (!cfg || cfg->effort > 2)return -1;
-  cats_ac3_multi_coupling_config_v1651 c = *cfg;
-  c.effort = c.effort == 2 ? 1 : c.effort;
-  int rc = cats_ac3_multi_coupling_init_v1651(s, &c);
-  if (!rc)s->effort = cfg->effort;
-  return rc;
-}
-static inline int cats_ac3_multi_coupling_set_v1652(cats_ac3_multi_coupling_v1651 *s, unsigned bitrate, unsigned mode, unsigned effort, unsigned mask)
-{
-  if (effort > 2)return -1;
-  int rc = cats_ac3_multi_coupling_set_v1651(s, bitrate, mode, effort == 2 ? 1 : effort, mask);
-  if (!rc)s->effort = effort;
-  return rc;
-}
-static inline int cats_eac3_surround_coupling_init_v1652(cats_eac3_surround_coupling_v1651 *s, const cats_eac3_surround_coupling_config_v1651 *cfg)
-{
-  if (!cfg || cfg->effort > 2)return -1;
-  cats_eac3_surround_coupling_config_v1651 c = *cfg;
-  c.effort = c.effort == 2 ? 1 : c.effort;
-  int rc = cats_eac3_surround_coupling_init_v1651(s, &c);
-  if (!rc)s->core.effort = s->dependent.effort = cfg->effort;
-  return rc;
-}
-static inline int cats_eac3_surround_coupling_set_v1652(cats_eac3_surround_coupling_v1651 *s, unsigned core, unsigned dep, unsigned mode, unsigned effort, unsigned core_mask, unsigned dep_mask, unsigned cap)
-{
-  if (effort > 2)return -1;
-  int rc = cats_eac3_surround_coupling_set_v1651(s, core, dep, mode, effort == 2 ? 1 : effort, core_mask, dep_mask, cap);
-  if (!rc)s->core.effort = s->dependent.effort = effort;
-  return rc;
-}
-/* v1653 effort 3 adds adaptive partitions and per-channel updates. */
-static inline int cats_ac3_coupling_init_v1653(cats_ac3_coupling_v1650 *s, const cats_ac3_coupling_config_v1650 *cfg)
-{
-  if (!cfg || cfg->effort > 3)return -1;
-  cats_ac3_coupling_config_v1650 c = *cfg;
-  c.effort = c.effort >= 2 ? 1 : c.effort;
-  int rc = cats_ac3_coupling_init_v1650(s, &c);
-  if (!rc)s->effort = cfg->effort;
-  return rc;
-}
-static inline int cats_ac3_coupling_set_v1653(cats_ac3_coupling_v1650 *s, unsigned bitrate, unsigned mode, unsigned effort)
-{
-  if (effort > 3)return -1;
-  int rc = cats_ac3_coupling_set_v1650(s, bitrate, mode, effort >= 2 ? 1 : effort);
-  if (!rc)s->effort = effort;
-  return rc;
-}
-static inline int cats_ac3_multi_coupling_init_v1653(cats_ac3_multi_coupling_v1651 *s, const cats_ac3_multi_coupling_config_v1651 *cfg)
-{
-  if (!cfg || cfg->effort > 3)return -1;
-  cats_ac3_multi_coupling_config_v1651 c = *cfg;
-  c.effort = c.effort >= 2 ? 1 : c.effort;
-  int rc = cats_ac3_multi_coupling_init_v1651(s, &c);
-  if (!rc)s->effort = cfg->effort;
-  return rc;
-}
-static inline int cats_ac3_multi_coupling_set_v1653(cats_ac3_multi_coupling_v1651 *s, unsigned bitrate, unsigned mode, unsigned effort, unsigned mask)
-{
-  if (effort > 3)return -1;
-  int rc = cats_ac3_multi_coupling_set_v1651(s, bitrate, mode, effort >= 2 ? 1 : effort, mask);
-  if (!rc)s->effort = effort;
-  return rc;
-}
-static inline int cats_eac3_surround_coupling_init_v1653(cats_eac3_surround_coupling_v1651 *s, const cats_eac3_surround_coupling_config_v1651 *cfg)
-{
-  if (!cfg || cfg->effort > 3)return -1;
-  cats_eac3_surround_coupling_config_v1651 c = *cfg;
-  c.effort = c.effort >= 2 ? 1 : c.effort;
-  int rc = cats_eac3_surround_coupling_init_v1651(s, &c);
-  if (!rc)s->core.effort = s->dependent.effort = cfg->effort;
-  return rc;
-}
-static inline int cats_eac3_surround_coupling_set_v1653(cats_eac3_surround_coupling_v1651 *s, unsigned core, unsigned dep, unsigned mode, unsigned effort, unsigned core_mask, unsigned dep_mask, unsigned cap)
-{
-  if (effort > 3)return -1;
-  int rc = cats_eac3_surround_coupling_set_v1651(s, core, dep, mode, effort >= 2 ? 1 : effort, core_mask, dep_mask, cap);
-  if (!rc)s->core.effort = s->dependent.effort = effort;
-  return rc;
-}
+
+
 #ifdef __cplusplus
 }
 #endif
@@ -5184,6 +3002,22 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 #define CATS_AC3_API_V1
 
 /* Dolby Digital (AC-3) encode only. opt->bitrate in bit/s, default 192000. */
+/* ---- full-precision input for the lossy encoders (identical in each header; defined once) ---- */
+#ifndef CATS_COMMON_F64_V1
+#define CATS_COMMON_F64_V1
+/* Samples above 16 bits as doubles with `full` as full scale (malloc). */
+static inline double *cats__audio_f64(const cats_audio *a, double full)
+{
+  size_t i, n = a->frames * a->channels;
+  double *o = (double *)malloc(n * sizeof *o + 8), scale = full / (double)(1u << (a->bits - 1));
+  if (o) {
+    for (i = 0; i < n; i++) {
+      o[i] = a->pcm[i] * scale;
+    }
+  }
+  return o;
+}
+#endif /* CATS_COMMON_F64_V1 */
 static inline int cats_ac3__audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n, int enhanced)
 {
   cats_ac3_config c;
@@ -5196,6 +3030,15 @@ static inline int cats_ac3__audio_encode(const cats_audio *in, const cats_option
   c.sample_rate = in->sample_rate;
   c.channels = in->channels;
   c.bitrate = (unsigned)(opt && opt->bitrate > 0 ? opt->bitrate : 192000);
+  if (in->bits > 16) {
+    double *f64 = cats__audio_f64(in, 1.0);
+    if (!f64) {
+      return CATS_ERR_NOMEM;
+    }
+    rc = cats_ac3__encode(f64, 1, in->frames * in->channels, &c, enhanced, out, out_n, &st);
+    free(f64);
+    return rc ? CATS_ERR_ENCODE : CATS_OK;
+  }
   s16 = cats__audio_s16(in);
   if (!s16) {
     return CATS_ERR_NOMEM;

@@ -185,26 +185,58 @@ static inline void cats_j2k__mq_finish(cats_j2k__mq*m)
   } else m->b.bad = 1;
 }
 /* Each cell has significance (bit0), sign (bit1), visited (bit2), refined
- * (bit3). A padded one-cell border is insignificant. */
-static inline unsigned cats_j2k__ctx(const uint8_t *s, unsigned stride, unsigned orient)
+ * (bit3). A padded one-cell border is insignificant. A second plane, CATS_J2K__CELLS
+ * bytes further on, caches which neighbours are significant (W E N S NW NE SW SE from bit0):
+ * it changes once per coefficient but is read several times per bit plane. */
+#define CATS_J2K__CELLS (66 * 66)
+static const uint8_t cats_j2k__ctx_table[3][256] = { /* LL/LH, HL, HH */
+  {
+    0, 5, 5, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8, 1, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8,
+    1, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8, 2, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8,
+    1, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8, 2, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8,
+    2, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8, 2, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8,
+    1, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8, 2, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8,
+    2, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8, 2, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8,
+    2, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8, 2, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8,
+    2, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8, 2, 6, 6, 8, 3, 7, 7, 8, 3, 7, 7, 8, 4, 7, 7, 8,
+  },
+  {
+    0, 3, 3, 4, 5, 7, 7, 7, 5, 7, 7, 7, 8, 8, 8, 8, 1, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8,
+    1, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8, 2, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8,
+    1, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8, 2, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8,
+    2, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8, 2, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8,
+    1, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8, 2, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8,
+    2, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8, 2, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8,
+    2, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8, 2, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8,
+    2, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8, 2, 3, 3, 4, 6, 7, 7, 7, 6, 7, 7, 7, 8, 8, 8, 8,
+  },
+  {
+    0, 1, 1, 2, 1, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 2, 3, 4, 4, 5, 4, 5, 5, 5, 4, 5, 5, 5, 5, 5, 5, 5,
+    3, 4, 4, 5, 4, 5, 5, 5, 4, 5, 5, 5, 5, 5, 5, 5, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    3, 4, 4, 5, 4, 5, 5, 5, 4, 5, 5, 5, 5, 5, 5, 5, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    3, 4, 4, 5, 4, 5, 5, 5, 4, 5, 5, 5, 5, 5, 5, 5, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+  },
+};
+static inline unsigned cats_j2k__ctx(const uint8_t *s, unsigned orient)
 {
-  unsigned h = (s[-1] & 1) + (s[1] & 1), v = (s[-(int)stride] & 1) + (s[stride] & 1);
-  unsigned d = (s[-(int)stride - 1] & 1) + (s[-(int)stride + 1] & 1) + (s[stride - 1] & 1) + (s[stride + 1] & 1);
-  if (orient == 3) {
-    unsigned hv = h + v;
-    if (d >= 3)return 8;
-    if (d == 2)return hv ? 7 : 6;
-    if (d == 1)return hv >= 2 ? 5 : hv ? 4 : 3;
-    return hv >= 2 ? 2 : hv;
-  }
-  if (orient == 1) {
-    unsigned t = h;
-    h = v;
-    v = t;
-  }
-  if (h == 2)return 8;
-  if (h == 1)return v ? 7 : d ? 6 : 5;
-  return v == 2 ? 4 : v == 1 ? 3 : d >= 2 ? 2 : d;
+  return cats_j2k__ctx_table[orient == 3 ? 2 : orient == 1][s[CATS_J2K__CELLS]];
+}
+static inline void cats_j2k__significant(uint8_t *s, unsigned stride, unsigned negative)
+{
+  uint8_t *n = s + CATS_J2K__CELLS, *up = n - stride, *down = n + stride;
+  *s |= (uint8_t)(1 + 2 * negative);
+  n[1] |= 1;
+  n[-1] |= 2;
+  down[0] |= 4;
+  up[0] |= 8;
+  down[1] |= 16;
+  down[-1] |= 32;
+  up[1] |= 64;
+  up[-1] |= 128;
 }
 static inline int cats_j2k__sgn(unsigned s)
 {
@@ -225,7 +257,7 @@ static inline void cats_j2k__sign(cats_j2k__mq*m, uint8_t*s, unsigned stride, in
   }
   ctx = h ? 12 + v : 9 + (v != 0);
   cats_j2k__mq_bit(m, ctx, (val < 0)^flip);
-  *s |= 1 + (val < 0) * 2;
+  cats_j2k__significant(s, stride, val < 0);
 }
 static inline unsigned cats_j2k__mag(int32_t x)
 {
@@ -236,7 +268,7 @@ static inline unsigned cats_j2k__mag(int32_t x)
 static inline void cats_j2k__sig(cats_j2k__mq*m, uint8_t*s, unsigned st, unsigned o, int32_t val, unsigned mask)
 {
   unsigned bit = (cats_j2k__mag(val)&mask) != 0;
-  cats_j2k__mq_bit(m, cats_j2k__ctx(s, st, o), bit);
+  cats_j2k__mq_bit(m, cats_j2k__ctx(s, o), bit);
   if (bit)cats_j2k__sign(m, s, st, val);
 }
 typedef struct {
@@ -245,7 +277,7 @@ typedef struct {
 } cats_j2k__block;
 static inline int cats_j2k__block_encode(cats_j2k__block*b, const int32_t*p, unsigned pitch, unsigned w, unsigned h, unsigned orient, unsigned discard)
 {
-  uint8_t state[66 * 66] = {0};
+  uint8_t state[2 * CATS_J2K__CELLS] = {0};
   unsigned st = w + 2, maximum = 0;
   for (unsigned y = 0; y < h; y++)for (unsigned x = 0; x < w; x++) {
       unsigned v = cats_j2k__mag(p[(size_t)y * pitch + x]);
@@ -266,7 +298,7 @@ static inline int cats_j2k__block_encode(cats_j2k__block*b, const int32_t*p, uns
       /* significance propagation, stripe scan */
       for (unsigned y0 = 0; y0 < h; y0 += 4)for (unsigned x = 0; x < w; x++)for (unsigned y = y0; y < h && y < y0 + 4; y++) {
             uint8_t*s = state + (y + 1) * st + x + 1;
-            if (!(*s & 1) && cats_j2k__ctx(s, st, orient)) {
+            if (!(*s & 1) && cats_j2k__ctx(s, orient)) {
               cats_j2k__sig(&m, s, st, orient, p[(size_t)y * pitch + x], mask);
               *s |= 4;
             }
@@ -275,7 +307,7 @@ static inline int cats_j2k__block_encode(cats_j2k__block*b, const int32_t*p, uns
       for (unsigned y0 = 0; y0 < h; y0 += 4)for (unsigned x = 0; x < w; x++)for (unsigned y = y0; y < h && y < y0 + 4; y++) {
             uint8_t*s = state + (y + 1) * st + x + 1;
             if ((*s & 5) == 1) {
-              unsigned cx = (*s & 8) ? 16 : 14 + (cats_j2k__ctx(s, st, orient) != 0);
+              unsigned cx = (*s & 8) ? 16 : 14 + (cats_j2k__ctx(s, orient) != 0);
               cats_j2k__mq_bit(&m, cx, (cats_j2k__mag(p[(size_t)y * pitch + x])&mask) != 0);
               *s |= 8;
             }
@@ -287,7 +319,7 @@ static inline int cats_j2k__block_encode(cats_j2k__block*b, const int32_t*p, uns
         int run = y0 + 4 <= h;
         if (run)for (unsigned k = 0; k < 4; k++) {
             uint8_t*s = state + (y0 + k + 1) * st + x + 1;
-            if ((*s & 5) || cats_j2k__ctx(s, st, orient)) {
+            if ((*s & 5) || cats_j2k__ctx(s, orient)) {
               run = 0;
               break;
             }
@@ -909,31 +941,7 @@ static inline int cats_j2k_encode_jp2(const uint16_t*src, size_t samples, const 
   if (stats) * stats = st;
   return 0;
 }
-/* Choose the smallest global bit-plane cutoff that fits the complete file.
- * Returns -3 if even cutoff 16 cannot fit. No output/stat mutation on failure.
- * This is a bounded quality search, not a target-size optimal PCRD allocator. */
-static inline int cats_j2k_encode_budget(const uint16_t*src, size_t samples, const cats_j2k_config*c, int jp2, size_t budget, uint8_t**output, size_t*bytes, unsigned*discard, cats_j2k_stats*stats)
-{
-  if (!cats_j2k_image_samples(c) || samples != cats_j2k_image_samples(c) || !src || !output || !bytes || !budget || (jp2 != 0 && jp2 != 1))return -1;
-  cats_j2k_config q = *c;
-  for (unsigned d = q.discard; d <= 16; d++) {
-    uint8_t*p = NULL;
-    size_t n = 0;
-    cats_j2k_stats st;
-    q.discard = d;
-    int rc = jp2 ? cats_j2k_encode_jp2(src, samples, &q, &p, &n, &st) : cats_j2k_encode(src, samples, &q, &p, &n, &st);
-    if (rc)return rc;
-    if (n <= budget) {
-      *output = p;
-      *bytes = n;
-      if (discard) * discard = d;
-      if (stats) * stats = st;
-      return 0;
-    }
-    free(p);
-  }
-  return -3;
-}
+
 #ifdef __cplusplus
 }
 #endif
@@ -1005,7 +1013,7 @@ static inline int32_t cats_j2k__read_sign(cats_j2k__mq_reader *m, uint8_t *s,
   }
   unsigned context = h ? (unsigned)(12 + v) : 9u + (v != 0);
   unsigned sign = cats_j2k__mq_read(m, context) ^ flip;
-  *s |= (uint8_t)(1 + 2 * sign);
+  cats_j2k__significant(s, stride, sign);
   return sign ? -bit : bit;
 }
 
@@ -1014,7 +1022,7 @@ static inline int cats_j2k__block_decode(const uint8_t *p, size_t bytes, unsigne
                                          int32_t *out, uint8_t *precision, unsigned pitch,
                                          unsigned width, unsigned height)
 {
-  uint8_t state[66 * 66] = {0};
+  uint8_t state[2 * CATS_J2K__CELLS] = {0};
   unsigned stride = width + 2;
   if (!bytes || !planes || planes > 25 || !passes || passes > 3 * planes - 2 ||
       width > 64 || height > 64) return -1;
@@ -1041,7 +1049,7 @@ static inline int cats_j2k__block_decode(const uint8_t *p, size_t bytes, unsigne
           unsigned run = 1;
           for (unsigned row = stripe; row < end; row++) {
             const uint8_t *s = state + (row + 1) * stride + x + 1;
-            if ((*s & 5) || cats_j2k__ctx(s, stride, orient)) { run = 0; break; }
+            if ((*s & 5) || cats_j2k__ctx(s, orient)) { run = 0; break; }
           }
           if (run) {
             if (!cats_j2k__mq_read(&m, 17)) continue;
@@ -1058,7 +1066,7 @@ static inline int cats_j2k__block_decode(const uint8_t *p, size_t bytes, unsigne
           uint8_t *s = state + (y + 1) * stride + x + 1;
           size_t index = (size_t)y * pitch + x;
           int32_t *v = out + index;
-          unsigned context = cats_j2k__ctx(s, stride, orient);
+          unsigned context = cats_j2k__ctx(s, orient);
           if (kind == 2) {
             if ((*s & 5) == 1) {
               unsigned refine = (*s & 8) ? 16 : 14 + (context != 0);

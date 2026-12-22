@@ -47,7 +47,8 @@
  *	int cats_dsd_audio_decode_ex(src, n, pcm_rate, gain, &au);
  *	int cats_dsd_audio_encode_ex(in, &params, &out, &out_n); // DSF/DFF, DSD64..DSD1024
  *	int cats_dsd_dff_audio_encode(in, opt, &out, &out_n);    // DSDIFF output
- *	cats_dsd_dop_pack(...)                                   // DSD over PCM (DoP) words
+ *	cats_dsd_stream_open / _read / _seek / _close            // DSF/DFF file -> 24-bit PCM piece by piece
+ *	cats_dsd_dop_read(...), cats_dsd_dop_pack(...)           // DSD over PCM (DoP) words
  *	cats_dsd_decimator / cats_dsd_modulator                  // streaming, no container
  * Note: lossy conversion (PCM <-> 1-bit); opt->quality is unused, opt->bitrate selects the
  * DSD multiple when it is 1, 2, 4, 8 (DSD64, DSD128, DSD256, DSD512).
@@ -524,6 +525,53 @@ static inline void cats_dsd__hb_design(cats_dsd_hb *h, double rate, double fpass
   }
 }
 
+/* acc[i] += sum over j = 0..M of h[j] * (p[i - j] + p[i + 1 + j]) for i < n, with p unaliased to acc.
+ * Several outputs run side by side; each one is summed in the same order whatever the vector width is. */
+#if defined(__GNUC__) || defined(__clang__)
+typedef double cats_dsd_v4 __attribute__((vector_size(32), aligned(8), may_alias));
+#define CATS_DSD_SYM_BODY \
+  for (; i + 8 <= n; i += 8) { \
+    cats_dsd_v4 a = *(const cats_dsd_v4 *)(acc + i), b = *(const cats_dsd_v4 *)(acc + i + 4); \
+    for (j = 0; j <= M; j++) { \
+      const double *l = p + i - j, *r = p + i + 1 + j; \
+      a += h[j] * (*(const cats_dsd_v4 *)l + *(const cats_dsd_v4 *)r); \
+      b += h[j] * (*(const cats_dsd_v4 *)(l + 4) + *(const cats_dsd_v4 *)(r + 4)); \
+    } \
+    *(cats_dsd_v4 *)(acc + i) = a; \
+    *(cats_dsd_v4 *)(acc + i + 4) = b; \
+  }
+#if defined(__x86_64__) && !defined(__AVX__)
+__attribute__((target("avx")))
+static size_t cats_dsd__sym_avx(const double *h, int M, const double *p, size_t n, double *acc)
+{
+  size_t i = 0;
+  int j;
+  CATS_DSD_SYM_BODY
+  return i;
+}
+#endif
+#endif
+static inline void cats_dsd__sym(const double *h, int M, const double *p, size_t n, double *acc)
+{
+  size_t i = 0;
+  int j;
+#if defined(__GNUC__) || defined(__clang__)
+#if defined(__x86_64__) && !defined(__AVX__)
+  if (__builtin_cpu_supports("avx")) {
+    i = cats_dsd__sym_avx(h, M, p, n, acc);
+  }
+#endif
+  CATS_DSD_SYM_BODY
+#endif
+  for (; i < n; i++) {
+    double a = acc[i];
+    for (j = 0; j <= M; j++) {
+      a += h[j] * (p[(ptrdiff_t)i - j] + p[i + 1 + (size_t)j]);
+    }
+    acc[i] = a;
+  }
+}
+
 /* ---------------------------------------------------------------- decimator */
 typedef struct cats_dsd_hb_state {
   double *buf;
@@ -537,9 +585,8 @@ typedef struct cats_dsd_decimator {
   cats_dsd_hb hb[CATS_DSD_MAX_STAGES];
   float lut[CATS_DSD_FIR_BYTES][256];
   uint8_t ring[CATS_DSD_MAX_CHANNELS][CATS_DSD_FIR_BYTES];
-  unsigned pos[CATS_DSD_MAX_CHANNELS];
   cats_dsd_hb_state st[CATS_DSD_MAX_CHANNELS][CATS_DSD_MAX_STAGES];
-  double *tmp[2];
+  double *tmp[2], *even;
   size_t skip;                                 /* leading output samples still to drop */
   size_t decim;                                /* total DSD bits per output sample */
 } cats_dsd_decimator;
@@ -558,6 +605,7 @@ static inline void cats_dsd_decimator_free(cats_dsd_decimator *d)
   }
   free(d->tmp[0]);
   free(d->tmp[1]);
+  free(d->even);
   free(d);
 }
 
@@ -659,7 +707,8 @@ static inline cats_dsd_decimator *cats_dsd_decimator_new(unsigned channels, unsi
   }
   d->tmp[0] = (double *)malloc(CATS_DSD_CHUNK * sizeof(double));
   d->tmp[1] = (double *)malloc(CATS_DSD_CHUNK * sizeof(double));
-  if (!d->tmp[0] || !d->tmp[1]) {
+  d->even = (double *)malloc((CATS_DSD_CHUNK / 2 + 2 * 260 + 4) * sizeof(double));
+  if (!d->tmp[0] || !d->tmp[1] || !d->even) {
     cats_dsd_decimator_free(d);
     return NULL;
   }
@@ -676,30 +725,29 @@ static inline size_t cats_dsd_decimator_ratio(const cats_dsd_decimator *d)
   return d->decim;
 }
 
-/* One half-band decimation step: consumes n inputs, returns outputs written. */
+/* One half-band decimation step: consumes n inputs, returns outputs written. Only the center tap falls on the odd
+ * inputs; `even` is scratch space for the others. */
 static inline size_t cats_dsd__hb_decimate(const cats_dsd_hb *h, cats_dsd_hb_state *st, const double *in, size_t n,
-    double *out)
+    double *even, double *out)
 {
-  int M = h->M, N = 4 * M + 3, c = 2 * M + 1, j;
-  size_t pos = 0, produced = 0;
+  const size_t M = (size_t)h->M, N = 4 * M + 3;
+  size_t i, cnt = 0;
   double *b = st->buf;
   memcpy(b + st->len, in, n * sizeof(double));
   st->len += n;
-  while (pos + (size_t)N <= st->len) {
-    const double *w = b + pos + c;
-    double acc = h->hc * w[0];
-    for (j = 0; j <= M; j++) {
-      int m = 2 * j + 1;
-      acc += h->hm[j] * (w[-m] + w[m]);
+  if (st->len >= N) {
+    cnt = (st->len - N) / 2 + 1;
+    for (i = 0; i < cnt + 2 * M + 1; i++) {
+      even[i] = b[2 * i];
     }
-    out[produced++] = acc;
-    pos += 2;
+    for (i = 0; i < cnt; i++) {
+      out[i] = h->hc * b[2 * i + 2 * M + 1];
+    }
+    cats_dsd__sym(h->hm, h->M, even + M, cnt, out);
+    memmove(b, b + 2 * cnt, (st->len - 2 * cnt) * sizeof(double));
+    st->len -= 2 * cnt;
   }
-  if (pos) {
-    memmove(b, b + pos, (st->len - pos) * sizeof(double));
-    st->len -= pos;
-  }
-  return produced;
+  return cnt;
 }
 
 /* Feed `nbytes` DSD bytes of channel `ch` (MSB = oldest bit) and receive float
@@ -709,30 +757,49 @@ static inline size_t cats_dsd_decimator_push(cats_dsd_decimator *d, unsigned ch,
     double *out)
 {
   size_t total = 0, off = 0;
+  uint8_t hist[CATS_DSD_FIR_BYTES - 1 + 256];
   while (off < nbytes) {
-    size_t n = nbytes - off, i, cnt;
+    size_t n = nbytes - off, i, k, cnt;
     double *a = d->tmp[0], *b = d->tmp[1];
-    unsigned pos = d->pos[ch];
-    uint8_t *ring = d->ring[ch];
+    uint8_t *ring = d->ring[ch];               /* the last bytes, oldest first */
     int s;
     if (n > CATS_DSD_CHUNK) {
       n = CATS_DSD_CHUNK;
     }
-    for (i = 0; i < n; i++) {
-      float acc = 0.0f;
-      int j;
-      pos = (pos + 1u) & (CATS_DSD_FIR_BYTES - 1);
-      ring[pos] = bytes[off + i];
-      for (j = 0; j < CATS_DSD_FIR_BYTES; j++) {
-        acc += d->lut[j][ring[(pos - (unsigned)j) & (CATS_DSD_FIR_BYTES - 1)]];
+    for (k = 0; k < n; k += cnt) {
+      cnt = n - k < 256 ? n - k : 256;
+      memcpy(hist, ring, CATS_DSD_FIR_BYTES - 1);
+      memcpy(hist + CATS_DSD_FIR_BYTES - 1, bytes + off + k, cnt);
+      for (i = 0; i + 4 <= cnt; i += 4) {      /* four outputs side by side */
+        const uint8_t *q = hist + CATS_DSD_FIR_BYTES - 1 + i;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        int j;
+        for (j = 0; j < CATS_DSD_FIR_BYTES; j++) {
+          const float *t = d->lut[j];
+          a0 += t[q[-j]];
+          a1 += t[q[1 - j]];
+          a2 += t[q[2 - j]];
+          a3 += t[q[3 - j]];
+        }
+        a[k + i] = a0;
+        a[k + i + 1] = a1;
+        a[k + i + 2] = a2;
+        a[k + i + 3] = a3;
       }
-      a[i] = (double)acc;
+      for (; i < cnt; i++) {
+        float a0 = 0.0f;
+        int j;
+        for (j = 0; j < CATS_DSD_FIR_BYTES; j++) {
+          a0 += d->lut[j][hist[CATS_DSD_FIR_BYTES - 1 + i - (size_t)j]];
+        }
+        a[k + i] = a0;
+      }
+      memcpy(ring, hist + cnt, CATS_DSD_FIR_BYTES - 1);
     }
-    d->pos[ch] = pos;
     cnt = n;
     for (s = 0; s < d->stages; s++) {
       double *t;
-      cnt = cats_dsd__hb_decimate(&d->hb[s], &d->st[ch][s], a, cnt, b);
+      cnt = cats_dsd__hb_decimate(&d->hb[s], &d->st[ch][s], a, cnt, d->even, b);
       t = a; a = b; b = t;
     }
     for (i = 0; i < cnt; i++) {
@@ -772,144 +839,214 @@ static inline unsigned cats_dsd_default_pcm_rate(unsigned dsd_rate)
   return r;
 }
 
-/* DSD file (DSF or DSDIFF) -> 24-bit PCM. pcm_rate = 0 selects the default
- * (DSD64 -> 176.4 kHz); otherwise it must be dsd_rate / (8 * 2^k).
+/* Copy n DSD bytes of channel ch from byte index `first`, first bit in time = MSB, whatever the container's
+ * layout is. Whatever lies past the end of the stream reads as the idle pattern. */
+static inline void cats_dsd_bytes(const uint8_t *src, const cats_dsd_info *in, unsigned ch, uint64_t first, size_t n,
+    uint8_t *out)
+{
+  const uint8_t *data = src + in->data_off;
+  const uint64_t whole = in->samples / 8u;
+  const unsigned rest = (unsigned)(in->samples % 8u);
+  size_t i = 0;
+  while (i < n) {
+    uint64_t b = first + i, avail = whole + (rest != 0);
+    size_t take, k;
+    if (b >= avail) {
+      memset(out + i, CATS_DSD_SILENCE, n - i);
+      return;
+    }
+    take = n - i;
+    if (take > avail - b) {
+      take = (size_t)(avail - b);
+    }
+    if (in->container == CATS_DSD_CONTAINER_DSF) {
+      size_t inblk = (size_t)(b % in->block_bytes);
+      const uint8_t *p = data + ((size_t)(b / in->block_bytes) * in->channels + ch) * in->block_bytes + inblk;
+      if (take > in->block_bytes - inblk) {
+        take = in->block_bytes - inblk;
+      }
+      if (in->lsb_first) {
+        for (k = 0; k < take; k++) {
+          out[i + k] = cats_dsd__brev(p[k]);
+        }
+      } else {
+        memcpy(out + i, p, take);
+      }
+    } else {
+      const uint8_t *p = data + (size_t)b * in->channels + ch;
+      for (k = 0; k < take; k++, p += in->channels) {
+        out[i + k] = *p;
+      }
+    }
+    i += take;
+    if (rest && first + i == avail) {   /* bits after the last sample */
+      uint8_t keep = (uint8_t)(0xFF00u >> rest);
+      out[i - 1] = (uint8_t)((out[i - 1] & keep) | (CATS_DSD_SILENCE & ~keep));
+    }
+  }
+}
+
+/* ---- streaming DSF/DSDIFF -> 24-bit PCM (borrows `src`, which must stay valid) ----
+ * Seeking is exact: the frames read after a seek equal those of a decode from the start. */
+typedef struct cats_dsd_stream {
+  const uint8_t *src;
+  cats_dsd_info info;
+  cats_dsd_decimator *d;
+  unsigned pcm_rate;
+  uint64_t frames, pos;        /* PCM frames in total; next frame to deliver */
+  uint64_t byte;               /* next DSD byte (per channel) to feed */
+  size_t drop, have, at;       /* outputs to discard; decoded frames in out[], delivered so far */
+  double *out[CATS_DSD_MAX_CHANNELS];
+  uint8_t *tmp;
+} cats_dsd_stream;
+
+static inline void cats_dsd_stream_close(cats_dsd_stream *s)
+{
+  unsigned c;
+  if (!s) {
+    return;
+  }
+  for (c = 0; c < CATS_DSD_MAX_CHANNELS; c++) {
+    free(s->out[c]);
+  }
+  free(s->tmp);
+  cats_dsd_decimator_free(s->d);
+  free(s);
+}
+
+static inline void cats_dsd_stream_seek(cats_dsd_stream *s, uint64_t frame)
+{
+  cats_dsd_decimator *d = s->d;
+  /* the filters reach back twice their delay; start there with empty history and discard the run-in */
+  uint64_t back = 2u * (uint64_t)d->skip + 32u, want, start;
+  unsigned c;
+  int k;
+  s->pos = frame < s->frames ? frame : s->frames;
+  want = s->pos + d->skip;
+  start = want > back ? want - back : 0;
+  s->byte = start * (d->decim / 8u);
+  s->drop = (size_t)(want - start);
+  s->have = s->at = 0;
+  for (c = 0; c < d->channels; c++) {
+    memset(d->ring[c], CATS_DSD_SILENCE, CATS_DSD_FIR_BYTES);
+    for (k = 0; k < d->stages; k++) {
+      d->st[c][k].len = (size_t)(4 * d->hb[k].M + 2);
+      memset(d->st[c][k].buf, 0, d->st[c][k].len * sizeof(double));
+    }
+  }
+}
+
+/* pcm_rate = 0 selects the default (DSD64 -> 176.4 kHz); otherwise it must be dsd_rate / (8 * 2^k).
  * gain = 0 selects CATS_DSD_DEFAULT_GAIN (2.0: -6 dB modulation = full scale). */
-static inline int cats_dsd_audio_decode_ex(const uint8_t *src, size_t n, unsigned pcm_rate, double gain, cats_audio *out)
+static inline int cats_dsd_stream_open(const uint8_t *src, size_t n, unsigned pcm_rate, double gain,
+    cats_dsd_stream **out)
 {
   cats_dsd_info in;
-  cats_dsd_decimator *d;
-  int rc;
-  unsigned ch, c;
-  uint64_t frames_total, bytes_per_ch;
-  size_t produced, want, skip, fed = 0, pad = 0;
-  double *o[CATS_DSD_MAX_CHANNELS];
-  uint8_t *tmp = NULL, *pad_buf = NULL;
-  size_t f;
+  cats_dsd_stream *s;
+  unsigned c;
+  int rc, ok;
   if (!out) {
     return CATS_ERR_ARG;
   }
-  memset(out, 0, sizeof *out);
+  *out = NULL;
   rc = cats_dsd_probe(src, n, &in);
   if (rc != CATS_OK) {
     return rc;
   }
-  ch = in.channels;
-  d = cats_dsd_decimator_new(ch, in.dsd_rate, pcm_rate, gain);
-  if (!d) {
+  s = (cats_dsd_stream *)calloc(1, sizeof *s);
+  if (!s) {
+    return CATS_ERR_NOMEM;
+  }
+  s->src = src;
+  s->info = in;
+  s->d = cats_dsd_decimator_new(in.channels, in.dsd_rate, pcm_rate, gain);
+  if (!s->d) {
+    cats_dsd_stream_close(s);
     return CATS_ERR_ARG;
   }
-  frames_total = in.samples / d->decim;
-  if (!frames_total || frames_total > ((uint64_t)1 << 31)) {
-    cats_dsd_decimator_free(d);
-    return frames_total ? CATS_ERR_UNSUPPORTED : CATS_ERR_DECODE;
+  s->pcm_rate = s->d->out_rate;
+  s->frames = in.samples / s->d->decim;
+  s->tmp = (uint8_t *)malloc(CATS_DSD_CHUNK);
+  ok = s->tmp != NULL;
+  for (c = 0; c < in.channels; c++) {
+    s->out[c] = (double *)malloc(CATS_DSD_CHUNK * sizeof(double));
+    ok = ok && s->out[c];
   }
-  skip = d->skip;
-  want = (size_t)frames_total + skip;
-  out->pcm = (int32_t *)malloc((size_t)frames_total * ch * sizeof(int32_t) + 4);
-  tmp = (uint8_t *)malloc(CATS_DSD_CHUNK * (size_t)(ch + 2));
-  pad_buf = tmp + CATS_DSD_CHUNK;
-  memset(o, 0, sizeof o);
-  for (c = 0; c < ch; c++) {
-    o[c] = (double *)malloc(CATS_DSD_CHUNK * sizeof(double));
-    if (!o[c]) {
-      rc = CATS_ERR_NOMEM;
-    }
+  if (!ok) {
+    cats_dsd_stream_close(s);
+    return CATS_ERR_NOMEM;
   }
-  if (!out->pcm || !tmp || rc != CATS_OK) {
-    rc = CATS_ERR_NOMEM;
-    goto done;
+  cats_dsd_stream_seek(s, 0);
+  *out = s;
+  return CATS_OK;
+}
+
+/* Interleaved int32 with 24 significant bits; returns the frames delivered, 0 at the end. */
+static inline size_t cats_dsd_stream_read(cats_dsd_stream *s, size_t frames, int32_t *pcm)
+{
+  const unsigned ch = s->info.channels;
+  size_t done = 0, i, k;
+  unsigned c;
+  if (frames > s->frames - s->pos) {
+    frames = (size_t)(s->frames - s->pos);
   }
-  memset(pad_buf, CATS_DSD_SILENCE, CATS_DSD_CHUNK);
-  bytes_per_ch = (in.samples + 7u) / 8u;
-  produced = 0;
-  {
-    const uint8_t *data = src + in.data_off;
-    uint64_t b = 0;   /* byte index per channel */
-    size_t emitted = 0;  /* frames already stored */
-    while (emitted < frames_total) {
-      size_t cnt = 0, take;
-      if (b < bytes_per_ch) {
-        take = (size_t)(bytes_per_ch - b);
-        if (take > CATS_DSD_CHUNK) {
-          take = CATS_DSD_CHUNK;
-        }
-        if (in.container == CATS_DSD_CONTAINER_DSF) {
-          /* stay inside one block so every channel is contiguous */
-          size_t inblk = (size_t)(b % in.block_bytes);
-          if (take > in.block_bytes - inblk) {
-            take = in.block_bytes - inblk;
-          }
-        }
-      } else {
-        take = CATS_DSD_CHUNK;   /* silence tail so the filter delay can drain */
-        if (++pad > (size_t)(d->decim * 64u + 1024u)) {
-          break;
-        }
-      }
+  while (done < frames) {
+    if (s->at == s->have) {
+      s->at = 0;
       for (c = 0; c < ch; c++) {
-        size_t i, k;
-        const uint8_t *p;
-        if (b >= bytes_per_ch) {
-          p = pad_buf;
-        } else if (in.container == CATS_DSD_CONTAINER_DSF) {
-          uint64_t blk = b / in.block_bytes;
-          size_t inblk = (size_t)(b % in.block_bytes);
-          p = data + ((size_t)blk * ch + c) * in.block_bytes + inblk;
-          if (in.lsb_first) {
-            for (i = 0; i < take; i++) {
-              tmp[i] = cats_dsd__brev(p[i]);
-            }
-            p = tmp;
-          }
-        } else {
-          for (i = 0; i < take; i++) {
-            tmp[i] = data[(size_t)(b + i) * ch + c];
-          }
-          p = tmp;
-        }
-        k = cats_dsd_decimator_push(d, c, p, take, o[c]);
-        cnt = k;
+        cats_dsd_bytes(s->src, &s->info, c, s->byte, CATS_DSD_CHUNK, s->tmp);
+        s->have = cats_dsd_decimator_push(s->d, c, s->tmp, CATS_DSD_CHUNK, s->out[c]);
       }
-      b += take;
-      fed += take;
-      {
-        size_t i;
-        /* drop the first `skip` samples (filter delay), keep exactly frames_total */
-        for (i = 0; i < cnt && emitted < frames_total; i++) {
-          if (produced + i < skip) {
-            continue;
-          }
-          for (c = 0; c < ch; c++) {
-            out->pcm[emitted * ch + c] = cats_dsd__to_s24(o[c][i]);
-          }
-          emitted++;
-        }
-        produced += cnt;
+      s->byte += CATS_DSD_CHUNK;
+    }
+    k = s->have - s->at;
+    if (s->drop) {
+      k = k < s->drop ? k : s->drop;
+      s->drop -= k;
+      s->at += k;
+      continue;
+    }
+    if (k > frames - done) {
+      k = frames - done;
+    }
+    for (c = 0; c < ch; c++) {
+      const double *o = s->out[c] + s->at;
+      int32_t *p = pcm + done * ch + c;
+      for (i = 0; i < k; i++) {
+        p[i * ch] = cats_dsd__to_s24(o[i]);
       }
     }
-    f = emitted;
-    (void)want;
-    (void)fed;
+    s->at += k;
+    done += k;
   }
-  if (f < frames_total) {
-    memset(out->pcm + f * ch, 0, (frames_total - f) * ch * sizeof(int32_t));
+  s->pos += done;
+  return done;
+}
+
+/* DSD file (DSF or DSDIFF) -> 24-bit PCM; pcm_rate and gain as in cats_dsd_stream_open(). */
+static inline int cats_dsd_audio_decode_ex(const uint8_t *src, size_t n, unsigned pcm_rate, double gain, cats_audio *out)
+{
+  cats_dsd_stream *s;
+  int rc;
+  if (!out) {
+    return CATS_ERR_ARG;
   }
-  out->frames = (size_t)frames_total;
-  out->channels = ch;
-  out->sample_rate = d->out_rate;
-  out->bits = 24;
-  rc = CATS_OK;
-done:
-  for (c = 0; c < ch; c++) {
-    free(o[c]);
-  }
-  free(tmp);
-  cats_dsd_decimator_free(d);
+  memset(out, 0, sizeof *out);
+  rc = cats_dsd_stream_open(src, n, pcm_rate, gain, &s);
   if (rc != CATS_OK) {
-    free(out->pcm);
-    memset(out, 0, sizeof *out);
+    return rc;
   }
+  if (!s->frames || s->frames > ((uint64_t)1 << 31)) {
+    rc = s->frames ? CATS_ERR_UNSUPPORTED : CATS_ERR_DECODE;
+  } else if (!(out->pcm = (int32_t *)malloc((size_t)s->frames * s->info.channels * sizeof(int32_t) + 4))) {
+    rc = CATS_ERR_NOMEM;
+  } else {
+    out->frames = cats_dsd_stream_read(s, (size_t)s->frames, out->pcm);
+    out->channels = s->info.channels;
+    out->sample_rate = s->pcm_rate;
+    out->bits = 24;
+  }
+  cats_dsd_stream_close(s);
   return rc;
 }
 
@@ -937,34 +1074,55 @@ static inline void cats_dsd_modulator_reset(cats_dsd_modulator *m)
   memset(m, 0, sizeof *m);
 }
 
-/* Modulate u[0..n) (nominal range +-1, keep below ~0.6) to bits (0/1 bytes). */
-static inline void cats_dsd_modulator_run(cats_dsd_modulator *m, const double *u, size_t n, uint8_t *bits)
+/* Modulate n samples of `lanes` (1 or 2) channels, nominal range +-1, keep below ~0.6, to bits (0/1 bytes). Each
+ * sample depends on the one before, so two channels in one loop cost little more than one. */
+static inline void cats_dsd__modulate(cats_dsd_modulator *const *m, const double *const *u, uint8_t *const *bits,
+    int lanes, size_t n)
 {
-  const double d0 = cats_dsd__ntf_d[0], d1 = cats_dsd__ntf_d[1], d2 = cats_dsd__ntf_d[2], d3 = cats_dsd__ntf_d[3],
-               d4 = cats_dsd__ntf_d[4];
-  const double a0 = cats_dsd__ntf_a[0], a1 = cats_dsd__ntf_a[1], a2 = cats_dsd__ntf_a[2], a3 = cats_dsd__ntf_a[3],
-               a4 = cats_dsd__ntf_a[4];
-  double s0 = m->s[0], s1 = m->s[1], s2 = m->s[2], s3 = m->s[3], s4 = m->s[4];
+  double z[2][CATS_DSD_NTF_ORDER + 1] = {{0}};
+  const double *d = cats_dsd__ntf_d, *a = cats_dsd__ntf_a;
   size_t i;
-  for (i = 0; i < n; i++) {
-    double w = s0, v = u[i] + w, q = v >= 0.0 ? 1.0 : -1.0, e = q - v;
-    s0 = s1 + d0 * e - a0 * w;
-    s1 = s2 + d1 * e - a1 * w;
-    s2 = s3 + d2 * e - a2 * w;
-    s3 = s4 + d3 * e - a3 * w;
-    s4 = d4 * e - a4 * w;
-    bits[i] = (uint8_t)(q > 0.0);
-    if (w > 40.0 || w < -40.0) {   /* overload: restart the loop rather than latch up */
-      s0 = s1 = s2 = s3 = s4 = 0.0;
+  int c, k;
+  for (c = 0; c < lanes; c++) {
+    memcpy(z[c], m[c]->s, sizeof m[c]->s);
+  }
+#define CATS_DSD_MOD_STEP(c) do { \
+    double *s = z[c], w = s[0], v = u[c][i] + w + 0.0, q = copysign(1.0, v), e = q - v; \
+    s[0] = s[1] + d[0] * e - a[0] * w; \
+    s[1] = s[2] + d[1] * e - a[1] * w; \
+    s[2] = s[3] + d[2] * e - a[2] * w; \
+    s[3] = s[4] + d[3] * e - a[3] * w; \
+    s[4] = d[4] * e - a[4] * w; \
+    bits[c][i] = (uint8_t)(q > 0.0); \
+    if (fabs(w) > 40.0) {   /* overload: restart the loop rather than latch up */ \
+      for (k = 0; k < CATS_DSD_NTF_ORDER; k++) { \
+        s[k] = 0.0; \
+      } \
+    } \
+  } while (0)
+  if (lanes == 2) {
+    for (i = 0; i < n; i++) {
+      CATS_DSD_MOD_STEP(0);
+      CATS_DSD_MOD_STEP(1);
+    }
+  } else {
+    for (i = 0; i < n; i++) {
+      CATS_DSD_MOD_STEP(0);
     }
   }
-  m->s[0] = s0; m->s[1] = s1; m->s[2] = s2; m->s[3] = s3; m->s[4] = s4;
+#undef CATS_DSD_MOD_STEP
+  for (c = 0; c < lanes; c++) {
+    memcpy(m[c]->s, z[c], sizeof m[c]->s);
+  }
+}
+static inline void cats_dsd_modulator_run(cats_dsd_modulator *m, const double *u, size_t n, uint8_t *bits)
+{
+  cats_dsd__modulate(&m, &u, &bits, 1, n);
 }
 
 /* ------------------------------------------------------------- interpolator */
 typedef struct cats_dsd_interp_state {
   double *buf;
-  size_t len;
 } cats_dsd_interp_state;
 
 typedef struct cats_dsd_encoder {
@@ -974,8 +1132,8 @@ typedef struct cats_dsd_encoder {
   cats_dsd_hb hb[CATS_DSD_MAX_STAGES];
   cats_dsd_interp_state st[CATS_DSD_MAX_CHANNELS][CATS_DSD_MAX_STAGES];
   cats_dsd_modulator mod[CATS_DSD_MAX_CHANNELS];
-  double *tmp[2];
-  uint8_t *bits;
+  double *tmp[3];      /* two work buffers and the input of the second channel of a pair */
+  uint8_t *bits;       /* 0/1 bytes; those of the second channel follow at chunk * ratio */
   size_t chunk;        /* PCM frames per call */
   size_t skip_bits;    /* leading DSD bits to drop (filter delay) */
   size_t delay_frames; /* PCM frames of silence needed at the end to flush */
@@ -995,6 +1153,7 @@ static inline void cats_dsd_encoder_free(cats_dsd_encoder *e)
   }
   free(e->tmp[0]);
   free(e->tmp[1]);
+  free(e->tmp[2]);
   free(e->bits);
   free(e);
 }
@@ -1060,12 +1219,43 @@ static inline cats_dsd_encoder *cats_dsd_encoder_new(unsigned channels, unsigned
   }
   e->tmp[0] = (double *)malloc(e->chunk * ratio * sizeof(double));
   e->tmp[1] = (double *)malloc(e->chunk * ratio * sizeof(double));
-  e->bits = (uint8_t *)malloc(e->chunk * ratio);
-  if (!e->tmp[0] || !e->tmp[1] || !e->bits) {
+  e->tmp[2] = channels > 1 ? (double *)malloc(e->chunk * ratio * sizeof(double)) : NULL;
+  e->bits = (uint8_t *)malloc(e->chunk * ratio * (channels > 1 ? 2 : 1));
+  if (!e->tmp[0] || !e->tmp[1] || (channels > 1 && !e->tmp[2]) || !e->bits) {
     cats_dsd_encoder_free(e);
     return NULL;
   }
   return e;
+}
+
+/* n PCM samples of channel ch -> n * ratio samples at the DSD rate, in e->tmp[0] (tmp[1] is swapped with it). */
+static inline size_t cats_dsd__interpolate(cats_dsd_encoder *e, unsigned ch, const double *x, size_t n)
+{
+  size_t cnt = n, i;
+  int s;
+  for (i = 0; i < n; i++) {
+    e->tmp[0][i] = x[i] * e->scale;
+  }
+  for (s = 0; s < e->stages; s++) {
+    const cats_dsd_hb *h = &e->hb[s];
+    cats_dsd_interp_state *st = &e->st[ch][s];
+    double *a = e->tmp[0], *b = e->tmp[1], *buf = st->buf;
+    const size_t M = (size_t)h->M, hist = 2 * M + 1;
+    const double hc2 = 2.0 * h->hc;
+    /* buf holds the last `hist` inputs (index 0 oldest, zero at the start) followed by the new ones */
+    memcpy(buf + hist, a, cnt * sizeof(double));
+    memset(a, 0, cnt * sizeof(double));
+    cats_dsd__sym(h->hm, h->M, buf + M, cnt, a);
+    for (i = 0; i < cnt; i++) {
+      b[2 * i] = 2.0 * a[i];
+      b[2 * i + 1] = hc2 * buf[hist - M + i];
+    }
+    memmove(buf, buf + cnt, hist * sizeof(double));
+    cnt *= 2;
+    e->tmp[0] = b;
+    e->tmp[1] = a;
+  }
+  return cnt;
 }
 
 /* Feed n PCM samples (float, +-1 full scale) of channel ch; returns the number
@@ -1073,43 +1263,31 @@ static inline cats_dsd_encoder *cats_dsd_encoder_new(unsigned channels, unsigned
  * the first cats_dsd_encoder_skip bits of the whole stream. */
 static inline size_t cats_dsd_encoder_push(cats_dsd_encoder *e, unsigned ch, const double *x, size_t n)
 {
-  double *a = e->tmp[0], *b = e->tmp[1];
-  size_t cnt = n, i;
-  int s;
-  for (i = 0; i < n; i++) {
-    a[i] = x[i] * e->scale;
-  }
-  for (s = 0; s < e->stages; s++) {
-    const cats_dsd_hb *h = &e->hb[s];
-    cats_dsd_interp_state *st = &e->st[ch][s];
-    int M = h->M, hist = 2 * M + 1, j;
-    double *buf = st->buf;
-    double hc2 = 2.0 * h->hc;
-    /* buf holds the last `hist` inputs (index 0 oldest) followed by new ones */
-    if (!st->len) {
-      memset(buf, 0, (size_t)hist * sizeof(double));
-      st->len = (size_t)hist;
-    }
-    memcpy(buf + st->len, a, cnt * sizeof(double));
-    for (i = 0; i < cnt; i++) {
-      const double *w = buf + st->len + i;      /* w[0] = newest input x[n] */
-      double acc = 0.0;
-      /* even output: 2 * sum_j h[2j] x[n-j] over the symmetric pairs */
-      for (j = 0; j <= M; j++) {
-        /* h at distance 2j+1 from the center: taps k = c-(2j+1) and k = c+(2j+1) */
-        acc += h->hm[j] * (w[-(M - j)] + w[-(M + 1 + j)]);
-      }
-      b[2 * i] = 2.0 * acc;
-      b[2 * i + 1] = hc2 * w[-M];
-    }
-    memmove(buf, buf + cnt, (size_t)hist * sizeof(double));
-    st->len = (size_t)hist;
-    cnt *= 2;
-    {
-      double *t = a; a = b; b = t;
-    }
-  }
-  cats_dsd_modulator_run(&e->mod[ch], a, cnt, e->bits);
+  size_t cnt = cats_dsd__interpolate(e, ch, x, n);
+  cats_dsd_modulator_run(&e->mod[ch], e->tmp[0], cnt, e->bits);
+  return cnt;
+}
+
+/* The same for channels ch and ch + 1; the bits of the second one start at enc->bits + chunk * ratio. */
+static inline size_t cats_dsd__encoder_push2(cats_dsd_encoder *e, unsigned ch, double *const *x, size_t n)
+{
+  cats_dsd_modulator *m[2];
+  const double *u[2];
+  uint8_t *bits[2];
+  double *t;
+  size_t cnt;
+  cats_dsd__interpolate(e, ch + 1, x[1], n);
+  t = e->tmp[0];
+  e->tmp[0] = e->tmp[2];
+  e->tmp[2] = t;
+  cnt = cats_dsd__interpolate(e, ch, x[0], n);
+  m[0] = &e->mod[ch];
+  m[1] = &e->mod[ch + 1];
+  u[0] = e->tmp[0];
+  u[1] = e->tmp[2];
+  bits[0] = e->bits;
+  bits[1] = e->bits + e->chunk * e->ratio;
+  cats_dsd__modulate(m, u, bits, 2, cnt);
   return cnt;
 }
 
@@ -1158,6 +1336,37 @@ static inline void cats_dsd__place(uint8_t *data, int container, unsigned ch, un
   } else {
     data[(size_t)b * ch + c] = v;
   }
+}
+
+/* Append n bits (0/1 bytes) to channel c of the container, up to `total` bits; *pos bits are there already and *acc
+ * holds those of an unfinished byte. */
+static inline void cats_dsd__put_bits(uint8_t *data, int container, unsigned ch, unsigned c, const uint8_t *bits,
+    size_t n, uint64_t total, uint64_t *pos, uint8_t *acc)
+{
+  const int lsb = container == CATS_DSD_CONTAINER_DSF;
+  const uint64_t mul = lsb ? 0x0102040810204080ULL : 0x8040201008040201ULL;   /* gathers eight 0/1 bytes */
+  uint64_t ob = *pos;
+  size_t i = 0;
+  if (n > total - ob) {
+    n = (size_t)(total - ob);
+  }
+  while (i < n) {
+    if (!(ob & 7u) && n - i >= 8) {
+      const uint8_t *p = bits + i;
+      uint64_t v = (uint64_t)p[0] | (uint64_t)p[1] << 8 | (uint64_t)p[2] << 16 | (uint64_t)p[3] << 24 |
+                   (uint64_t)p[4] << 32 | (uint64_t)p[5] << 40 | (uint64_t)p[6] << 48 | (uint64_t)p[7] << 56;
+      cats_dsd__place(data, container, ch, c, ob >> 3, (uint8_t)((v * mul) >> 56));
+      ob += 8;
+      i += 8;
+      continue;
+    }
+    *acc = (uint8_t)(*acc | (bits[i++] << (lsb ? ob & 7u : 7u - (ob & 7u))));
+    if ((ob++ & 7u) == 7u) {
+      cats_dsd__place(data, container, ch, c, (ob - 1) >> 3, *acc);
+      *acc = 0;
+    }
+  }
+  *pos = ob;
 }
 
 static inline int cats_dsd_audio_encode_ex(const cats_audio *in, const cats_dsd_params *prm, uint8_t **out,
@@ -1321,31 +1530,18 @@ static inline int cats_dsd_audio_encode_ex(const cats_audio *in, const cats_dsd_
       if (src_frame > frames + flush + chunk + 4) {
         break;
       }
-      for (c = 0; c < ch; c++) {
-        got = cats_dsd_encoder_push(e, c, x[c], n);
-        {
-          uint64_t k0 = seen;
-          for (i = 0; i < got; i++) {
-            uint64_t k = k0 + i;
-            uint64_t ob;
-            if (k < e->skip_bits) {
-              continue;
-            }
-            ob = out_bit[c];
-            if (ob >= bits_total) {
-              break;
-            }
-            if (lsb) {
-              acc[c] = (uint8_t)(acc[c] | (e->bits[i] << (ob & 7u)));
-            } else {
-              acc[c] = (uint8_t)(acc[c] | (e->bits[i] << (7u - (ob & 7u))));
-            }
-            out_bit[c] = ob + 1;
-            if ((ob & 7u) == 7u) {
-              cats_dsd__place(data, p.container, ch, c, ob >> 3, acc[c]);
-              acc[c] = 0;
-            }
-          }
+      for (c = 0; c < ch; c += c + 1 < ch ? 2 : 1) {
+        const unsigned pair = c + 1 < ch ? 2 : 1;
+        unsigned k;
+        size_t drop;
+        got = pair == 2 ? cats_dsd__encoder_push2(e, c, x + c, n) : cats_dsd_encoder_push(e, c, x[c], n);
+        drop = seen >= e->skip_bits ? 0 : (size_t)(e->skip_bits - seen);
+        if (drop > got) {
+          drop = got;
+        }
+        for (k = 0; k < pair; k++) {
+          cats_dsd__put_bits(data, p.container, ch, c + k, e->bits + k * (e->chunk * e->ratio) + drop, got - drop,
+                             bits_total, &out_bit[c + k], &acc[c + k]);
         }
       }
       seen += n * e->ratio;
@@ -1414,6 +1610,45 @@ static inline size_t cats_dsd_dop_pack(const uint8_t *const *dsd, unsigned chann
     *phase = ph;
   }
   return frames;
+}
+
+/* DoP frames of a DSD file: 16 DSD bits per channel each, to be sent at dsd_rate / 16 frames per second. */
+static inline uint64_t cats_dsd_dop_frames(const cats_dsd_info *in)
+{
+  return in->samples / 16u + (in->samples % 16u != 0);
+}
+
+/* DoP words (24 significant bits, interleaved) of `frames` frames from frame `first`. *phase keeps the 0x05 / 0xFA
+ * alternation going from call to call, also across seeks. idle != 0 sends the DSD idle pattern instead of the file
+ * (mute). Returns the frames written, 0 at the end. The words must reach the converter bit for bit. */
+static inline size_t cats_dsd_dop_read(const uint8_t *src, const cats_dsd_info *in, uint64_t first, size_t frames,
+    int idle, int32_t *out, int *phase)
+{
+  uint8_t buf[CATS_DSD_MAX_CHANNELS][512];
+  const uint8_t *p[CATS_DSD_MAX_CHANNELS];
+  const uint64_t total = cats_dsd_dop_frames(in);
+  size_t done = 0, k;
+  unsigned c;
+  if (first >= total) {
+    return 0;
+  }
+  if (frames > total - first) {
+    frames = (size_t)(total - first);
+  }
+  while (done < frames) {
+    k = frames - done < 256u ? frames - done : 256u;
+    for (c = 0; c < in->channels; c++) {
+      if (idle) {
+        memset(buf[c], CATS_DSD_SILENCE, k * 2u);
+      } else {
+        cats_dsd_bytes(src, in, c, (first + done) * 2u, k * 2u, buf[c]);
+      }
+      p[c] = buf[c];
+    }
+    cats_dsd_dop_pack(p, in->channels, k * 2u, out + done * in->channels, phase);
+    done += k;
+  }
+  return done;
 }
 
 #ifdef __cplusplus

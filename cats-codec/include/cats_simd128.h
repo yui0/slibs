@@ -6,6 +6,7 @@
 #ifndef CATS_SIMD128_H
 #define CATS_SIMD128_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -14,6 +15,11 @@
 #elif defined(__SSE2__) && !defined(CATS_SIMD128_PORTABLE)
 #include <emmintrin.h>
 #define CATS_SIMD128 1
+#if defined(__GNUC__) || defined(__clang__)
+/* functions that need SSSE3; call them only when __builtin_cpu_supports("ssse3") */
+#include <tmmintrin.h>
+#define CATS_SSSE3_FN __attribute__((target("ssse3")))
+#endif
 #elif (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define CATS_SIMD128 1
 #define CATS_SIMD128_EMULATED 1
@@ -54,14 +60,29 @@ static inline int cats_v_cvtsi128(cats_v128 a) { return CV_S32(a)[0]; }
 static inline cats_v128 cats_v_loadl(const void *p) { uint64_t t; memcpy(&t, p, 8); cats_v128 v = {(long long)t, 0}; return v; }
 static inline cats_v128 cats_v_loadu(const void *p) { cats_v128 v; memcpy(&v, p, 16); return v; }
 static inline void cats_v_storel(void *p, cats_v128 a) { memcpy(p, &a, 8); }
-static inline void cats_v_storeh(void *p, cats_v128 a) { memcpy(p, (const char *)&a + 8, 8); }
 static inline void cats_v_storeu(void *p, cats_v128 a) { memcpy(p, &a, 16); }
 
 static inline cats_v128 cats_v_and(cats_v128 a, cats_v128 b) { return a & b; }
 static inline cats_v128 cats_v_or(cats_v128 a, cats_v128 b) { return a | b; }
+static inline cats_v128 cats_v_xor(cats_v128 a, cats_v128 b) { return a ^ b; }
+static inline int cats_v_movemask8(cats_v128 a)
+{
+  signed char b[16];
+  int m = 0;
+  memcpy(b, &a, 16);
+  for (int i = 0; i < 16; i++) m |= (b[i] < 0) << i;
+  return m;
+}
 static inline cats_v128 cats_v_andnot(cats_v128 a, cats_v128 b) { return ~a & b; }
 
 static inline cats_v128 cats_v_add16(cats_v128 a, cats_v128 b) { return CV_V(CV_U16(a) + CV_U16(b)); }
+static inline cats_v128 cats_v_add8(cats_v128 a, cats_v128 b) { return CV_V(CV_U8(a) + CV_U8(b)); }
+static inline cats_v128 cats_v_sub8(cats_v128 a, cats_v128 b) { return CV_V(CV_U8(a) - CV_U8(b)); }
+static inline cats_v128 cats_v_adds16(cats_v128 a, cats_v128 b)
+{
+  cats_vu16 x = CV_U16(a), y = CV_U16(b), r = x + y, over = (cats_vu16)(CV_S16(~(x ^ y) & (x ^ r)) < 0), top = (x >> 15) + 32767;
+  return CV_V((r & ~over) | (top & over));
+}
 static inline cats_v128 cats_v_sub16(cats_v128 a, cats_v128 b) { return CV_V(CV_U16(a) - CV_U16(b)); }
 static inline cats_v128 cats_v_mullo16(cats_v128 a, cats_v128 b) { return CV_V(CV_U16(a) * CV_U16(b)); }
 static inline cats_v128 cats_v_add32(cats_v128 a, cats_v128 b) { return CV_V(CV_U32(a) + CV_U32(b)); }
@@ -74,7 +95,22 @@ static inline cats_v128 cats_v_srai32(cats_v128 a, int n) { return CV_V(CV_S32(a
 static inline cats_v128 cats_v_min16(cats_v128 a, cats_v128 b) { cats_vs16 x = CV_S16(a), y = CV_S16(b), m = (cats_vs16)(x < y); return CV_V((x & m) | (y & ~m)); }
 static inline cats_v128 cats_v_max16(cats_v128 a, cats_v128 b) { cats_vs16 x = CV_S16(a), y = CV_S16(b), m = (cats_vs16)(x > y); return CV_V((x & m) | (y & ~m)); }
 static inline cats_v128 cats_v_cmpeq8(cats_v128 a, cats_v128 b) { return CV_V(CV_S8(a) == CV_S8(b)); }
+static inline cats_v128 cats_v_cmpeq16(cats_v128 a, cats_v128 b) { return (cats_v128)((cats_vs16)a == (cats_vs16)b); }
+static inline cats_v128 cats_v_cmpgt16(cats_v128 a, cats_v128 b) { return (cats_v128)((cats_vs16)a > (cats_vs16)b); }
 static inline cats_v128 cats_v_subs_u8(cats_v128 a, cats_v128 b) { cats_vu8 x = CV_U8(a), y = CV_U8(b); return CV_V((x - y) & (cats_vu8)(x > y)); }
+static inline cats_v128 cats_v_adds_u8(cats_v128 a, cats_v128 b) { cats_vu8 x = CV_U8(a), y = x + CV_U8(b); return CV_V(y | (cats_vu8)(y < x)); }
+static inline cats_v128 cats_v_max_u8(cats_v128 a, cats_v128 b) { cats_vu8 x = CV_U8(a), y = CV_U8(b), m = (cats_vu8)(x > y); return CV_V((x & m) | (y & ~m)); }
+/* signed saturation: on overflow (the operands' signs decide) the result is 127 or -128 by the sign of a */
+static inline cats_v128 cats_v_adds_s8(cats_v128 a, cats_v128 b)
+{
+  cats_vu8 x = CV_U8(a), y = CV_U8(b), r = x + y, over = (cats_vu8)(CV_S8(~(x ^ y) & (x ^ r)) < 0), top = (x >> 7) + 127;
+  return CV_V((r & ~over) | (top & over));
+}
+static inline cats_v128 cats_v_subs_s8(cats_v128 a, cats_v128 b)
+{
+  cats_vu8 x = CV_U8(a), y = CV_U8(b), r = x - y, over = (cats_vu8)(CV_S8((x ^ y) & (x ^ r)) < 0), top = (x >> 7) + 127;
+  return CV_V((r & ~over) | (top & over));
+}
 static inline cats_v128 cats_v_avg_u8(cats_v128 a, cats_v128 b) { cats_vu8 x = CV_U8(a), y = CV_U8(b); return CV_V((x | y) - (((x ^ y) >> 1) & 0x7f)); }
 
 static inline cats_v128 cats_v_madd16(cats_v128 a, cats_v128 b)
@@ -107,6 +143,11 @@ static inline cats_v128 cats_v_packus16(cats_v128 a, cats_v128 b)
   memcpy((char *)&r + 8, &hi, 8);
   return r;
 }
+static inline cats_v128 cats_v_packs16(cats_v128 a, cats_v128 b)
+{
+  const cats_v128 lo = cats_v_set1_epi16(-128), hi = cats_v_set1_epi16(127), o = cats_v_set1_epi16(128), x80 = cats_v_set1_epi8((char)0x80);
+  return cats_v_packus16(cats_v_add16(cats_v_max16(lo, cats_v_min16(hi, a)), o), cats_v_add16(cats_v_max16(lo, cats_v_min16(hi, b)), o)) ^ x80;
+}
 static inline cats_v128 cats_v_packs32(cats_v128 a, cats_v128 b)
 {
   cats_vs32 x = CV_S32(a), y = CV_S32(b), lo = {-32768, -32768, -32768, -32768}, hi = {32767, 32767, 32767, 32767};
@@ -133,13 +174,16 @@ static inline cats_v128 cats_v_packs32(cats_v128 a, cats_v128 b)
 #define _mm_loadu_si128(p) cats_v_loadu(p)
 #define _mm_storel_epi64(p, a) cats_v_storel(p, a)
 #define _mm_storeu_si128(p, a) cats_v_storeu(p, a)
-#define _mm_castsi128_pd(a) (a)
-#define _mm_storeh_pd(p, a) cats_v_storeh(p, a)
 #define _mm_and_si128 cats_v_and
 #define _mm_or_si128 cats_v_or
+#define _mm_xor_si128 cats_v_xor
+#define _mm_movemask_epi8 cats_v_movemask8
 #define _mm_andnot_si128 cats_v_andnot
 #define _mm_add_epi16 cats_v_add16
 #define _mm_sub_epi16 cats_v_sub16
+#define _mm_add_epi8 cats_v_add8
+#define _mm_sub_epi8 cats_v_sub8
+#define _mm_adds_epi16 cats_v_adds16
 #define _mm_mullo_epi16 cats_v_mullo16
 #define _mm_add_epi32 cats_v_add32
 #define _mm_sub_epi32 cats_v_sub32
@@ -150,8 +194,15 @@ static inline cats_v128 cats_v_packs32(cats_v128 a, cats_v128 b)
 #define _mm_min_epi16 cats_v_min16
 #define _mm_max_epi16 cats_v_max16
 #define _mm_cmpeq_epi8 cats_v_cmpeq8
+#define _mm_cmpeq_epi16 cats_v_cmpeq16
+#define _mm_cmpgt_epi16 cats_v_cmpgt16
 #define _mm_subs_epu8 cats_v_subs_u8
+#define _mm_adds_epu8 cats_v_adds_u8
+#define _mm_max_epu8 cats_v_max_u8
+#define _mm_adds_epi8 cats_v_adds_s8
+#define _mm_subs_epi8 cats_v_subs_s8
 #define _mm_avg_epu8 cats_v_avg_u8
+#define _mm_packs_epi16 cats_v_packs16
 #define _mm_madd_epi16 cats_v_madd16
 #define _mm_unpacklo_epi8 cats_v_unpack8_lo
 #define _mm_unpackhi_epi8 cats_v_unpack8_hi
@@ -164,6 +215,44 @@ static inline cats_v128 cats_v_packs32(cats_v128 a, cats_v128 b)
 #define _mm_packus_epi16 cats_v_packus16
 #define _mm_packs_epi32 cats_v_packs32
 #define _mm_srli_si128(a, n) (cats_v_srli_si128_8(a))   /* only the 8-byte shift is used */
+#endif
+
+#ifdef CATS_SIMD128
+#if defined(__GNUC__) || defined(__clang__)
+#define CATS_SSE_AI static inline __attribute__((always_inline))
+#else
+#define CATS_SSE_AI static inline
+#endif
+/* the first 8 bytes of 16 lines -> 8 vectors, one per column */
+static inline void cats_t16x8(const uint8_t *p, ptrdiff_t stride, __m128i o[8])
+{
+  __m128i a[8], b[4], c[4];
+  for (int i = 0; i < 8; i++, p += 2 * stride) a[i] = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)p), _mm_loadl_epi64((const __m128i *)(p + stride)));
+  for (int j = 0; j < 4; j++) { b[j] = _mm_unpacklo_epi16(a[2 * j], a[2 * j + 1]); c[j] = _mm_unpackhi_epi16(a[2 * j], a[2 * j + 1]); }
+  for (int j = 0; j < 2; j++) {
+    const __m128i *t = j ? c : b;
+    const __m128i x0 = _mm_unpacklo_epi32(t[0], t[1]), y0 = _mm_unpacklo_epi32(t[2], t[3]), x1 = _mm_unpackhi_epi32(t[0], t[1]), y1 = _mm_unpackhi_epi32(t[2], t[3]);
+    o[4 * j] = _mm_unpacklo_epi64(x0, y0); o[4 * j + 1] = _mm_unpackhi_epi64(x0, y0);
+    o[4 * j + 2] = _mm_unpacklo_epi64(x1, y1); o[4 * j + 3] = _mm_unpackhi_epi64(x1, y1);
+  }
+}
+/* the inverse: 8 columns -> the first 8 bytes of 16 lines */
+static inline void cats_t8x16(const __m128i v[8], uint8_t *p, ptrdiff_t stride)
+{
+  for (int h = 0; h < 2; h++) {
+    __m128i a = h ? _mm_unpackhi_epi8(v[0], v[1]) : _mm_unpacklo_epi8(v[0], v[1]), b = h ? _mm_unpackhi_epi8(v[2], v[3]) : _mm_unpacklo_epi8(v[2], v[3]);
+    __m128i c = h ? _mm_unpackhi_epi8(v[4], v[5]) : _mm_unpacklo_epi8(v[4], v[5]), d = h ? _mm_unpackhi_epi8(v[6], v[7]) : _mm_unpacklo_epi8(v[6], v[7]);
+    __m128i l0 = _mm_unpacklo_epi16(a, b), l1 = _mm_unpackhi_epi16(a, b), r0 = _mm_unpacklo_epi16(c, d), r1 = _mm_unpackhi_epi16(c, d), w[4];
+    w[0] = _mm_unpacklo_epi32(l0, r0);
+    w[1] = _mm_unpackhi_epi32(l0, r0);
+    w[2] = _mm_unpacklo_epi32(l1, r1);
+    w[3] = _mm_unpackhi_epi32(l1, r1);
+    for (int i = 0; i < 4; i++, p += 2 * stride) {
+      _mm_storel_epi64((__m128i *)p, w[i]);
+      _mm_storel_epi64((__m128i *)(p + stride), _mm_unpackhi_epi64(w[i], w[i]));
+    }
+  }
+}
 #endif
 
 #endif /* CATS_SIMD128_H */

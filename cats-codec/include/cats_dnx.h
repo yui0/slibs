@@ -2912,431 +2912,13 @@ static inline int cats_dnx_decode_mov(const uint8_t *p, size_t n, unsigned compa
   free(raw);
   return rc;
 }
-/* Wrap fixed-size uniform DNx frames without recompression, validating unit
- * pairing and metadata. Only local complete frames, one video track. */
-static inline int cats_dnx_wrap_mov(const uint8_t *p, size_t n, unsigned fps_num, unsigned fps_den,
-                                    uint8_t **out, size_t *bytes)
-{
-  if (!p || !out || !bytes || !fps_num || !fps_den)return -1;
-  cats_dnx_info i;
-  size_t ub;
-  unsigned par, rows, hd;
-  int rc = cats_dnx__parse_unit(p, n, 1, &i, &ub, &par, &rows, &hd);
-  if (rc)return rc;
-  size_t fb = i.frame_bytes;
-  if (n % fb)return -1;
-  for (size_t at = 0; at < n; at += ub) {
-    cats_dnx_info cur;
-    size_t u;
-    unsigned pa, r, h;
-    rc = cats_dnx__parse_unit(p + at, n - at, 1, &cur, &u, &pa, &r, &h);
-    if (rc || u != ub || !cats_dnx__same(&i, &cur) || cur.field_order != (i.field_order && at % fb ? 3 - i.field_order : i.field_order))return -1;
-  }
-  cats_dnx_config c = {i.width, i.height, i.cid, i.bit_depth, fps_num, fps_den, 0, 1};
-  return cats_dnx__mux_mov_mode(p, fb, n / fb, &c, i.field_order, out, bytes);
-}
+
 
 /* v1703: fixed-size VC-3 picture streaming with reusable transform workspace.
  * No external encoder/muxer, seeking, or clip-sized PCM/video buffer.
  * All pictures are independently coded; rate is fixed by CID and cadence. */
 #define CATS_DNX_FRAGMENT_OVERHEAD_V1703 108u
 
-typedef struct {
-  cats_dnx_options options;
-  cats_dnx__dct_context dct;
-  int16_t *coefficients;
-  uint16_t *qmap,*field;
-  size_t *row_bits;
-  size_t frame_samples, frame_bytes, max_wire_bytes;
-  uint32_t timescale, delta;
-  unsigned fragmented;
-  uint64_t frames, total_payload, total_bytes;
-} cats_dnx_stream_v1703;
-typedef struct {
-  uint64_t frame_index, decode_time;
-  size_t bytes, payload_bytes, wire_bytes, init_bytes;
-  cats_dnx_ex_stats coding;
-} cats_dnx_stream_packet_v1703;
-
-static inline void cats_dnx_stream_destroy_v1703(cats_dnx_stream_v1703 *s)
-{
-  if (!s)return;
-  free(s->coefficients);
-  free(s->qmap);
-  free(s->field);
-  free(s->row_bits);
-  memset(s, 0, sizeof(*s));
-}
-/* Fresh state only. A successful init owns scratch; do not copy the live
- * state. max_wire_bytes excludes the one-time MOV initialization segment.
- * Zero cap disables it. On failure the caller's state is untouched. */
-static inline int cats_dnx_stream_init_v1703(cats_dnx_stream_v1703 *s, const cats_dnx_options *o,
-    unsigned fragmented, size_t max_wire_bytes)
-{
-  const cats_dnx__profile *p = cats_dnx__validate_ex(o);
-  if (!s || !p || fragmented > 1)return -1;
-  cats_dnx_stream_v1703 t;
-  memset(&t, 0, sizeof(t));
-  t.options = *o;
-  t.fragmented = fragmented;
-  t.frame_samples = cats_dnx_frame_samples_ex(o);
-  t.frame_bytes = cats_dnx_frame_bytes_ex(o);
-  t.max_wire_bytes = max_wire_bytes;
-  size_t extra = fragmented ? CATS_DNX_FRAGMENT_OVERHEAD_V1703 : 0;
-  if (!t.frame_samples || !t.frame_bytes || t.frame_bytes > UINT32_MAX - extra)return -3;
-  if (max_wire_bytes && t.frame_bytes + extra > max_wire_bytes)return -3;
-  unsigned gcd = cats_dnx__gcd(o->config.fps_num, o->config.fps_den);
-  t.timescale = o->config.fps_num / gcd;
-  t.delta = o->config.fps_den / gcd;
-  unsigned h = o->config.height / (o->field_order ? 2u : 1u), mw = (o->config.width + 15u) / 16u, mh = (h + 15u) / 16u;
-  size_t count = (size_t)mw * mh, permb = (p->chroma444 ? 12u : 8u) * 64u;
-  if (count > SIZE_MAX / permb / sizeof(int16_t) || t.frame_bytes / (o->field_order ? 2u : 1u) <= cats_dnx__header_size(h) +4u)return -3;
-  t.coefficients = (int16_t*)malloc(count * permb * sizeof(*t.coefficients));
-  t.qmap = (uint16_t*)malloc(count * sizeof(*t.qmap));
-  t.row_bits = (size_t*)malloc(mh * sizeof(*t.row_bits));
-  if (o->field_order)t.field = (uint16_t *)malloc(t.frame_samples * sizeof(*t.field) / 2u);
-  if (!t.coefficients || !t.qmap || !t.row_bits || (o->field_order && !t.field)) {
-    cats_dnx_stream_destroy_v1703(&t);
-    return -2;
-  }
-  cats_dnx__dct_init(&t.dct);
-  *s = t;
-  return 0;
-}
-/* Change only row optimization/cap between pictures. CID, dimensions and
- * timing remain fixed for the whole track. Invalid controls are atomic. */
-static inline int cats_dnx_stream_set_control_v1703(cats_dnx_stream_v1703 *s, unsigned adaptive_rows, size_t max_wire_bytes)
-{
-  if (!s || !s->coefficients || adaptive_rows > CATS_DNX_ROWS_PIXELS_V1740)return -1;
-  if (max_wire_bytes && s->frame_bytes + (s->fragmented ? CATS_DNX_FRAGMENT_OVERHEAD_V1703 : 0) > max_wire_bytes)return -3;
-  s->options.adaptive_rows = adaptive_rows;
-  s->max_wire_bytes = max_wire_bytes;
-  return 0;
-}
-static inline int cats_dnx__fragment_header_v1703(uint8_t *dst, size_t bytes, uint32_t sequence, uint64_t decode_time, uint32_t delta)
-{
-  if (!dst || bytes > UINT32_MAX - CATS_DNX_FRAGMENT_OVERHEAD_V1703 || !sequence || !delta)return -1;
-  cats_dnx__mov_buf b = {dst, 0, CATS_DNX_FRAGMENT_OVERHEAD_V1703, 0};
-  size_t moof = cats_dnx__mov_box(&b, "moof"), a = cats_dnx__mov_box(&b, "mfhd");
-  cats_dnx__mov_uint(&b, 4, 0);
-  cats_dnx__mov_uint(&b, 4, sequence);
-  cats_dnx__mov_end(&b, a);
-  size_t traf = cats_dnx__mov_box(&b, "traf");
-  a = cats_dnx__mov_box(&b, "tfhd");
-  cats_dnx__mov_uint(&b, 4, 0x00020000);
-  cats_dnx__mov_uint(&b, 4, 1);
-  cats_dnx__mov_end(&b, a);
-  a = cats_dnx__mov_box(&b, "tfdt");
-  cats_dnx__mov_uint(&b, 4, 0x01000000);
-  cats_dnx__mov_uint(&b, 4, (uint32_t)(decode_time >> 32));
-  cats_dnx__mov_uint(&b, 4, (uint32_t)decode_time);
-  cats_dnx__mov_end(&b, a);
-  a = cats_dnx__mov_box(&b, "trun");
-  cats_dnx__mov_uint(&b, 4, 0x00000701);
-  cats_dnx__mov_uint(&b, 4, 1);
-  cats_dnx__mov_uint(&b, 4, CATS_DNX_FRAGMENT_OVERHEAD_V1703);
-  cats_dnx__mov_uint(&b, 4, delta);
-  cats_dnx__mov_uint(&b, 4, (uint32_t)bytes);
-  cats_dnx__mov_uint(&b, 4, 0x02000000);
-  cats_dnx__mov_end(&b, a);
-  cats_dnx__mov_end(&b, traf);
-  cats_dnx__mov_end(&b, moof);
-  cats_dnx__mov_uint(&b, 4, (uint32_t)bytes + 8u);
-  cats_dnx__mov_bytes(&b, (const uint8_t*)"mdat", 4);
-  return b.failed || b.n != CATS_DNX_FRAGMENT_OVERHEAD_V1703 ? -3 : 0;
-}
-/* One tight host-endian uint16 picture. The output is malloc-owned. A MOV
- * packet contains init only on the first push, then exactly one moof/mdat.
- * No output/counters are published on failure (private scratch may change).
- * Do not alias state/input/output. The native encoder writes directly into
- * the packet payload; no second compressed frame copy is required. */
-static inline int cats_dnx_stream_push_v1703(cats_dnx_stream_v1703 *s, const uint16_t *src, size_t samples,
-    uint8_t **out, cats_dnx_stream_packet_v1703 *meta)
-{
-  if (!s || !s->coefficients || !src || !out || !meta || samples != s->frame_samples)return -1;
-  const cats_dnx__profile *p = cats_dnx__validate_ex(&s->options);
-  if (!p)return -1;
-  if (s->frames >= UINT32_MAX)return -3;
-  unsigned max = (1u << s->options.config.bit_depth) -1u;
-  for (size_t i = 0; i < samples; i++)if (src[i] > max)return -1;
-  size_t extra = s->fragmented ? CATS_DNX_FRAGMENT_OVERHEAD_V1703 : 0, wire = s->frame_bytes + extra, init_n = 0;
-  uint8_t *init = NULL,*packet = NULL;
-  int rc;
-  if (s->max_wire_bytes && wire > s->max_wire_bytes)return -3;
-  if (s->fragmented && !s->frames) {
-    rc = cats_dnx__mux_mov_mode_internal(NULL, s->frame_bytes, 0, &s->options.config, s->options.field_order, 1, &init, &init_n);
-    if (rc)return rc;
-  }
-  if (init_n > SIZE_MAX - wire || s->total_bytes > UINT64_MAX - wire - init_n || s->total_payload > UINT64_MAX - s->frame_bytes) {
-    free(init);
-    return -3;
-  }
-  size_t total = init_n + wire;
-  packet = (uint8_t*)calloc(total, 1);
-  if (!packet) {
-    free(init);
-    return -2;
-  }
-  if (init_n)memcpy(packet, init, init_n);
-  free(init);
-  uint64_t time = s->frames * s->delta;
-  if (s->fragmented) {
-    rc = cats_dnx__fragment_header_v1703(packet + init_n, s->frame_bytes, (uint32_t)(s->frames + 1), time, s->delta);
-    if (rc) {
-      free(packet);
-      return rc;
-    }
-  }
-  cats_dnx_config c = s->options.config;
-  c.height /= s->options.field_order ? 2u : 1u;
-  cats_dnx_ex_stats st = {{0, 0, 0, 0, 0, 2048, 0, 1}, 0, 0, 0, 0, 0, 0};
-  rc = cats_dnx__encode_picture_ex(src, &c, p, &s->options, &s->dct, s->coefficients, s->qmap, s->row_bits, s->field, packet + init_n + extra, s->frame_bytes, &st);
-  if (rc) {
-    free(packet);
-    return rc;
-  }
-  st.base.frames = 1;
-  st.base.bytes = s->frame_bytes;
-  cats_dnx_stream_packet_v1703 m = {s->frames, time, total, s->frame_bytes, wire, init_n, st};
-  s->frames++;
-  s->total_payload += s->frame_bytes;
-  s->total_bytes += total;
-  *out = packet;
-  *meta = m;
-  return 0;
-}
-/* Zero-copy reader of our own single-sample fragment layout, after init.
- * Validates fragment structure and coding-unit sizes/field pairing. Does
- * not replace a general MOV demuxer or validate every entropy code. */
-typedef struct {
-  const uint8_t *data;
-  size_t bytes;
-  uint64_t decode_time;
-  uint32_t duration, sequence;
-  cats_dnx_info info;
-} cats_dnx_fragment_sample_v1703;
-static inline int cats_dnx_fragment_read_v1703(const uint8_t *p, size_t n, unsigned compatibility, cats_dnx_fragment_sample_v1703 *out)
-{
-  if (!p || !out || compatibility > 1 || n < CATS_DNX_FRAGMENT_OVERHEAD_V1703)return -1;
-  cats_dnx__atom root = {p, n, 0}, moof, mdat, mfhd, traf, tfhd, tfdt, trun;
-  size_t pos = 0, a = 0, b = 0, moof_bytes;
-  if (cats_dnx__next_atom(&root, &pos, &moof) != 1 || moof.tag != 0x6d6f6f66)return -1;
-  moof_bytes = pos;
-  if (cats_dnx__next_atom(&root, &pos, &mdat) != 1 || mdat.tag != 0x6d646174 || pos != n || mdat.p != p + moof_bytes + 8u || moof_bytes + 8u != CATS_DNX_FRAGMENT_OVERHEAD_V1703)return -1;
-  if (cats_dnx__next_atom(&moof, &a, &mfhd) != 1 || mfhd.tag != 0x6d666864 || mfhd.n != 8 || cats_dnx__read32(mfhd.p) || !cats_dnx__read32(mfhd.p + 4) ||
-      cats_dnx__next_atom(&moof, &a, &traf) != 1 || traf.tag != 0x74726166 || a != moof.n)return -1;
-  if (cats_dnx__next_atom(&traf, &b, &tfhd) != 1 || tfhd.tag != 0x74666864 || tfhd.n != 8 || cats_dnx__read32(tfhd.p) != 0x00020000 || cats_dnx__read32(tfhd.p + 4) != 1 ||
-      cats_dnx__next_atom(&traf, &b, &tfdt) != 1 || tfdt.tag != 0x74666474 || tfdt.n != 12 || cats_dnx__read32(tfdt.p) != 0x01000000 ||
-      cats_dnx__next_atom(&traf, &b, &trun) != 1 || trun.tag != 0x7472756e || trun.n != 24 || b != traf.n)return -1;
-  if (cats_dnx__read32(trun.p) != 0x00000701 || cats_dnx__read32(trun.p + 4) != 1 || cats_dnx__read32(trun.p + 8) != moof_bytes + 8u ||
-      !cats_dnx__read32(trun.p + 12) || cats_dnx__read32(trun.p + 16) != mdat.n || cats_dnx__read32(trun.p + 20) != 0x02000000)return -1;
-  cats_dnx_info info;
-  size_t unit;
-  unsigned par, rows, head;
-  if (cats_dnx__parse_unit(mdat.p, mdat.n, compatibility, &info, &unit, &par, &rows, &head) || info.frame_bytes != mdat.n)return -1;
-  if (info.field_order) {
-    cats_dnx_info second;
-    size_t ub;
-    unsigned pa, r, h;
-    if (cats_dnx__parse_unit(mdat.p + unit, mdat.n - unit, compatibility, &second, &ub, &pa, &r, &h) || ub != unit || !cats_dnx__same(&info, &second) || second.field_order != 3 - info.field_order)return -1;
-  }
-  cats_dnx_fragment_sample_v1703 m = {mdat.p, mdat.n, cats_dnx__read64(tfdt.p + 4), cats_dnx__read32(trun.p + 12), cats_dnx__read32(mfhd.p + 4), info};
-  *out = m;
-  return 0;
-}
-
-/* v1770: variable-duration intra-picture stream and measured QSF portfolio.
- * DNx fixed CID sizes do not change: this selects quality, not an ABR mode.
- * Additional mask bits 0..3 select existing row optimizers to try. Baseline
- * is options.adaptive_rows and is always tried first. Ties retain baseline
- * (or first equally good candidate). All candidates are native encoded and
- * decoded; the original per-picture input is used for the exact integer SSE.
- */
-typedef struct {
-  cats_dnx_stream_v1703 core;
-  uint64_t decode_time;
-  unsigned candidate_mask;
-} cats_dnx_timed_stream_v1770;
-typedef struct {
-  cats_dnx_stream_packet_v1703 packet;
-  uint32_t duration;
-  unsigned baseline_mode, selected_mode, evaluated_mask;
-  uint64_t sse[4]; /* valid only for corresponding evaluated_mask bits */
-} cats_dnx_timed_report_v1770;
-
-static inline void cats_dnx_timed_stream_destroy_v1770(cats_dnx_timed_stream_v1770 *s)
-{
-  if (s) {
-    cats_dnx_stream_destroy_v1703(&s->core);
-    memset(s, 0, sizeof(*s));
-  }
-}
-static inline int cats_dnx_timed_stream_init_v1770(cats_dnx_timed_stream_v1770 *s,
-    const cats_dnx_options *o, unsigned fragmented, size_t max_wire_bytes, uint32_t timescale, unsigned candidate_mask)
-{
-  if (!s || !o || candidate_mask > 15)return -1;
-  uint32_t scale, delta;
-  int rc = cats_dnx__timing_v1770(o->config.fps_num, o->config.fps_den, timescale, &scale, &delta);
-  if (rc)return rc;
-  if (scale > 1000000000u)return -1;
-  cats_dnx_timed_stream_v1770 t;
-  memset(&t, 0, sizeof(t));
-  rc = cats_dnx_stream_init_v1703(&t.core, o, fragmented, max_wire_bytes);
-  if (rc)return rc;
-  t.core.timescale = scale;
-  t.core.delta = delta;
-  t.candidate_mask = candidate_mask;
-  *s = t;
-  return 0;
-}
-static inline int cats_dnx_timed_stream_set_control_v1770(cats_dnx_timed_stream_v1770 *s,
-    unsigned baseline_mode, unsigned candidate_mask, size_t max_wire_bytes)
-{
-  if (!s || candidate_mask > 15)return -1;
-  int rc = cats_dnx_stream_set_control_v1703(&s->core, baseline_mode, max_wire_bytes);
-  if (!rc)s->candidate_mask = candidate_mask;
-  return rc;
-}
-/* One complete picture and positive duration in ticks. Output malloc-owned.
- * An error leaves published output/report/counters unchanged; scratch may change.
- * Raw DNx contains no per-picture timestamp; retain the durations externally.
- */
-static inline int cats_dnx_timed_stream_push_v1770(cats_dnx_timed_stream_v1770 *s,
-    const uint16_t *src, size_t samples, uint32_t duration, uint8_t **out, cats_dnx_timed_report_v1770 *report)
-{
-  if (!s || !src || !out || !report || !duration || s->candidate_mask > 15)return -1;
-  cats_dnx_stream_v1703 *c = &s->core;
-  const cats_dnx__profile *p = cats_dnx__validate_ex(&c->options);
-  if (!p || !c->coefficients || samples != c->frame_samples)return -1;
-  if (c->frames >= UINT32_MAX || s->decode_time > (uint64_t)INT64_MAX - duration)return -3;
-  unsigned max = (1u << c->options.config.bit_depth) -1;
-  for (size_t i = 0; i < samples; i++)if (src[i] > max)return -1;
-  if (samples > SIZE_MAX / 2 || samples > UINT64_MAX / ((uint64_t)max * max))return -3;
-  size_t extra = c->fragmented ? CATS_DNX_FRAGMENT_OVERHEAD_V1703 : 0, wire = c->frame_bytes + extra, init_n = 0;
-  if (c->max_wire_bytes && wire > c->max_wire_bytes)return -3;
-  uint8_t *init = NULL,*packet = NULL,*trial = NULL;
-  uint16_t *recon = NULL;
-  int rc = 0;
-  if (c->fragmented && !c->frames) {
-    /* Use the new exact timebase, even if nominal numerator was reduced. */
-    rc = cats_dnx__mux_mov_timed_internal_v1770(NULL, c->frame_bytes, 0, &c->options.config,
-         c->options.field_order, 1, c->timescale, NULL, &init, &init_n);
-    if (rc)return rc;
-  }
-  if (init_n > SIZE_MAX - wire || c->total_bytes > UINT64_MAX - wire - init_n || c->total_payload > UINT64_MAX - c->frame_bytes) {
-    free(init);
-    return -3;
-  }
-  size_t total = init_n + wire;
-  packet = (uint8_t*)calloc(total, 1);
-  if (!packet) {
-    free(init);
-    return -2;
-  }
-  if (init_n)memcpy(packet, init, init_n);
-  free(init);
-  uint8_t *best = packet + init_n + extra;
-  cats_dnx_timed_report_v1770 r;
-  memset(&r, 0, sizeof(r));
-  unsigned baseline = c->options.adaptive_rows, mask = s->candidate_mask | (1u << baseline);
-  cats_dnx_config cfg = c->options.config;
-  cfg.height /= c->options.field_order ? 2u : 1u;
-  cats_dnx_options opt = c->options;
-  cats_dnx_ex_stats chosen = {{0, 0, 0, 0, 0, 2048, 0, 1}, 0, 0, 0, 0, 0, 0};
-  if (c->fragmented) {
-    rc = cats_dnx__fragment_header_v1703(packet + init_n, c->frame_bytes, (uint32_t)(c->frames + 1), s->decode_time, duration);
-    if (rc)goto done;
-  }
-  r.baseline_mode = baseline;
-  r.selected_mode = baseline;
-  r.duration = duration;
-  for (unsigned i = 0; i < 4; i++)r.sse[i] = UINT64_MAX;
-  if (mask != (1u << baseline)) {
-    trial = (uint8_t*)malloc(c->frame_bytes);
-    if (!trial) {
-      rc = -2;
-      goto done;
-    }
-  }
-  for (unsigned j = 0; j < 4; j++) {
-    unsigned mode = (baseline + j) % 4;
-    if (!(mask & (1u << mode)))continue;
-    uint8_t *dest = j ? trial : best;
-    opt.adaptive_rows = mode;
-    memset(dest, 0, c->frame_bytes);
-    cats_dnx_ex_stats st = {{0, 0, 0, 0, 0, 2048, 0, 1}, 0, 0, 0, 0, 0, 0};
-    rc = cats_dnx__encode_picture_ex(src, &cfg, p, &opt, &c->dct, c->coefficients, c->qmap, c->row_bits, c->field, dest, c->frame_bytes, &st);
-    if (rc)goto done;
-    size_t n = 0;
-    rc = cats_dnx_decode_stream(dest, c->frame_bytes, cfg.compatibility, samples * 2, &recon, &n, NULL);
-    if (rc || n != samples) {
-      if (!rc)rc = -3;
-      goto done;
-    }
-    uint64_t err = 0;
-    for (size_t k = 0; k < n; k++) {
-      int64_t d = (int64_t)src[k] - recon[k];
-      err += (uint64_t)(d * d);
-    }
-    free(recon);
-    recon = NULL;
-    r.sse[mode] = err;
-    r.evaluated_mask |= 1u << mode;
-    if (!j || err < r.sse[r.selected_mode]) {
-      if (j)memcpy(best, dest, c->frame_bytes);
-      r.selected_mode = mode;
-      chosen = st;
-    }
-  }
-  chosen.base.frames = 1;
-  chosen.base.bytes = c->frame_bytes;
-  r.packet.frame_index = c->frames;
-  r.packet.decode_time = s->decode_time;
-  r.packet.bytes = total;
-  r.packet.payload_bytes = c->frame_bytes;
-  r.packet.wire_bytes = wire;
-  r.packet.init_bytes = init_n;
-  r.packet.coding = chosen;
-  c->frames++;
-  c->total_payload += c->frame_bytes;
-  c->total_bytes += total;
-  s->decode_time += duration;
-  *out = packet;
-  *report = r;
-  packet = NULL;
-  rc = 0;
-done: free(recon);
-  free(trial);
-  free(packet);
-  return rc;
-}
-/* Rewrap equal-format complete pictures into a conventional timed MOV.
- * A caller supplies range explicitly (legacy wrap assumes limited range).
- * NULL durations with count 0 selects nominal cadence, otherwise exact count.
- * Same 32-bit atom/offset/track-duration limits as the legacy MOV writer.
- */
-static inline int cats_dnx_wrap_timed_mov_v1770(const uint8_t *src, size_t bytes,
-    unsigned fps_num, unsigned fps_den, uint32_t timescale, unsigned full_range,
-    const uint32_t *durations, size_t count, uint8_t **out, size_t *out_bytes)
-{
-  if (!src || !bytes || !out || !out_bytes || !fps_num || !fps_den || full_range > 1 || (!durations && count))return -1;
-  cats_dnx_info i;
-  size_t ub;
-  unsigned par, rows, hd;
-  int rc = cats_dnx__parse_unit(src, bytes, 1, &i, &ub, &par, &rows, &hd);
-  if (rc)return rc;
-  size_t fb = i.frame_bytes;
-  if (!fb || bytes % fb || (durations && count != bytes / fb))return -1;
-  for (size_t at = 0; at < bytes; at += ub) {
-    cats_dnx_info cur;
-    size_t u;
-    unsigned pa, r, h;
-    rc = cats_dnx__parse_unit(src + at, bytes - at, 1, &cur, &u, &pa, &r, &h);
-    if (rc || u != ub || !cats_dnx__same(&i, &cur) || cur.field_order != (i.field_order && at % fb ? 3 - i.field_order : i.field_order))return -1;
-  }
-  cats_dnx_config cfg = {i.width, i.height, i.cid, i.bit_depth, fps_num, fps_den, full_range, 1};
-  return cats_dnx__mux_mov_timed_internal_v1770(src, fb, bytes / fb, &cfg, i.field_order, 0, timescale, durations, out, out_bytes);
-}
 
 #ifdef __cplusplus
 }
@@ -3593,26 +3175,210 @@ static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t
   }
 }
 #endif
+/* ---- RGBA8 frames <-> planar YUV in uint16_t, limited range (identical in each header; defined once) ---- */
+#ifndef CATS_COMMON_YUV16_V1
+#define CATS_COMMON_YUV16_V1
+/* matrix: 5/6 = BT.601, 9 = BT.2020, anything else BT.709 (H.273 numbers) */
+static inline void cats__yuv_coeffs(unsigned matrix, double *kr, double *kb)
+{
+  *kr = matrix == 5 || matrix == 6 ? 0.299 : matrix == 9 ? 0.2627 : 0.2126;
+  *kb = matrix == 5 || matrix == 6 ? 0.114 : matrix == 9 ? 0.0593 : 0.0722;
+}
+/* All frames of v as Y, Cb, Cr planes with chroma subsampled by hs x vs (1 or 2). NULL: no memory or too large. */
+static inline uint16_t *cats__video_to_yuv16(const cats_video *v, unsigned hs, unsigned vs, unsigned depth, unsigned matrix, size_t *samples)
+{
+  size_t w = v->width, h = v->height, cw = (w + hs - 1) / hs, ch = (h + vs - 1) / vs, one = w * h + 2 * cw * ch;
+  if (!one || v->frames > (SIZE_MAX / 8) / one) return NULL;
+  uint16_t *out = (uint16_t *)malloc(one * v->frames * sizeof *out);
+  double kr, kb;
+  float unit = (float)(1u << (depth - 8));
+  if (!out) return NULL;
+  cats__yuv_coeffs(matrix, &kr, &kb);
+  const float yr = (float)(kr * 219 / 255) * unit, yb = (float)(kb * 219 / 255) * unit, yg = (float)((1 - kr - kb) * 219 / 255) * unit;
+  const float cu = (float)(112 / 255.0 / (1 - kb)) * unit, cv = (float)(112 / 255.0 / (1 - kr)) * unit;
+  const float fr = (float)kr, fb = (float)kb, fg = (float)(1 - kr - kb), y0 = 16 * unit + 0.5f, c0 = 128 * unit + 0.5f;
+  for (size_t f = 0; f < v->frames; f++) {
+    const uint8_t *src = v->rgba + f * w * h * 4;
+    uint16_t *py = out + f * one, *pu = py + w * h, *pv = pu + cw * ch;
+    for (size_t i = 0; i < w * h; i++) {
+      const uint8_t *p = src + i * 4;
+      py[i] = (uint16_t)(y0 + yr * p[0] + yg * p[1] + yb * p[2]);
+    }
+    for (size_t y = 0; y < ch; y++) {
+      for (size_t x = 0; x < cw; x++) {
+        unsigned r = 0, g = 0, b = 0, n = 0;
+        for (size_t sy = y * vs; sy < y * vs + vs && sy < h; sy++) {
+          for (size_t sx = x * hs; sx < x * hs + hs && sx < w; sx++, n++) {
+            const uint8_t *p = src + (sy * w + sx) * 4;
+            r += p[0];
+            g += p[1];
+            b += p[2];
+          }
+        }
+        float k = 1.0f / (float)n, luma = (fr * (float)r + fg * (float)g + fb * (float)b) * k;
+        pu[y * cw + x] = (uint16_t)(c0 + cu * ((float)b * k - luma));
+        pv[y * cw + x] = (uint16_t)(c0 + cv * ((float)r * k - luma));
+      }
+    }
+  }
+  *samples = one * v->frames;
+  return out;
+}
+/* One planar frame to RGBA8. alpha: optional plane of adepth bits. */
+static inline void cats__yuv16_to_rgba(const uint16_t *yuv, unsigned w, unsigned h, unsigned hs, unsigned vs, unsigned depth, unsigned matrix, int full,
+                                       const uint16_t *alpha, unsigned adepth, uint8_t *rgba)
+{
+  size_t cw = ((size_t)w + hs - 1) / hs, ch = ((size_t)h + vs - 1) / vs;
+  const uint16_t *pu = yuv + (size_t)w * h, *pv = pu + cw * ch;
+  double kr, kb, unit = (double)(1u << (depth - 8)), top = (double)((1u << depth) - 1);
+  cats__yuv_coeffs(matrix, &kr, &kb);
+  const float ys = (float)(full ? 255 / top : 255 / (219 * unit)), cs = (float)(full ? 255 / top : 255 / (224 * unit));
+  const float y0 = full ? 0 : (float)(16 * unit), c0 = (float)(128 * unit);
+  const float rv = (float)(2 * (1 - kr)) * cs, bu = (float)(2 * (1 - kb)) * cs;
+  const float gu = (float)(kb / (1 - kr - kb)) * bu, gv = (float)(kr / (1 - kr - kb)) * rv;
+  for (size_t y = 0; y < h; y++) {
+    for (size_t x = 0; x < w; x++) {
+      size_t c = y / vs * cw + x / hs, i = y * w + x;
+      float l = ((float)yuv[i] - y0) * ys + 0.5f, u = (float)pu[c] - c0, v = (float)pv[c] - c0, q[3];
+      q[0] = l + rv * v;
+      q[1] = l - gu * u - gv * v;
+      q[2] = l + bu * u;
+      for (unsigned k = 0; k < 3; k++) rgba[i * 4 + k] = (uint8_t)(q[k] < 0 ? 0 : q[k] > 255 ? 255 : q[k]);
+      rgba[i * 4 + 3] = alpha ? (uint8_t)((alpha[i] * 255u + (1u << (adepth - 1))) / ((1u << adepth) - 1)) : 255;
+    }
+  }
+}
+static inline int cats__video_alloc(cats_video *v, unsigned w, unsigned h, size_t frames, uint32_t num, uint32_t den)
+{
+  size_t one = (size_t)w * h * 4;
+  if (!one || !frames || one / 4 / w != h || frames > ((size_t)1 << 32) / one) return CATS_ERR_DECODE;
+  v->rgba = (uint8_t *)malloc(one * frames);
+  if (!v->rgba) return CATS_ERR_NOMEM;
+  v->width = w;
+  v->height = h;
+  v->frames = frames;
+  v->fps_num = num && den ? num : 25;
+  v->fps_den = num && den ? den : 1;
+  return CATS_OK;
+}
+static inline int cats__video_ok(const cats_video *in, uint8_t **out, size_t *out_n)
+{
+  return in && in->rgba && in->width && in->height && in->frames && out && out_n;
+}
+static inline void cats__video_fps(const cats_video *in, unsigned *num, unsigned *den)
+{
+  int ok = in->fps_num && in->fps_den;
+  *num = ok ? in->fps_num : 25;
+  *den = ok ? in->fps_den : 1;
+}
+/* options->quality 1..100 (0 or no options: def) to a quantiser between worst (1) and best (100) */
+static inline unsigned cats__quant(const cats_options *opt, int def, unsigned best, unsigned worst)
+{
+  int q = opt && opt->quality > 0 ? opt->quality : def;
+  if (q > 100) q = 100;
+  return best + (unsigned)((worst - best) * (unsigned)(100 - q) + 49) / 99;
+}
+#endif /* CATS_COMMON_YUV16_V1 */
+/* Frame rate of the first video track of a QuickTime/MP4 file: its media timescale over the first sample's duration. */
+#ifndef CATS_COMMON_MOV_FPS_V1
+#define CATS_COMMON_MOV_FPS_V1
+static inline void cats__mov_fps(const uint8_t *p, size_t n, uint32_t *num, uint32_t *den)
+{
+#define CATS__BE32(q) ((uint32_t)(q)[0] << 24 | (uint32_t)(q)[1] << 16 | (uint32_t)(q)[2] << 8 | (q)[3])
+  uint32_t scale = 0;
+  size_t at = 0, end = n;
+  while (end - at >= 8) {
+    uint64_t size = CATS__BE32(p + at);
+    const uint8_t *t = p + at + 4;
+    size_t head = 8;
+    if (size == 1 && end - at >= 16) {
+      size = (uint64_t)CATS__BE32(p + at + 8) << 32 | CATS__BE32(p + at + 12);
+      head = 16;
+    } else if (!size) size = end - at;
+    if (size < head || size > end - at) return;
+    if (!memcmp(t, "moov", 4) || !memcmp(t, "trak", 4) || !memcmp(t, "mdia", 4) || !memcmp(t, "minf", 4) || !memcmp(t, "stbl", 4)) {
+      at += head; /* containers: walk their children in place */
+      continue;
+    }
+    if (!memcmp(t, "mdhd", 4) && size >= 32) scale = CATS__BE32(p + at + (p[at + 8] ? 28 : 20));
+    if (!memcmp(t, "stts", 4) && size >= 24 && scale) {
+      uint32_t d = CATS__BE32(p + at + 20), a = scale, b = d;
+      if (!d) return;
+      while (b) {
+        uint32_t r = a % b;
+        a = b;
+        b = r;
+      }
+      *num = scale / a;
+      *den = d / a;
+      return;
+    }
+    at += (size_t)size;
+  }
+#undef CATS__BE32
+}
+#endif /* CATS_COMMON_MOV_FPS_V1 */
 #ifndef CATS_DNX_API_V1
 #define CATS_DNX_API_V1
 
 static inline int cats_dnx_video_decode(const uint8_t *src, size_t n, cats_video *out)
 {
-  (void)src;
-  (void)n;
-  if (out) {
-    memset(out, 0, sizeof *out);
+  cats_dnx_info info;
+  uint16_t *yuv = NULL;
+  size_t samples = 0;
+  uint32_t num = 0, den = 0;
+  int rc;
+  if (!src || !out) return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  if (n < 640) return CATS_ERR_FORMAT;
+  int raw = !src[0] && !src[1] && src[2] == 2 && src[3] == 0x80;
+  if (!raw && memcmp(src + 4, "ftyp", 4) && memcmp(src + 4, "moov", 4) && memcmp(src + 4, "mdat", 4) && memcmp(src + 4, "wide", 4) && memcmp(src + 4, "free", 4))
+    return CATS_ERR_FORMAT;
+  memset(&info, 0, sizeof info);
+  rc = raw ? cats_dnx_decode_stream(src, n, CATS_DNX_STANDARD, (size_t)1 << 32, &yuv, &samples, &info)
+           : cats_dnx_decode_mov(src, n, CATS_DNX_STANDARD, (size_t)1 << 32, &yuv, &samples, &info);
+  if (rc) return raw ? CATS_ERR_DECODE : CATS_ERR_FORMAT;
+  if (!raw) cats__mov_fps(src, n, &num, &den);
+  rc = info.frames ? cats__video_alloc(out, info.width, info.height, info.frames, num, den) : CATS_ERR_DECODE;
+  if (!rc) {
+    size_t px = (size_t)info.width * info.height;
+    for (size_t f = 0; f < info.frames; f++) {
+      const uint16_t *p = yuv + f * info.samples_per_frame;
+      uint8_t *q = out->rgba + f * px * 4;
+      if (!info.rgb) {
+        cats__yuv16_to_rgba(p, info.width, info.height, info.chroma444 ? 1 : 2, 1, info.bit_depth, 1, 0, NULL, 8, q);
+        continue;
+      }
+      for (size_t i = 0; i < px; i++, q += 4) {
+        for (unsigned k = 0; k < 3; k++) q[k] = (uint8_t)(p[k * px + i] >> (info.bit_depth - 8));
+        q[3] = 255;
+      }
+    }
   }
-  return CATS_ERR_UNSUPPORTED;
+  free(yuv);
+  return rc;
 }
 
+/* QuickTime with DNxHR (BT.709 4:2:2). quality: 1-59 SQ 8 bit, 60-84 HQ 8 bit, 85-100 HQX 10 bit; default HQ. */
 static inline int cats_dnx_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
-  (void)in;
-  (void)opt;
-  (void)out;
-  (void)out_n;
-  return CATS_ERR_UNSUPPORTED;
+  cats_dnx_config c;
+  cats_dnx_stats st;
+  size_t samples;
+  int q = opt && opt->quality > 0 ? opt->quality : 75;
+  if (!cats__video_ok(in, out, out_n)) return CATS_ERR_ARG;
+  memset(&c, 0, sizeof c);
+  c.width = in->width;
+  c.height = in->height;
+  c.cid = q >= 85 ? 1271 : q >= 60 ? 1272 : 1273;
+  c.bit_depth = q >= 85 ? 10 : 8;
+  cats__video_fps(in, &c.fps_num, &c.fps_den);
+  if (!cats_dnx__validate(&c)) return CATS_ERR_UNSUPPORTED; /* DNxHR starts at 256x120 */
+  uint16_t *yuv = cats__video_to_yuv16(in, 2, 1, c.bit_depth, 1, &samples);
+  if (!yuv) return CATS_ERR_NOMEM;
+  int rc = cats_dnx_encode_mov(yuv, samples, in->frames, &c, out, out_n, &st);
+  free(yuv);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 #endif /* CATS_DNX_API_V1 */
 

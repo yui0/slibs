@@ -64,8 +64,7 @@ typedef struct {
   double frame_out[2][CATS_WMAV_MAXN * 2];
   int high_coded[2][CATS_WMAV_MAXHIGH], high_val[2][CATS_WMAV_MAXHIGH];
   double *window[CATS_WMAV_NSIZES];
-  double *fft_work; /* real and imaginary buffers shared by successive blocks */
-  double *pre[CATS_WMAV_NSIZES], *post[CATS_WMAV_NSIZES];   /* IMDCT twiddles: cos, sin pairs */
+  double mdct_work[CATS_WMAV_MAXN];
   double noise_tab[CATS_WMAV_NOISE];
   int noise_index;
   double noise_mult;
@@ -102,13 +101,10 @@ static inline void cats_wmav_free(cats_wmav *d)
   free(d->hgain_trie.node);
   for (int i = 0; i < CATS_WMAV_NSIZES; i++) {
     free(d->window[i]);
-    free(d->pre[i]);
-    free(d->post[i]);
   }
   free(d->last);
   free(d->pcm);
   free(d->pcm64);
-  free(d->fft_work);
   free(d);
 }
 
@@ -151,8 +147,6 @@ static inline cats_wmav *cats_wmav_new(const uint8_t *extra, size_t extra_n, uns
   if (extra_n >= 8 && flags2 == 0xd && d->use_var) d->use_var = 0;
   d->frame_len_bits = rate <= 16000 ? 9 : rate <= 22050 ? 10 : 11;
   d->frame_len = 1 << d->frame_len_bits;
-  d->fft_work = (double *)malloc((size_t)4 * d->frame_len * sizeof(double));
-  if (!d->fft_work) goto fail;
   if (d->use_var) {
     int nb = (int)((flags2 >> 3) & 3) + 1;
     if (bit_rate / ch >= 32000) nb += 2;
@@ -208,20 +202,11 @@ static inline cats_wmav *cats_wmav_new(const uint8_t *extra, size_t extra_n, uns
       if (end > start && j < CATS_WMAV_MAXHIGH) d->exp_high_bands[k][j++] = end - start;
     }
     d->exp_high_sizes[k] = j;
-    /* sine window of block_len taps, IMDCT twiddles of order block_len */
+    /* sine window of block_len taps */
     d->window[k] = (double *)malloc((size_t)block_len * sizeof(double));
-    d->pre[k] = (double *)malloc((size_t)block_len * 2 * sizeof(double));
-    d->post[k] = (double *)malloc((size_t)block_len * 2 * sizeof(double));
-    if (!d->window[k] || !d->pre[k] || !d->post[k]) goto fail;
-    const double pi = 3.14159265358979323846264338327950288, aa = block_len / 2.0 + 0.5;
-    for (int i = 0; i < block_len; i++) {
-      d->window[k][i] = sin(pi * (i + 0.5) / (2.0 * block_len));
-      double ph = pi * aa * i / block_len;
-      d->pre[k][2 * i] = cos(ph); d->pre[k][2 * i + 1] = sin(ph);
-      unsigned t = (unsigned)block_len / 2 + (unsigned)i;
-      ph = pi * (0.5 * t + 0.5 * aa) / block_len;
-      d->post[k][2 * i] = cos(ph); d->post[k][2 * i + 1] = sin(ph);
-    }
+    if (!d->window[k]) goto fail;
+    const double pi = 3.14159265358979323846264338327950288;
+    for (int i = 0; i < block_len; i++) d->window[k][i] = sin(pi * (i + 0.5) / (2.0 * block_len));
   }
   if (d->noise_coding) {
     d->noise_mult = 0.02;
@@ -254,7 +239,7 @@ fail:
 }
 
 /* ---- block decoding ---- */
-static const double cats_wmav__pow16[] = {0};
+
 static inline double cats_wmav__exp16(int i) { return pow(10.0, i / 16.0); }
 
 static inline int cats_wmav__decode_exp(cats_wmav *d, cats_wma__br *b, int ch)
@@ -304,17 +289,9 @@ static inline int cats_wmav__runlevel_decode(cats_wmav *d, cats_wma__br *b, int 
 /* y[0..2N): sum_k X[k] cos(pi/N (j + 1/2 + N/2)(k + 1/2)), scaled */
 static inline void cats_wmav__imdct(cats_wmav *d, int sz, const double *X, double *y, double scale)
 {
-  unsigned n = (unsigned)d->frame_len >> sz, len = 2 * n;
-  double *re = d->fft_work, *im = re + len;
-  const double *pre = d->pre[sz], *post = d->post[sz];
-  for (unsigned k = 0; k < n; k++) { re[k] = X[k] * pre[2 * k]; im[k] = X[k] * pre[2 * k + 1]; }
-  for (unsigned k = n; k < len; k++) re[k] = im[k] = 0;
-  cats_wma__ifft(re, im, len);
-  for (unsigned j = 0; j < n; j++) {
-    unsigned t = n / 2 + j;
-    y[n / 2 + j] = (re[t] * post[2 * j] - im[t] * post[2 * j + 1]) * scale;
-  }
-  for (unsigned i = 0; i < n / 2; i++) { y[i] = -y[n - 1 - i]; y[3 * n / 2 + i] = y[3 * n / 2 - 1 - i]; }
+  unsigned n = (unsigned)d->frame_len >> sz;
+  cats_mdct_inverse(X, n, y, d->mdct_work);
+  for (unsigned i = 0; i < 2 * n; i++) y[i] *= scale;
 }
 
 static inline void cats_wmav__window(cats_wmav *d, double *out)
@@ -533,13 +510,6 @@ static inline int cats_wmav__frame(cats_wmav *d, cats_wma__br *b, double *out)
   return 0;
 }
 
-/* bits [from, from+n) of src as a fresh MSB-first byte array position */
-static inline unsigned cats_wmav__bits(const uint8_t *s, size_t pos, unsigned n)
-{
-  unsigned v = 0;
-  while (n--) { v = v * 2 + ((s[pos >> 3] >> (7 - (pos & 7))) & 1u); pos++; }
-  return v;
-}
 
 static inline int cats_wmav_packet_f64(cats_wmav *d, const uint8_t *buf, size_t n, const double **pcm)
 {

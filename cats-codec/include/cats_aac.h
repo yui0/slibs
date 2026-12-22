@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "cats_mdct.h"
 #include "cats_ts.h"
 #include "cats_mkv.h"
 #ifdef __cplusplus
@@ -63,12 +64,13 @@ static inline void cats_aac__put(cats_aac__bw *b, unsigned n, unsigned v)
     b->bad = 1;
     return;
   }
-  for (unsigned i = n; i; i--) {
-    size_t at = b->bits / 8u;
-    unsigned sh = 7u-(unsigned)(b->bits % 8u);
-    if (sh == 7u)b->p[at] = 0;
-    b->p[at] |= (uint8_t)(((v >> (i - 1u)) & 1u) << sh);
-    b->bits++;
+  while (n) {
+    unsigned used = (unsigned)(b->bits & 7u), k = 8u - used < n ? 8u - used : n;
+    uint8_t *d = b->p + (b->bits >> 3);
+    if (!used)*d = 0;
+    n -= k;
+    *d |= (uint8_t)(((v >> n) & ((1u << k) - 1u)) << (8u - used - k));
+    b->bits += k;
   }
 }
 /* Normative codewords and lengths (ISO/IEC 13818-7 Table A.12).
@@ -264,11 +266,15 @@ static inline void cats_aac__pair(cats_aac__bw *b, int x, int y)
   if (a >= 16)cats_aac__escape(b, a);
   if (d >= 16)cats_aac__escape(b, d);
 }
-/* 2048-sample sine-window MDCT, 1024 bins. Recurrence avoids millions of
- * cos() calls. Input signed PCM magnitude is retained for AAC dequantization. */
+/* Encoder input: double at int16_t scale (high) or int16_t. */
+static inline double cats_aac__in(const void *pcm, unsigned high, size_t i)
+{
+  return high ? ((const double*)pcm)[i] : ((const int16_t*)pcm)[i];
+}
+/* 2048-sample sine-window MDCT, 1024 bins. Input signed PCM magnitude is retained for AAC dequantization. */
 static inline void cats_aac__mdct_ex_v1692(const void *pcm, unsigned high, size_t samples, unsigned ch, unsigned channel, size_t au, const double *win, double *v)
 {
-  double x[2048];
+  double x[2048], work[1024];
   size_t base = au ? (au - 1u) * 1024u : 0u;
   for (unsigned i = 0; i < 2048; i++) {
     size_t at = 0;
@@ -280,18 +286,10 @@ static inline void cats_aac__mdct_ex_v1692(const void *pcm, unsigned high, size_
       at = base + i;
       if (at < base)valid = 0;
     }
-    x[i] = (valid && at < samples ? (high ? ((const double*)pcm)[at * ch + channel] : ((const int16_t*)pcm)[at * ch + channel]) : 0) * win[i];
+    x[i] = (valid && at < samples ? cats_aac__in(pcm, high, at * ch + channel) : 0) * win[i];
   }
-  for (unsigned k = 0; k < 1024; k++) {
-    double step = 3.14159265358979323846 * (k + 0.5) / 1024.0, a = step * 512.5, c = cos(a), s = sin(a), cd = cos(step), sd = sin(step), sum = 0;
-    for (unsigned i = 0; i < 2048; i++) {
-      sum += x[i] * c;
-      double nc = c * cd - s * sd;
-      s = s * cd + c * sd;
-      c = nc;
-    }
-    v[k] = 2.0 * sum;
-  }
+  cats_mdct_forward(x, 1024, v, work);
+  for (unsigned k = 0; k < 1024; k++)v[k] *= 2.0;
 }
 static inline void cats_aac__mdct(const int16_t *pcm, size_t samples, unsigned ch, unsigned channel, size_t au, const double *win, double *v)
 {
@@ -457,30 +455,22 @@ static inline void cats_aac__ics(cats_aac__bw *b, const double *mag, const doubl
 }
 /* AAC transition windows have 448 flat/zero samples and a 128-sample
  * sine transition. Short MDCTs are centered at 448+128*w in the long input. */
-static inline void cats_aac__short_mdct(const int16_t *pcm, size_t samples, unsigned ch, unsigned channel, size_t au, double *v)
+static inline void cats_aac__short_mdct(const void *pcm, unsigned high, size_t samples, unsigned ch, unsigned channel, size_t au, double *v)
 {
-  double x[256], win[256];
+  double x[256], win[256], work[128];
   for (unsigned i = 0; i < 256; i++)win[i] = sin(3.14159265358979323846 * (i + 0.5) / 256.0);
   for (unsigned w = 0; w < 8; w++) {
     for (unsigned i = 0; i < 256; i++) {
       size_t at = au * 1024u+448u+128u * w + i;
-      x[i] = (at >= 1024u && at - 1024u < samples ? pcm[(at - 1024u) * ch + channel] : 0) * win[i];
+      x[i] = (at >= 1024u && at - 1024u < samples ? cats_aac__in(pcm, high, (at - 1024u) * ch + channel) : 0) * win[i];
     }
-    for (unsigned k = 0; k < 128; k++) {
-      double step = 3.14159265358979323846 * (k + 0.5) / 128.0, a = step * 64.5, c = cos(a), s = sin(a), cd = cos(step), sd = sin(step), sum = 0;
-      for (unsigned i = 0; i < 256; i++) {
-        sum += x[i] * c;
-        double nc = c * cd - s * sd;
-        s = s * cd + c * sd;
-        c = nc;
-      }
-      v[w * 128 + k] = 2.0 * sum;
-    }
+    cats_mdct_forward(x, 128, v + w * 128, work);
+    for (unsigned k = 0; k < 128; k++)v[w * 128 + k] *= 2.0;
   }
 }
 /* Conservative lookahead attack detection (128-sample energy steps). It is
  * independent of bitrate, ignores LFE, and does not switch for steady tones. */
-static inline int cats_aac__attack(const int16_t *pcm, size_t samples, unsigned ch, size_t au)
+static inline int cats_aac__attack(const void *pcm, unsigned high, size_t samples, unsigned ch, size_t au)
 {
   if (!au)return 0;
   size_t begin = au * 1024u-512u;
@@ -489,7 +479,7 @@ static inline int cats_aac__attack(const int16_t *pcm, size_t samples, unsigned 
     if (ch >= 6 && k == 3)continue;
     double prev = 0;
     for (size_t i = begin - 128u; i < begin; i++) {
-      double v = i < samples ? pcm[i * ch + k] : 0;
+      double v = i < samples ? cats_aac__in(pcm, high, i * ch + k) : 0;
       prev += v * v;
     }
     for (unsigned j = 0; j < 8; j++) {
@@ -497,7 +487,7 @@ static inline int cats_aac__attack(const int16_t *pcm, size_t samples, unsigned 
       size_t start = begin + j * 128u;
       for (unsigned i = 0; i < 128; i++) {
         size_t at = start + i;
-        double v = at < samples ? pcm[at * ch + k] : 0;
+        double v = at < samples ? cats_aac__in(pcm, high, at * ch + k) : 0;
         e += v * v;
       }
       if (e > 8388608.0 && e > 8.0 * (prev + 1.0))return 1;
@@ -638,9 +628,9 @@ static inline void cats_aac__adts(uint8_t *p, unsigned fi, unsigned ch, unsigned
  * reported; ADTS itself has no gapless trim signalling. bitrate is a ceiling
  * including ADTS header per frame, not an exact CBR average. Returns 0/-1/-2/-3
  * (success/invalid/allocation/size constraint); output unchanged on failure. */
-static inline int cats_aac__encode_adts(const int16_t *pcm, size_t pcm_samples, const cats_aac_config *c, uint8_t **out, size_t *out_bytes, cats_aac_stats *stats, unsigned adaptive, size_t window_counts[4])
+static inline int cats_aac__encode_adts(const void *pcm, unsigned high, size_t pcm_samples, const cats_aac_config *c, uint8_t **out, size_t *out_bytes, cats_aac_stats *stats, unsigned adaptive, size_t window_counts[4])
 {
-  if (!pcm || !c || !out || !out_bytes || (!c->channels || c->channels > 8) || !pcm_samples || pcm_samples % c->channels || pcm_samples > SIZE_MAX / sizeof(int16_t))return -1;
+  if (!pcm || !c || !out || !out_bytes || (!c->channels || c->channels > 8) || !pcm_samples || pcm_samples % c->channels || pcm_samples > SIZE_MAX / sizeof(double))return -1;
   unsigned fi = 0;
   while (fi < 13 && cats_aac__rates[fi] != c->sample_rate)fi++;
   if (fi == 13 || !c->bitrate || c->bitrate > (uint64_t)c->sample_rate * 6u * c->channels)return -1;
@@ -666,7 +656,7 @@ static inline int cats_aac__encode_adts(const int16_t *pcm, size_t pcm_samples, 
   size_t at = 0;
   for (size_t f = 0; f < aus; f++) {
     if (adaptive) {
-      int next = cats_aac__attack(pcm, samples, c->channels, f + 1u);
+      int next = cats_aac__attack(pcm, high, samples, c->channels, f + 1u);
       seq = seq == 1 ? 2u : seq == 2 ? (want || next ? 2u : 3u) : next ? 1u : 0u;
       want = next;
     }
@@ -674,8 +664,8 @@ static inline int cats_aac__encode_adts(const int16_t *pcm, size_t pcm_samples, 
     double peak = 0;
     for (unsigned k = 0; k < c->channels; k++) {
       unsigned qseq = c->channels >= 6 && k == 3 ? 0 : seq;
-      if (qseq == 2)cats_aac__short_mdct(pcm, samples, c->channels, k, f, spec[k]);
-      else cats_aac__mdct(pcm, samples, c->channels, k, f, qseq == 1 ? startwin : qseq == 3 ? stopwin : win, spec[k]);
+      if (qseq == 2)cats_aac__short_mdct(pcm, high, samples, c->channels, k, f, spec[k]);
+      else cats_aac__mdct_ex_v1692(pcm, high, samples, c->channels, k, f, qseq == 1 ? startwin : qseq == 3 ? stopwin : win, spec[k]);
       for (unsigned i = 0; i < 1024; i++) {
         double a;
         if (c->channels >= 6 && k == 3 && (2.0 * i + 1.0) * c->sample_rate > 491520.0)spec[k][i] = 0; /* LFE bin centers <=120 Hz */
@@ -736,12 +726,9 @@ static inline int cats_aac__encode_adts(const int16_t *pcm, size_t pcm_samples, 
  * (only-long, long-start, eight-short, long-stop). LFE is always long. */
 static inline int cats_aac_encode_adts(const int16_t *pcm, size_t n, const cats_aac_config *c, uint8_t **out, size_t *bytes, cats_aac_stats *stats)
 {
-  return cats_aac__encode_adts(pcm, n, c, out, bytes, stats, 0, NULL);
+  return cats_aac__encode_adts(pcm, 0, n, c, out, bytes, stats, 0, NULL);
 }
-static inline int cats_aac_encode_adts_adaptive(const int16_t *pcm, size_t n, const cats_aac_config *c, uint8_t **out, size_t *bytes, cats_aac_stats *stats, size_t window_counts[4])
-{
-  return cats_aac__encode_adts(pcm, n, c, out, bytes, stats, 1, window_counts);
-}
+
 
 /* ISO/IEC 13818-7 Annex A normative numeric codewords and lengths, cross-
  * checked against FFmpeg n7.1.1 aactab.c (ISO/IEC 13818-7 Annex A).
@@ -1197,10 +1184,7 @@ static inline void cats_aac__new_element_ex(cats_aac__bw*b, const double*left, c
     for (unsigned w = 0; w < nw; w += lengths[w])cats_aac__all_spectral(b, p[w].q[ch], p[w].offsets, max, p[w].books[ch]);
   }
 }
-static inline void cats_aac__new_element(cats_aac__bw*b, const double*left, const double*right, unsigned gain, unsigned fi, unsigned seq, cats_aac_enhanced_stats*st)
-{
-  cats_aac__new_element_ex(b, left, right, gain, fi, seq, st, NULL, NULL);
-}
+
 static inline size_t cats_aac__raw_enhanced_ex(uint8_t*dst, size_t cap, const double spec[8][1024], unsigned channels, unsigned fi, unsigned gain, unsigned seq, cats_aac_enhanced_stats*st, const cats_aac__enc_tns *tns)
 {
   cats_aac__bw b = {dst, cap, 0, 0};
@@ -1254,10 +1238,7 @@ typedef struct cats_aac__rd_plan {
   unsigned n, gain, fi, channels;
   double base, raw, lambda_max;
 } cats_aac__rd_plan;
-static inline int cats_aac__rd_quant(double x, unsigned sf)
-{
-  return cats_aac__quant_one(x, pow(2.0, -0.1875 * ((int)sf - 100)));
-}
+
 static inline double cats_aac__rd_recon(int q, unsigned sf)
 {
   double a = pow((double)abs(q), 4.0 / 3.0) * exp2(((int)sf - 100) / 4.0);
@@ -1528,17 +1509,7 @@ typedef struct cats_aac_rate_trace {
   size_t cap_bytes, actual_bytes;
   unsigned baseline_gain, window_sequence;
 } cats_aac_rate_trace;
-typedef struct cats_aac_rate_options {
-  size_t max_adts_bytes, max_output_bytes; /* 0 = nominal / no separate limit */
-  unsigned max_au_bytes, mode; /* 0 = automatic maximum / bandwise, mode 1 = TNS */
-  const unsigned *au_caps;
-  size_t au_cap_count; /* optional explicit caps, one per AU */
-} cats_aac_rate_options;
-typedef struct cats_aac_rate_stats {
-  size_t adts_limit, adts_bytes, output_bytes, nominal_au_bytes;
-  size_t min_au_bytes, max_au_bytes, above_nominal_aus, below_nominal_aus;
-  size_t min_reserved_au_bytes, attempts;
-} cats_aac_rate_stats;
+
 typedef struct cats_aac__rate_work {
   size_t limit, minimum, maximum;
   const double *suffix;
@@ -1558,9 +1529,9 @@ static inline size_t cats_aac__rate_budget(const cats_aac__rate_work *r, size_t 
   }
   return cap < available ? cap : available;
 }
-static inline int cats_aac__encode_adts_enhanced_rate(const int16_t*pcm, size_t pcm_samples, const cats_aac_config*c, uint8_t**out, size_t*out_bytes, cats_aac_stats*stats, cats_aac_enhanced_stats*enhanced, cats_aac_band_stats*bands, cats_aac_tns_stats*tns, const cats_aac__rate_work *rate)
+static inline int cats_aac__encode_adts_enhanced_rate(const void*pcm, unsigned high, size_t pcm_samples, const cats_aac_config*c, uint8_t**out, size_t*out_bytes, cats_aac_stats*stats, cats_aac_enhanced_stats*enhanced, cats_aac_band_stats*bands, cats_aac_tns_stats*tns, const cats_aac__rate_work *rate)
 {
-  if (!pcm || !c || !out || !out_bytes || !c->channels || c->channels > 8 || !pcm_samples || pcm_samples % c->channels || pcm_samples > SIZE_MAX / sizeof(int16_t))return -1;
+  if (!pcm || !c || !out || !out_bytes || !c->channels || c->channels > 8 || !pcm_samples || pcm_samples % c->channels || pcm_samples > SIZE_MAX / sizeof(double))return -1;
   unsigned fi = 0;
   while (fi < 13 && cats_aac__rates[fi] != c->sample_rate)fi++;
   if (fi == 13 || !c->bitrate || c->bitrate > (uint64_t)c->sample_rate * 6u * c->channels)return -1;
@@ -1588,15 +1559,15 @@ static inline int cats_aac__encode_adts_enhanced_rate(const int16_t*pcm, size_t 
   size_t at = 0;
   for (size_t f = 0; f < aus; f++) {
     if (rate)budget = cats_aac__rate_budget(rate, f, aus, at);
-    int next = cats_aac__attack(pcm, samples, c->channels, f + 1u);
+    int next = cats_aac__attack(pcm, high, samples, c->channels, f + 1u);
     seq = seq == 1 ? 2u : seq == 2 ? (want || next ? 2u : 3u) : next ? 1u : 0u;
     want = next;
     en.window_counts[seq]++;
     double peak = 0;
     for (unsigned k = 0; k < c->channels; k++) {
       unsigned qseq = c->channels >= 6 && k == 3 ? 0 : seq;
-      if (qseq == 2)cats_aac__short_mdct(pcm, samples, c->channels, k, f, spec[k]);
-      else cats_aac__mdct(pcm, samples, c->channels, k, f, qseq == 1 ? startwin : qseq == 3 ? stopwin : win, spec[k]);
+      if (qseq == 2)cats_aac__short_mdct(pcm, high, samples, c->channels, k, f, spec[k]);
+      else cats_aac__mdct_ex_v1692(pcm, high, samples, c->channels, k, f, qseq == 1 ? startwin : qseq == 3 ? stopwin : win, spec[k]);
       for (unsigned i = 0; i < 1024; i++) {
         if (c->channels >= 6 && k == 3 && (2.0 * i + 1.0) * c->sample_rate > 491520.0)spec[k][i] = 0;
         double a = fabs(spec[k][i]);
@@ -1661,16 +1632,13 @@ static inline int cats_aac__encode_adts_enhanced_rate(const int16_t*pcm, size_t 
 }
 static inline int cats_aac__encode_adts_enhanced_ex2(const int16_t*pcm, size_t pcm_samples, const cats_aac_config*c, uint8_t**out, size_t*out_bytes, cats_aac_stats*stats, cats_aac_enhanced_stats*enhanced, cats_aac_band_stats*bands, cats_aac_tns_stats*tns)
 {
-  return cats_aac__encode_adts_enhanced_rate(pcm, pcm_samples, c, out, out_bytes, stats, enhanced, bands, tns, NULL);
+  return cats_aac__encode_adts_enhanced_rate(pcm, 0, pcm_samples, c, out, out_bytes, stats, enhanced, bands, tns, NULL);
 }
 static inline int cats_aac__encode_adts_enhanced_ex(const int16_t*pcm, size_t pcm_samples, const cats_aac_config*c, uint8_t**out, size_t*out_bytes, cats_aac_stats*stats, cats_aac_enhanced_stats*enhanced, cats_aac_band_stats*bands)
 {
   return cats_aac__encode_adts_enhanced_ex2(pcm, pcm_samples, c, out, out_bytes, stats, enhanced, bands, NULL);
 }
-static inline int cats_aac_encode_adts_enhanced(const int16_t*pcm, size_t pcm_samples, const cats_aac_config*c, uint8_t**out, size_t*out_bytes, cats_aac_stats*stats, cats_aac_enhanced_stats*enhanced)
-{
-  return cats_aac__encode_adts_enhanced_ex(pcm, pcm_samples, c, out, out_bytes, stats, enhanced, NULL);
-}
+
 static inline int cats_aac_encode_adts_bandwise(const int16_t*pcm, size_t pcm_samples, const cats_aac_config*c, uint8_t**out, size_t*out_bytes, cats_aac_stats*stats, cats_aac_enhanced_stats*enhanced, cats_aac_band_stats*bands)
 {
   cats_aac_band_stats tmp;
@@ -2149,101 +2117,13 @@ static inline void cats_aac__stereo(cats_aac__decoder*d, cats_aac__dec_ch*l, cat
         }
     }
 }
-/* Reference O(N^2) inverse MDCT, using recurrence rather than a per-coefficient cos().
- * The AAC normalization is 1/N with 2N output samples (encoder uses 2*MDCT). */
-static inline void cats_aac__imdct_direct(const double*x, unsigned n, double*y)
-{
-  const double pi = 3.14159265358979323846;
-  for (unsigned j = 0; j < 2 * n; j++) {
-    double step = pi * (j + 0.5 + n * 0.5) / n, a = step * 0.5, c = cos(a), s = sin(a), cd = cos(step), sd = sin(step), sum = 0;
-    for (unsigned k = 0; k < n; k++) {
-      sum += x[k] * c;
-      double nc = c * cd - s * sd;
-      s = s * cd + c * sd;
-      c = nc;
-    }
-    y[j] = sum / n;
-  }
-}
-/* Fast inverse MDCT: y[j] = 1/n * sum_k x[k] cos(pi/n (j + 1/2 + n/2)(k + 1/2)), j < 2n.
- * Computed as a DCT-IV through an n/2-point complex FFT (O(n log n)), then unfolded using
- * the kernel symmetries c(2n-1-m) = -c(m) and c(m+2n) = -c(m). Same result as
- * cats_aac__imdct_direct to ~1e-12. Supports n = 128 and 1024; others fall back. */
-typedef struct {
-  int ready;
-  unsigned h;
-  double tw[1024];          /* exp(-i pi (k + 1/8) / n), k < n/2 */
-  double fr[512];           /* exp(-2 pi i j / h), j < h/2 */
-  unsigned short rev[512];  /* bit reversal of h points */
-} cats_aac__imdct_plan;
-static inline const cats_aac__imdct_plan*cats_aac__imdct_get(unsigned n)
-{
-  static cats_aac__imdct_plan plans[2];
-  cats_aac__imdct_plan*p = &plans[n == 1024];
-  if (!p->ready) {
-    const double pi = 3.14159265358979323846;
-    unsigned h = n / 2, bits = 0;
-    while ((1u << bits) < h)bits++;
-    for (unsigned k = 0; k < h; k++) {
-      double a = -pi * (k + 0.125) / n;
-      p->tw[2 * k] = cos(a);
-      p->tw[2 * k + 1] = sin(a);
-    }
-    for (unsigned j = 0; j < h / 2; j++) {
-      double a = -2.0 * pi * j / h;
-      p->fr[2 * j] = cos(a);
-      p->fr[2 * j + 1] = sin(a);
-    }
-    for (unsigned i = 0; i < h; i++) {
-      unsigned r = 0;
-      for (unsigned b = 0; b < bits; b++)if (i >> b & 1u)r |= 1u << (bits - 1 - b);
-      p->rev[i] = (unsigned short)r;
-    }
-    p->h = h;
-    p->ready = 1;
-  }
-  return p;
-}
+/* Inverse MDCT with the AAC 1/n normalization, 2n output samples (the encoder uses 2*MDCT). n = 128 or 1024. */
 static inline void cats_aac__imdct(const double*x, unsigned n, double*y)
 {
-  if (n != 128 && n != 1024) {
-    cats_aac__imdct_direct(x, n, y);
-    return;
-  }
-  const cats_aac__imdct_plan*p = cats_aac__imdct_get(n);
-  const unsigned h = p->h;
-  double z[1024], t[1024];
-  for (unsigned k = 0; k < h; k++) {
-    double re = x[2 * k], im = x[n - 1 - 2 * k], c = p->tw[2 * k], s = p->tw[2 * k + 1];
-    unsigned r = p->rev[k];
-    z[2 * r] = re * c - im * s;
-    z[2 * r + 1] = re * s + im * c;
-  }
-  for (unsigned len = 2; len <= h; len <<= 1) {
-    unsigned half = len >> 1, step = h / len;
-    for (unsigned i = 0; i < h; i += len)
-      for (unsigned j = 0; j < half; j++) {
-        double wr = p->fr[2 * j * step], wi = p->fr[2 * j * step + 1];
-        double *a = z + 2 * (i + j), *b = z + 2 * (i + j + half);
-        double tr = b[0] * wr - b[1] * wi, ti = b[0] * wi + b[1] * wr;
-        b[0] = a[0] - tr; b[1] = a[1] - ti;
-        a[0] += tr; a[1] += ti;
-      }
-  }
-  for (unsigned m = 0; m < h; m++) {
-    double c = p->tw[2 * m], s = p->tw[2 * m + 1];
-    t[2 * m] = z[2 * m] * c - z[2 * m + 1] * s;
-    t[n - 1 - 2 * m] = -(z[2 * m] * s + z[2 * m + 1] * c);
-  }
   const double inv = 1.0 / n;
-  unsigned half = n / 2;
-  /* Four contiguous quarters allow SIMD loads without per-sample branches. */
-  for (unsigned j = 0; j < half; j++) {
-    y[j] = t[half + j] * inv;
-    y[half + j] = -t[n - 1 - j] * inv;
-    y[n + j] = -t[half - 1 - j] * inv;
-    y[n + half + j] = -t[j] * inv;
-  }
+  double work[1024];
+  cats_mdct_inverse(x, n, y, work);
+  for (unsigned j = 0; j < 2 * n; j++)y[j] *= inv;
 }
 static inline int cats_aac__synth(cats_aac__decoder*d, cats_aac__dec_ch*c, unsigned ch, double*out, unsigned channels)
 {
@@ -2583,15 +2463,6 @@ static const int32_t cats_sbr__ntab[1024] = {
  * algorithm descriptions; the tables above are the normative numeric data of the standard. */
 #define CATS_SBR_E 5          /* max envelopes per frame */
 #define CATS_SBR_PI 3.14159265358979323846
-#ifndef CATS_SBR_EK
-#define CATS_SBR_EK 0.125   /* envelope energies are referred to the unscaled QMF analysis above */
-#endif
-#ifndef CATS_SBR_ANA
-#define CATS_SBR_ANA 1.0
-#endif
-#ifndef CATS_SBR_SYN
-#define CATS_SBR_SYN (1.0 / 32.0)
-#endif
 
 typedef struct cats_sbr_hdr {
   unsigned amp_res, start, stop, xover, fscale, alter, nbands, lbands, lgains, interp, smooth, count;
@@ -2643,7 +2514,7 @@ static inline const cats_sbr_tab *cats_sbr__tab(void)
       for (unsigned k = 0; k < 64; k++)t.c[j * 64 + k] = cats_sbr__qwin[k * 10 + j] / 2147483648.0;
     for (unsigned k = 0; k < 32; k++)
       for (unsigned n = 0; n < 64; n++) {
-        double a = CATS_SBR_PI / 64.0 * (k + 0.5) * (2.0 * n - 1.0);
+        double a = CATS_SBR_PI / 64.0 * (k + 0.5) * (2.0 * n - 0.5);
         t.ac[k][n] = cos(a);
         t.as[k][n] = sin(a);
       }
@@ -2850,7 +2721,7 @@ static inline void cats_sbr__grid(cats_aac__br *b, cats_sbr_chan *c, unsigned am
     c->nenv = 1 << lg;
     if (c->nenv == 1)c->ampf = 0;
     unsigned fr = cats_aac__get(b, 1);
-    for (int e = 0; e < c->nenv; e++)c->fres[e] = (int)fr;
+    for (int e = 0; e < c->nenv && e < CATS_SBR_E; e++)c->fres[e] = (int)fr;
     abs_trail = 16;
     nlead = c->nenv - 1;
     for (int r = 0; r < nlead; r++)rl[r] = 16 / c->nenv;
@@ -2876,7 +2747,7 @@ static inline void cats_sbr__grid(cats_aac__br *b, cats_sbr_chan *c, unsigned am
     nlead = (int)nr;
     for (unsigned r = 0; r < nr; r++)rl[r] = 2 * (int)cats_aac__get(b, 2) + 2;
     c->ptr = (int)cats_aac__get(b, cats_sbr__clog2(c->nenv + 1));
-    for (int e = 0; e < c->nenv; e++)c->fres[e] = (int)cats_aac__get(b, 1);
+    for (int e = 0; e < c->nenv && e < CATS_SBR_E; e++)c->fres[e] = (int)cats_aac__get(b, 1);
     mid = c->ptr == 0 ? 1 : c->ptr == 1 ? c->nenv - 1 : c->ptr - 1;
     break;
   }
@@ -2890,7 +2761,7 @@ static inline void cats_sbr__grid(cats_aac__br *b, cats_sbr_chan *c, unsigned am
     for (unsigned r = 0; r < n0; r++)rl[r] = 2 * (int)cats_aac__get(b, 2) + 2;
     for (unsigned r = 0; r < n1; r++)rt[r] = 2 * (int)cats_aac__get(b, 2) + 2;
     c->ptr = (int)cats_aac__get(b, cats_sbr__clog2(n0 + n1 + 2));
-    for (int e = 0; e < c->nenv; e++)c->fres[e] = (int)cats_aac__get(b, 1);
+    for (int e = 0; e < c->nenv && e < CATS_SBR_E; e++)c->fres[e] = (int)cats_aac__get(b, 1);
     mid = c->ptr > 1 ? c->nenv + 1 - c->ptr : c->nenv - 1;
     break;
   }
@@ -2955,13 +2826,13 @@ static inline void cats_sbr__envelope(cats_aac__br *b, cats_sbr_chan *c, const c
       last = tmp;
     }
     if (!c->dtenv[e]) {
-      q[0] = (int16_t)((int)cats_aac__get(b, (unsigned)start_bits) << dsh);
-      for (int k = 1; k < nb; k++)q[k] = (int16_t)(q[k - 1] + (cats_sbr__huff(b, (unsigned)fh) << dsh));
+      q[0] = (int16_t)((int)cats_aac__get(b, (unsigned)start_bits) * (1 << dsh));
+      for (int k = 1; k < nb; k++)q[k] = (int16_t)(q[k - 1] + (cats_sbr__huff(b, (unsigned)fh) * (1 << dsh)));
     } else if (fr == frp) {
-      for (int k = 0; k < nb; k++)q[k] = (int16_t)(last[k] + (cats_sbr__huff(b, (unsigned)th) << dsh));
+      for (int k = 0; k < nb; k++)q[k] = (int16_t)(last[k] + (cats_sbr__huff(b, (unsigned)th) * (1 << dsh)));
     } else if (fr == 0 && frp == 1) {
       for (int k = 0; k < nb; k++) {
-        int v = cats_sbr__huff(b, (unsigned)th) << dsh;
+        int v = cats_sbr__huff(b, (unsigned)th) * (1 << dsh);
         for (int i = 0; i < f->nhigh; i++)
           if (f->high[i] == f->low[k]) {
             v += last[i];
@@ -2971,7 +2842,7 @@ static inline void cats_sbr__envelope(cats_aac__br *b, cats_sbr_chan *c, const c
       }
     } else {
       for (int k = 0; k < nb; k++) {
-        int v = cats_sbr__huff(b, (unsigned)th) << dsh;
+        int v = cats_sbr__huff(b, (unsigned)th) * (1 << dsh);
         for (int i = 0; i < f->nlow; i++)
           if (f->low[i] <= f->high[k] && f->high[k] < f->low[i + 1]) {
             v += last[i];
@@ -2997,10 +2868,10 @@ static inline void cats_sbr__noise(cats_aac__br *b, cats_sbr_chan *c, const cats
       last = tmp;
     }
     if (!c->dtnoise[n]) {
-      q[0] = (int16_t)((int)cats_aac__get(b, 5) << dsh);
-      for (int k = 1; k < f->nq; k++)q[k] = (int16_t)(q[k - 1] + (cats_sbr__huff(b, (unsigned)fh) << dsh));
+      q[0] = (int16_t)((int)cats_aac__get(b, 5) * (1 << dsh));
+      for (int k = 1; k < f->nq; k++)q[k] = (int16_t)(q[k - 1] + (cats_sbr__huff(b, (unsigned)fh) * (1 << dsh)));
     } else {
-      for (int k = 0; k < f->nq; k++)q[k] = (int16_t)(last[k] + (cats_sbr__huff(b, (unsigned)th) << dsh));
+      for (int k = 0; k < f->nq; k++)q[k] = (int16_t)(last[k] + (cats_sbr__huff(b, (unsigned)th) * (1 << dsh)));
     }
   }
   c->prev_nnoise = c->nnoise;
@@ -3010,7 +2881,7 @@ static inline void cats_sbr__dequant(cats_sbr_chan *c, const cats_sbr_freq *f)
 {
   for (int e = 0; e < c->nenv; e++) {
     int nb = c->fres[e] ? f->nhigh : f->nlow;
-    for (int k = 0; k < nb; k++)c->E[e][k] = CATS_SBR_EK * 64.0 * pow(2.0, (double)c->envq[e][k] / (c->ampf ? 1.0 : 2.0));
+    for (int k = 0; k < nb; k++)c->E[e][k] = 64.0 * pow(2.0, (double)c->envq[e][k] / (c->ampf ? 1.0 : 2.0));
   }
   for (int n = 0; n < c->nnoise; n++)
     for (int k = 0; k < f->nq; k++)c->Q[n][k] = pow(2.0, 6.0 - (double)c->noiq[n][k]);
@@ -3160,7 +3031,7 @@ static inline void cats_sbr__analysis(cats_sbr_chan *c, const double *in, unsign
 {
   double u[64], z;
   memmove(c->ax + 32, c->ax, 288 * sizeof(double));
-  for (unsigned n = 0; n < 32; n++)c->ax[n] = in[(size_t)(slot * 32 + 31 - n) * stride] * (32768.0 * CATS_SBR_ANA);
+  for (unsigned n = 0; n < 32; n++)c->ax[n] = in[(size_t)(slot * 32 + 31 - n) * stride] * (2.0 * 32768.0);
   for (unsigned n = 0; n < 64; n++) {
     z = 0;
     for (unsigned j = 0; j < 5; j++)z += c->ax[n + 64 * j] * t->c[2 * (n + 64 * j)];
@@ -3189,7 +3060,7 @@ static inline void cats_sbr__synthesis(cats_sbr_chan *c, unsigned slot, double *
   for (unsigned k = 0; k < 64; k++) {
     double a = 0;
     for (unsigned m = 0; m < 5; m++)a += v[256 * m + k] * t->c[128 * m + k] + v[256 * m + 192 + k] * t->c[128 * m + 64 + k];
-    out[(size_t)(slot * 64 + k) * stride] = a * (1.0 / 32768.0) * CATS_SBR_SYN;
+    out[(size_t)(slot * 64 + k) * stride] = a * (1.0 / 64.0 / 32768.0);
   }
 }
 
@@ -3919,11 +3790,12 @@ static inline int cats_aac__asc_read_ga(cats_aac__decoder *d, cats_aac__br *b)
   return 0;
 }
 /* sbr != 0: HE-AAC v1 (explicit signalling) is accepted and the SBR stage is set up; the access unit is
- * then 2048 frames at twice the core rate (see cats_aac__au_frames).  PS (HE-AAC v2) is not supported. */
+ * then 2048 frames at twice the core rate (see cats_aac__au_frames).  PS (HE-AAC v2) is not supported;
+ * sbr == 2 accepts such a stream and decodes its mono downmix. */
 static inline int cats_aac__asc_init_ex(cats_aac__decoder *d, const uint8_t *asc, size_t n, int sbr)
 {
   if (!d || !asc || n < 2 || n > 1024)return -1;
-  if ((asc[0] >> 3) == 5 && n >= 4 && n <= 16) {            /* explicit HE-AAC signalling: AOT 5, core rate, channels, SBR rate, AOT 2 -> backwards compatible form */
+  if (((asc[0] >> 3) == 5 || (sbr == 2 && (asc[0] >> 3) == 29)) && n >= 4 && n <= 16) {            /* explicit HE-AAC signalling: AOT 5, core rate, channels, SBR rate, AOT 2 -> backwards compatible form */
     cats_aac__br e = {asc, n * 8u, 0, 0};
     cats_aac__get(&e, 5);
     unsigned fi = cats_aac__get(&e, 4), cfg = cats_aac__get(&e, 4), xi = cats_aac__get(&e, 4);
@@ -3954,7 +3826,7 @@ static inline int cats_aac__asc_init_ex(cats_aac__decoder *d, const uint8_t *asc
         if (t.bits - t.pos >= 12) {
           cats_aac__br u = t;
           if (cats_aac__get(&u, 11) == 0x548) {
-            if (cats_aac__get(&u, 1))return -1;   /* parametric stereo */
+            if (cats_aac__get(&u, 1) && sbr != 2)return -1;   /* parametric stereo */
             t = u;
           }
         }
@@ -6226,10 +6098,7 @@ static inline size_t cats_aac__he_payload_ex(uint8_t *p, size_t cap, const cats_
 {
   return cats_aac__he_payload_delta_v1777(p, cap, l, a, ch, envs, res, header, harmonic, st, ps, psn, NULL, NULL, NULL);
 }
-static inline size_t cats_aac__he_payload(uint8_t *p, size_t cap, const cats_aac__he_layout *l, const cats_aac__he_analysis a[2][2], unsigned ch, unsigned envs, unsigned res, unsigned header, unsigned harmonic, cats_aac_he_stats *st)
-{
-  return cats_aac__he_payload_ex(p, cap, l, a, ch, envs, res, header, harmonic, st, NULL, 0);
-}
+
 /* The raw LC writer is reused, not an external codec. Append a normative
  * FIL/SBR element immediately before the LC writer's ID_END. */
 static inline size_t cats_aac__he_append(uint8_t *p, size_t n, size_t cap, const uint8_t *sbr, size_t sn)
@@ -6442,19 +6311,7 @@ static inline int cats_aac_encode_he_m4a(const int16_t *pcm, size_t scalar, cons
   if (!r && st) * st = z;
   return r;
 }
-static inline int cats_aac_encode_he_loas(const int16_t *pcm, size_t scalar, const cats_aac_config *c, const cats_aac_he_options *o, unsigned interval, uint8_t **out, size_t *bytes, cats_aac_he_stats *st)
-{
-  if (!out || !bytes)return -1;
-  uint8_t *a = NULL;
-  size_t n = 0;
-  cats_aac_he_stats z;
-  int r = cats_aac_encode_he_adts(pcm, scalar, c, o, &a, &n, &z);
-  if (r)return r;
-  r = cats_aac__mux_loas_ex(a, n, interval, out, bytes, 1);
-  free(a);
-  if (!r && st) * st = z;
-  return r;
-}
+
 
 static inline int cats_aac_encode_hev2_m4a(const int16_t *pcm, size_t scalar, const cats_aac_config *c, const cats_aac_he_options *he, const cats_aac_ps_options *ps, uint8_t **out, size_t *bytes, cats_aac_ps_stats *stats, cats_aac_mp4_info *info)
 {
@@ -6469,43 +6326,8 @@ static inline int cats_aac_encode_hev2_m4a(const int16_t *pcm, size_t scalar, co
   if (!rc && stats) * stats = st;
   return rc;
 }
-static inline int cats_aac_encode_hev2_loas(const int16_t *pcm, size_t scalar, const cats_aac_config *c, const cats_aac_he_options *he, const cats_aac_ps_options *ps, unsigned interval, uint8_t **out, size_t *bytes, cats_aac_ps_stats *stats)
-{
-  if (!out || !bytes)return -1;
-  uint8_t *a = NULL;
-  size_t n = 0;
-  cats_aac_ps_stats st;
-  int rc = cats_aac_encode_hev2_adts(pcm, scalar, c, he, ps, &a, &n, &st);
-  if (rc)return rc;
-  rc = cats_aac__mux_loas_ex(a, n, interval, out, bytes, 2);
-  free(a);
-  if (!rc && stats) * stats = st;
-  return rc;
-}
 
-/* v1504: native LC offline average-rate encoder. PCM overlap activity is a
- * cheap complexity proxy, not a psychoacoustic model. Account for ACTUAL
- * serialized bytes, keep enough capacity for every remaining silent AU,
- * and redistribute unused budget to subsequent units. Explicit AU caps
- * may be supplied instead. The legacy fixed-ceiling API remains unchanged. */
-static inline double cats_aac__rate_weight(const int16_t *pcm, size_t samples, unsigned ch, size_t f)
-{
-  size_t base = f ? (f - 1u) * 1024u : 0u, span = f ? 2048u : 1024u;
-  size_t n = base < samples ? samples - base : 0;
-  if (n > span)n = span;
-  double e = 0, d = 0;
-  for (unsigned k = 0; k < ch; k++) {
-    double prev = base && base <= samples ? pcm[(base - 1u) * ch + k] : 0;
-    for (size_t i = 0; i < n; i++) {
-      double x = pcm[(base + i) * ch + k], dx = x - prev;
-      e += x * x;
-      d += dx * dx;
-      prev = x;
-    }
-  }
-  double scale = 1.0 / (2048.0 * ch);
-  return 0.5 + sqrt(sqrt(e * scale) / 256.0) +2.0 * sqrt(sqrt(d * scale) / 256.0);
-}
+
 static inline size_t cats_aac__rate_minimum(unsigned ch, unsigned fi)
 {
   double zero[8][1024];
@@ -6519,103 +6341,7 @@ static inline size_t cats_aac__rate_minimum(unsigned ch, unsigned fi)
   }
   return cap;
 }
-/* container: 0 ADTS, 1 M4A, 2 LOAS/LATM; interval only used by LOAS.
- * Returned allocation is caller-owned. On error all caller outputs,
- * including stats and trace, remain unchanged. Buffers must not overlap.
- * options==NULL selects bandwise, automatic AU maximum and nominal cap.
- * The final container cap includes headers; up to 8 whole-stream trials
- * are made with tighter ADTS budgets. Failure (-3) is explicit; no global
- * optimality or guaranteed success for every feasible cap is claimed. */
-static inline int cats_aac_encode_rate(const int16_t *pcm, size_t pcm_samples, const cats_aac_config *c, const cats_aac_rate_options *options, unsigned container, unsigned interval, uint8_t **out, size_t *bytes, cats_aac_stats *stats, cats_aac_rate_stats *rate_stats, cats_aac_rate_trace *trace, size_t trace_count)
-{
-  cats_aac_rate_options defaults = {0, 0, 0, 0, NULL, 0};
-  const cats_aac_rate_options *o = options ? options : &defaults;
-  if (!pcm || !c || !out || !bytes || !c->channels || c->channels > 8 || !pcm_samples || pcm_samples % c->channels || pcm_samples > SIZE_MAX / sizeof(int16_t) || container > 2 || o->mode > 1 || (!trace && trace_count) || (!o->au_caps && o->au_cap_count))return -1;
-  unsigned fi = 0;
-  while (fi < 13 && cats_aac__rates[fi] != c->sample_rate)fi++;
-  if (fi == 13 || !c->bitrate || c->bitrate > (uint64_t)c->sample_rate * 6u * c->channels)return -1;
-  size_t nominal = (size_t)((uint64_t)c->bitrate * 1024u / (8u * c->sample_rate)), legal = 768u * c->channels + 7u;
-  size_t samples = pcm_samples / c->channels, blocks = samples / 1024u+(samples % 1024u != 0u);
-  if (nominal < 24 || nominal > legal || blocks > SIZE_MAX / 1024u-2u)return -1;
-  size_t aus = blocks + 1u;
-  if (aus > SIZE_MAX / nominal || aus > SIZE_MAX / sizeof(cats_aac_rate_trace) || aus >= SIZE_MAX / sizeof(double))return -1;
-  if ((trace && trace_count < aus) || (o->au_caps && o->au_cap_count != aus))return -1;
-  size_t minimum = cats_aac__rate_minimum(c->channels, fi);
-  if (!minimum)return -3;
-  size_t maximum = o->max_au_bytes ? o->max_au_bytes : (nominal * 2u < legal ? nominal * 2u : legal);
-  if (maximum < minimum || maximum > legal)return -1;
-  size_t limit = aus * nominal;
-  if (o->max_adts_bytes && o->max_adts_bytes < limit)limit = o->max_adts_bytes;
-  if (!container && o->max_output_bytes && o->max_output_bytes < limit)limit = o->max_output_bytes;
-  if (aus > limit / minimum)return -3;
-  size_t floor_bytes = aus * minimum;
-  if (o->au_caps)for (size_t f = 0; f < aus; f++)if (o->au_caps[f] < minimum||o->au_caps[f] > maximum)return -1;
-  cats_aac_rate_trace *tr = (cats_aac_rate_trace*)malloc(aus * sizeof(*tr));
-  double *suffix = o->au_caps ? NULL : (double*)malloc((aus + 1u) * sizeof(*suffix));
-  if (!tr || (!o->au_caps && !suffix)) {
-    free(tr);
-    free(suffix);
-    return -2;
-  }
-  if (suffix) {
-    suffix[aus] = 0;
-    for (size_t f = aus; f; f--)suffix[f - 1u] = suffix[f] + cats_aac__rate_weight(pcm, samples, c->channels, f - 1u);
-  }
-  cats_aac__rate_work work = {limit, minimum, maximum, suffix, o->au_caps, tr};
-  int rc = -3;
-  uint8_t *a = NULL,*file = NULL;
-  size_t an = 0, fn = 0;
-  for (size_t attempt = 1; attempt <= 8; attempt++) {
-    cats_aac_stats st;
-    cats_aac_band_stats bands;
-    cats_aac_tns_stats tns;
-    rc = cats_aac__encode_adts_enhanced_rate(pcm, pcm_samples, c, &a, &an, &st, NULL, &bands, o->mode ? &tns : NULL, &work);
-    if (rc)break;
-    if (container == 1)rc = cats_aac_mux_m4a(a, an, st.priming_samples, st.end_padding, &file, &fn, NULL);
-    else if (container == 2)rc = cats_aac_mux_loas(a, an, interval, &file, &fn);
-    else {
-      file = a;
-      fn = an;
-      a = NULL;
-      rc = 0;
-    }
-    free(a);
-    a = NULL;
-    if (rc)break;
-    if (!o->max_output_bytes || fn <= o->max_output_bytes) {
-      cats_aac_rate_stats r = {work.limit, an, fn, nominal, SIZE_MAX, 0, 0, 0, minimum, attempt};
-      for (size_t f = 0; f < aus; f++) {
-        size_t z = tr[f].actual_bytes;
-        if (z < r.min_au_bytes)r.min_au_bytes = z;
-        if (z > r.max_au_bytes)r.max_au_bytes = z;
-        r.above_nominal_aus += z > nominal;
-        r.below_nominal_aus += z < nominal;
-      }
-      *out = file;
-      *bytes = fn;
-      if (stats) * stats = st;
-      if (rate_stats) * rate_stats = r;
-      if (trace)memcpy(trace, tr, aus * sizeof(*tr));
-      file = NULL;
-      rc = 0;
-      break;
-    }
-    size_t excess = fn - o->max_output_bytes;
-    free(file);
-    file = NULL;
-    rc = -3;
-    if (work.limit == floor_bytes)break;
-    size_t next = an > excess ? an - excess : floor_bytes;
-    if (next < floor_bytes)next = floor_bytes;
-    if (next >= work.limit)next = work.limit - 1u;
-    work.limit = next;
-  }
-  free(a);
-  free(file);
-  free(tr);
-  free(suffix);
-  return rc;
-}
+
 
 /* v1638: incremental AAC-LC, one block of attack lookahead. Native ADTS or
  * LOAS/LATM (one AU per AudioMuxElement). No file-size-dependent allocation.
@@ -6722,34 +6448,8 @@ static inline int cats_aac_stream_set_bitrate_v1638(cats_aac_stream_v1638 *s, un
   s->config.codec.bitrate = bitrate;
   return 0;
 }
-/* Applies to the next coded AU, including a buffered source block. */
-static inline int cats_aac_stream_set_refinement_v1728(cats_aac_stream_v1638 *s, unsigned policy)
-{
-  if (!s || s->magic != CATS_AAC_STREAM_MAGIC_V1638 || s->eof || policy > 2u)return -1;
-  s->refinement_policy = policy;
-  return 0;
-}
-/* 3: overlap-aware conservative, 4: overlap-aware use AU budget. */
-static inline int cats_aac_stream_set_refinement_v1729(cats_aac_stream_v1638 *s, unsigned policy)
-{
-  if (!s || s->magic != CATS_AAC_STREAM_MAGIC_V1638 || s->eof || policy > 4u)return -1;
-  s->refinement_policy = policy;
-  return 0;
-}
-/* Enable/disable quality-target selection for the next coded AU. The
- * existing rate/credit clock remains authoritative; no debt is introduced. */
-static inline int cats_aac_stream_set_quality_v1760(cats_aac_stream_v1638 *s, unsigned snr_db)
-{
-  if (!s || s->magic != CATS_AAC_STREAM_MAGIC_V1638 || s->eof || snr_db > 80u)return -1;
-  s->quality_snr_db = snr_db;
-  return 0;
-}
-/* Fixed input quantum while accepting data. Only the last source block may
- * be partial (end=1). Once EOF is declared, call with NULL,0,1 until final. */
-static inline unsigned cats_aac_stream_input_capacity_v1638(const cats_aac_stream_v1638 *s)
-{
-  return s && s->magic == CATS_AAC_STREAM_MAGIC_V1638 && !s->eof ? 1024u : 0u;
-}
+
+
 static inline size_t cats_aac__stream_loas_v1638(const uint8_t *adts, size_t n, unsigned fi, unsigned cfg, int config, uint8_t *out)
 {
   cats_aac__bw w = {out + 3, 8191, 0, 0};
@@ -7087,7 +6787,7 @@ static inline size_t cats_aac__stream_au_v1638(const int16_t *blocks, unsigned c
   double peak = 0;
   for (unsigned k = 0; k < ch; k++) {
     unsigned qseq = ch >= 6 && k == 3 ? 0 : seq;
-    if (qseq == 2)cats_aac__short_mdct(blocks, 3072, ch, k, 1, spec[k]);
+    if (qseq == 2)cats_aac__short_mdct(blocks, 0, 3072, ch, k, 1, spec[k]);
     else cats_aac__mdct(blocks, 3072, ch, k, 1, qseq == 1 ? startwin : qseq == 3 ? stopwin : win, spec[k]);
     for (unsigned i = 0; i < 1024; i++) {
       if (ch >= 6 && k == 3 && (2.0 * i + 1.0) * rate > 491520.0)spec[k][i] = 0;
@@ -7140,7 +6840,7 @@ static inline int cats_aac_stream_push_v1638(cats_aac_stream_v1638 *s, const int
   memcpy(view + block, s->current, blockbytes);
   memset(view + 2u * block, 0, blockbytes);
   if (frames)memcpy(view + 2u * block, pcm, frames * ch * sizeof(int16_t));
-  unsigned next = (unsigned)cats_aac__attack(view, 3072, ch, 2), seq = s->seq == 1 ? 2u : s->seq == 2 ? (s->want || next ? 2u : 3u) : next ? 1u : 0u;
+  unsigned next = (unsigned)cats_aac__attack(view, 0, 3072, ch, 2), seq = s->seq == 1 ? 2u : s->seq == 2 ? (s->want || next ? 2u : 3u) : next ? 1u : 0u;
   uint8_t adts[8192], latm[CATS_AAC_STREAM_MAX_PACKET_V1638];
   cats_aac__time_context_v1729 ctx = {s->refinement_prior, s->refinement_prior_bytes, view, 0u,
                                       s->aus ? cats_aac__valid_block_v1729((s->aus - 1u) * 1024u, m.total_source_frames) : 0u,
@@ -7201,288 +6901,6 @@ static inline int cats_aac_stream_push_v1638(cats_aac_stream_v1638 *s, const int
 #define CATS_AAC_FMP4_MAX_PAYLOAD_V1639 (CATS_AAC_FMP4_MAX_AUS_V1639*CATS_AAC_FMP4_MAX_RAW_V1639)
 #define CATS_AAC_FMP4_MAX_OUTPUT_V1639 (CATS_AAC_FMP4_MAX_PAYLOAD_V1639+4096u+1024u)
 #define CATS_AAC_FMP4_MAGIC_V1639 UINT32_C(0x41414339)
-typedef struct cats_aac_fmp4_config_v1639 {
-  cats_aac_stream_config_v1638 encoder; /* container must be ADTS (0) */
-  unsigned fragment_aus; /* 1..64 */
-  uint64_t source_frames; /* 0 unknown; otherwise exact frames per channel */
-} cats_aac_fmp4_config_v1639;
-typedef struct cats_aac_fmp4_packet_v1639 {
-  cats_aac_stream_packet_v1638 audio; /* internal ADTS-equivalent accounting */
-  size_t bytes, init_bytes, fragment_bytes;
-  uint64_t fragment_start_sample, total_bytes;
-  unsigned fragment_sequence, fragment_aus;
-} cats_aac_fmp4_packet_v1639;
-typedef struct cats_aac_fmp4_stream_v1639 {
-  cats_aac_stream_v1638 encoder;
-  uint32_t magic;
-  unsigned fragment_aus, queued, sequence, initialized;
-  uint64_t source_frames, total_bytes;
-  size_t payload_bytes;
-  unsigned sizes[CATS_AAC_FMP4_MAX_AUS_V1639];
-  uint8_t payload[CATS_AAC_FMP4_MAX_PAYLOAD_V1639];
-} cats_aac_fmp4_stream_v1639;
-static inline int cats_aac_fmp4_init_v1639(cats_aac_fmp4_stream_v1639 *s, const cats_aac_fmp4_config_v1639 *c)
-{
-  if (!s || !c || c->encoder.container || !c->fragment_aus || c->fragment_aus > CATS_AAC_FMP4_MAX_AUS_V1639 || c->source_frames > UINT64_MAX - 2048u)return -1;
-  cats_aac_stream_v1638 e;
-  if (cats_aac_stream_init_v1638(&e, &c->encoder))return -1;
-  memset(s, 0, sizeof(*s));
-  s->encoder = e;
-  s->fragment_aus = c->fragment_aus;
-  s->source_frames = c->source_frames;
-  s->magic = CATS_AAC_FMP4_MAGIC_V1639;
-  return 0;
-}
-static inline unsigned cats_aac_fmp4_input_capacity_v1639(const cats_aac_fmp4_stream_v1639 *s)
-{
-  return s && s->magic == CATS_AAC_FMP4_MAGIC_V1639 ? cats_aac_stream_input_capacity_v1638(&s->encoder) : 0;
-}
-static inline int cats_aac_fmp4_set_bitrate_v1639(cats_aac_fmp4_stream_v1639 *s, unsigned bitrate)
-{
-  return s && s->magic == CATS_AAC_FMP4_MAGIC_V1639 ? cats_aac_stream_set_bitrate_v1638(&s->encoder, bitrate) : -1;
-}
-/* ISO BMFF initialization: empty sample tables, mvex/trex, a version-1
- * edit starting after the 1024-sample encoder priming. Zero edit duration
- * means the edit spans subsequent media fragments (unknown source length). */
-static inline size_t cats_aac__fmp4_init_ex_v1640(uint8_t *dst, size_t cap, const uint8_t *asc, size_t asc_n, unsigned rate, unsigned ch, unsigned max_au, uint64_t frames, unsigned au_samples, unsigned priming)
-{
-  cats_aac__mp4_writer w = {dst, 0, cap, 0};
-  size_t b = cats_aac__mp4_box(&w, "ftyp");
-  cats_aac__mp4_put(&w, "iso6", 4);
-  cats_aac__mp4_be(&w, 1, 4);
-  cats_aac__mp4_put(&w, "iso6isommp41", 12);
-  cats_aac__mp4_end(&w, b);
-  size_t moov = cats_aac__mp4_box(&w, "moov");
-  b = cats_aac__mp4_box(&w, "mvhd");
-  cats_aac__mp4_put(&w, NULL, 12);
-  cats_aac__mp4_be(&w, rate, 4);
-  cats_aac__mp4_be(&w, 0, 4);
-  cats_aac__mp4_be(&w, 65536, 4);
-  cats_aac__mp4_be(&w, 256, 2);
-  cats_aac__mp4_put(&w, NULL, 10);
-  cats_aac__mp4_matrix(&w);
-  cats_aac__mp4_put(&w, NULL, 24);
-  cats_aac__mp4_be(&w, 2, 4);
-  cats_aac__mp4_end(&w, b);
-  size_t trak = cats_aac__mp4_box(&w, "trak");
-  b = cats_aac__mp4_box(&w, "tkhd");
-  cats_aac__mp4_be(&w, 7, 4);
-  cats_aac__mp4_put(&w, NULL, 8);
-  cats_aac__mp4_be(&w, 1, 4);
-  cats_aac__mp4_put(&w, NULL, 4);
-  cats_aac__mp4_be(&w, 0, 4);
-  cats_aac__mp4_put(&w, NULL, 12);
-  cats_aac__mp4_be(&w, 256, 2);
-  cats_aac__mp4_put(&w, NULL, 2);
-  cats_aac__mp4_matrix(&w);
-  cats_aac__mp4_put(&w, NULL, 8);
-  cats_aac__mp4_end(&w, b);
-  size_t edts = cats_aac__mp4_box(&w, "edts");
-  b = cats_aac__mp4_box(&w, "elst");
-  cats_aac__mp4_be(&w, 0x01000000u, 4);
-  cats_aac__mp4_be(&w, 1, 4);
-  cats_aac__mp4_be(&w, frames, 8);
-  cats_aac__mp4_be(&w, priming, 8);
-  cats_aac__mp4_be(&w, 65536, 4);
-  cats_aac__mp4_end(&w, b);
-  cats_aac__mp4_end(&w, edts);
-  size_t mdia = cats_aac__mp4_box(&w, "mdia");
-  b = cats_aac__mp4_box(&w, "mdhd");
-  cats_aac__mp4_put(&w, NULL, 12);
-  cats_aac__mp4_be(&w, rate, 4);
-  cats_aac__mp4_be(&w, 0, 4);
-  cats_aac__mp4_be(&w, 0x55c4, 2);
-  cats_aac__mp4_be(&w, 0, 2);
-  cats_aac__mp4_end(&w, b);
-  b = cats_aac__mp4_box(&w, "hdlr");
-  cats_aac__mp4_put(&w, NULL, 8);
-  cats_aac__mp4_put(&w, "soun", 4);
-  cats_aac__mp4_put(&w, NULL, 12);
-  cats_aac__mp4_put(&w, "cats AAC", 9);
-  cats_aac__mp4_end(&w, b);
-  size_t minf = cats_aac__mp4_box(&w, "minf");
-  b = cats_aac__mp4_box(&w, "smhd");
-  cats_aac__mp4_put(&w, NULL, 8);
-  cats_aac__mp4_end(&w, b);
-  size_t dinf = cats_aac__mp4_box(&w, "dinf"), dref = cats_aac__mp4_box(&w, "dref");
-  cats_aac__mp4_be(&w, 0, 4);
-  cats_aac__mp4_be(&w, 1, 4);
-  b = cats_aac__mp4_box(&w, "url ");
-  cats_aac__mp4_be(&w, 1, 4);
-  cats_aac__mp4_end(&w, b);
-  cats_aac__mp4_end(&w, dref);
-  cats_aac__mp4_end(&w, dinf);
-  size_t stbl = cats_aac__mp4_box(&w, "stbl"), stsd = cats_aac__mp4_box(&w, "stsd");
-  cats_aac__mp4_be(&w, 0, 4);
-  cats_aac__mp4_be(&w, 1, 4);
-  size_t entry = cats_aac__mp4_box(&w, "mp4a");
-  cats_aac__mp4_put(&w, NULL, 6);
-  cats_aac__mp4_be(&w, 1, 2);
-  cats_aac__mp4_put(&w, NULL, 8);
-  cats_aac__mp4_be(&w, ch, 2);
-  cats_aac__mp4_be(&w, 16, 2);
-  cats_aac__mp4_put(&w, NULL, 4);
-  cats_aac__mp4_be(&w, (rate <= 65535u ? rate : rate / 2u) << 16, 4); /* ASC is definitive at high rates. */
-  b = cats_aac__mp4_box(&w, "esds");
-  cats_aac__mp4_be(&w, 0, 4);
-  cats_aac__mp4_desc(&w, 3, (unsigned)(3 + 5 + 13 + 5 + asc_n + 6));
-  cats_aac__mp4_be(&w, 1, 2);
-  cats_aac__mp4_be(&w, 0, 1);
-  cats_aac__mp4_desc(&w, 4, (unsigned)(13 + 5 + asc_n));
-  cats_aac__mp4_be(&w, 0x40, 1);
-  cats_aac__mp4_be(&w, 0x15, 1);
-  cats_aac__mp4_be(&w, max_au, 3);
-  cats_aac__mp4_be(&w, (uint64_t)max_au * 8u * rate / au_samples, 4);
-  cats_aac__mp4_be(&w, 0, 4);
-  cats_aac__mp4_desc(&w, 5, (unsigned)asc_n);
-  cats_aac__mp4_put(&w, asc, asc_n);
-  cats_aac__mp4_desc(&w, 6, 1);
-  cats_aac__mp4_be(&w, 2, 1);
-  cats_aac__mp4_end(&w, b);
-  cats_aac__mp4_end(&w, entry);
-  cats_aac__mp4_end(&w, stsd);
-  b = cats_aac__mp4_box(&w, "stts");
-  cats_aac__mp4_put(&w, NULL, 8);
-  cats_aac__mp4_end(&w, b);
-  b = cats_aac__mp4_box(&w, "stsc");
-  cats_aac__mp4_put(&w, NULL, 8);
-  cats_aac__mp4_end(&w, b);
-  b = cats_aac__mp4_box(&w, "stsz");
-  cats_aac__mp4_put(&w, NULL, 12);
-  cats_aac__mp4_end(&w, b);
-  b = cats_aac__mp4_box(&w, "stco");
-  cats_aac__mp4_put(&w, NULL, 8);
-  cats_aac__mp4_end(&w, b);
-  cats_aac__mp4_end(&w, stbl);
-  cats_aac__mp4_end(&w, minf);
-  cats_aac__mp4_end(&w, mdia);
-  cats_aac__mp4_end(&w, trak);
-  size_t mvex = cats_aac__mp4_box(&w, "mvex");
-  b = cats_aac__mp4_box(&w, "trex");
-  cats_aac__mp4_be(&w, 0, 4);
-  cats_aac__mp4_be(&w, 1, 4);
-  cats_aac__mp4_be(&w, 1, 4);
-  cats_aac__mp4_be(&w, au_samples, 4);
-  cats_aac__mp4_be(&w, 0, 4);
-  cats_aac__mp4_be(&w, 0x02000000u, 4);
-  cats_aac__mp4_end(&w, b);
-  cats_aac__mp4_end(&w, mvex);
-  cats_aac__mp4_end(&w, moov);
-  return w.bad ? 0 : w.n;
-}
-static inline size_t cats_aac__fmp4_init_v1639(uint8_t *dst, size_t cap, const uint8_t *asc, size_t asc_n, unsigned rate, unsigned ch, unsigned max_au, uint64_t frames)
-{
-  return cats_aac__fmp4_init_ex_v1640(dst, cap, asc, asc_n, rate, ch, max_au, frames, 1024u, 1024u);
-}
-/* Write one moof plus the mdat header, all offsets relative to moof.
- * Each AAC AU has 1024 coded samples; only the last presentation duration
- * is shortened to exclude end padding. No 32-bit timeline/offset limit. */
-static inline size_t cats_aac__fmp4_fragment_ex_v1640(uint8_t *dst, size_t cap, unsigned sequence, uint64_t start, const unsigned *sizes, unsigned count, unsigned last_size, unsigned last_duration, size_t payload, unsigned au_samples)
-{
-  cats_aac__mp4_writer w = {dst, 0, cap, 0};
-  size_t moof = cats_aac__mp4_box(&w, "moof"), b = cats_aac__mp4_box(&w, "mfhd");
-  cats_aac__mp4_be(&w, 0, 4);
-  cats_aac__mp4_be(&w, sequence, 4);
-  cats_aac__mp4_end(&w, b);
-  size_t traf = cats_aac__mp4_box(&w, "traf");
-  b = cats_aac__mp4_box(&w, "tfhd");
-  cats_aac__mp4_be(&w, 0x00020000u, 4);
-  cats_aac__mp4_be(&w, 1, 4);
-  cats_aac__mp4_end(&w, b);
-  b = cats_aac__mp4_box(&w, "tfdt");
-  cats_aac__mp4_be(&w, 0x01000000u, 4);
-  cats_aac__mp4_be(&w, start, 8);
-  cats_aac__mp4_end(&w, b);
-  b = cats_aac__mp4_box(&w, "trun");
-  cats_aac__mp4_be(&w, 0x00000301u, 4);
-  cats_aac__mp4_be(&w, count, 4);
-  size_t offset = w.n;
-  cats_aac__mp4_be(&w, 0, 4);
-  for (unsigned i = 0; i < count; i++) {
-    cats_aac__mp4_be(&w, i + 1u == count ? last_duration : au_samples, 4);
-    cats_aac__mp4_be(&w, i + 1u == count ? last_size : sizes[i], 4);
-  }
-  cats_aac__mp4_end(&w, b);
-  cats_aac__mp4_end(&w, traf);
-  cats_aac__mp4_end(&w, moof);
-  if (w.bad || w.n > INT32_MAX - 8u || payload > UINT32_MAX - 8u)return 0;
-  uint32_t v = (uint32_t)(w.n + 8u);
-  for (unsigned i = 0; i < 4; i++)dst[offset + i] = (uint8_t)(v >> (24 - 8 * i));
-  cats_aac__mp4_be(&w, payload + 8u, 4);
-  cats_aac__mp4_put(&w, "mdat", 4);
-  return w.bad ? 0 : w.n;
-}
-static inline size_t cats_aac__fmp4_fragment_v1639(uint8_t *dst, size_t cap, unsigned sequence, uint64_t start, const unsigned *sizes, unsigned count, unsigned last_size, unsigned last_duration, size_t payload)
-{
-  return cats_aac__fmp4_fragment_ex_v1640(dst, cap, sequence, start, sizes, count, last_size, last_duration, payload, 1024u);
-}
-/* Same PCM push/drain semantics as v1638. May return an initialization
- * segment, a complete fragment, both, or zero bytes. On any rejection all
- * caller-visible state, metadata and destination bytes are unchanged. */
-static inline int cats_aac_fmp4_push_v1639(cats_aac_fmp4_stream_v1639 *s, const int16_t *pcm, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_fmp4_packet_v1639 *meta)
-{
-  if (!s || s->magic != CATS_AAC_FMP4_MAGIC_V1639 || !out || !meta || frames > 1024u || s->encoder.input_frames > UINT64_MAX - frames)return -1;
-  uint64_t next = s->encoder.input_frames + frames;
-  if (s->source_frames && (next > s->source_frames || (end && next != s->source_frames)))return -1;
-  cats_aac_stream_v1638 e = s->encoder;
-  uint8_t adts[CATS_AAC_STREAM_MAX_PACKET_V1638];
-  cats_aac_fmp4_packet_v1639 m;
-  memset(&m, 0, sizeof(m));
-  int rc = cats_aac_stream_push_v1638(&e, pcm, frames, end, request, adts, sizeof(adts), &m.audio);
-  if (rc)return rc;
-  m.total_bytes = s->total_bytes;
-  if (!m.audio.bytes) {
-    s->encoder = e;
-    *meta = m;
-    return 0;
-  }
-  if (m.audio.bytes <= 7u || m.audio.bytes - 7u > CATS_AAC_FMP4_MAX_RAW_V1639)return -3;
-  size_t n = m.audio.bytes - 7u;
-  unsigned count = s->queued + 1u, emit = count == s->fragment_aus || m.audio.final_packet;
-  uint8_t init[4096], head[1024];
-  size_t ni = 0, nh = 0, payload = s->payload_bytes + n;
-  if (!s->initialized) {
-    uint8_t asc[1024];
-    size_t an = 0;
-    unsigned rate, ch;
-    if (cats_aac_adts_config(adts, m.audio.bytes, asc, sizeof(asc), &an, &rate, &ch) || rate != e.config.codec.sample_rate || ch != e.config.codec.channels)return -3;
-    ni = cats_aac__fmp4_init_v1639(init, sizeof(init), asc, an, rate, ch, e.maximum - 7u, s->source_frames);
-    if (!ni)return -3;
-  }
-  if (emit) {
-    if (s->sequence == UINT32_MAX || m.audio.index < s->queued || m.audio.end_padding >= 1024u)return -3;
-    m.fragment_sequence = s->sequence + 1u;
-    m.fragment_aus = count;
-    m.fragment_start_sample = (m.audio.index - s->queued) * 1024u;
-    nh = cats_aac__fmp4_fragment_v1639(head, sizeof(head), m.fragment_sequence, m.fragment_start_sample, s->sizes, count, (unsigned)n, 1024u-m.audio.end_padding, payload);
-    if (!nh)return -3;
-    m.fragment_bytes = nh + payload;
-  }
-  m.init_bytes = ni;
-  m.bytes = ni + m.fragment_bytes;
-  if (m.bytes > cap || s->total_bytes > UINT64_MAX - m.bytes || payload > sizeof(s->payload))return -3;
-  /* Publication point, only bounded copies remain. */
-  if (ni)memcpy(out, init, ni);
-  if (emit) {
-    memcpy(out + ni, head, nh);
-    memcpy(out + ni + nh, s->payload, s->payload_bytes);
-    memcpy(out + ni + nh + s->payload_bytes, adts + 7, n);
-    s->queued = 0;
-    s->payload_bytes = 0;
-    s->sequence = m.fragment_sequence;
-  } else {
-    memcpy(s->payload + s->payload_bytes, adts + 7, n);
-    s->sizes[s->queued] = (unsigned)n;
-    s->queued = count;
-    s->payload_bytes = payload;
-  }
-  s->initialized = 1;
-  s->encoder = e;
-  s->total_bytes += m.bytes;
-  m.total_bytes = s->total_bytes;
-  *meta = m;
-  return 0;
-}
 
 
 /* v1640: bounded-input HE-AAC v1/v2 streaming. Each AU uses a four-block
@@ -7494,464 +6912,6 @@ static inline int cats_aac_fmp4_push_v1639(cats_aac_fmp4_stream_v1639 *s, const 
 #define CATS_AAC_HE_STREAM_BLOCK_V1640 2048u
 #define CATS_AAC_HE_STREAM_MAX_PACKET_V1640 2048u
 #define CATS_AAC_HE_STREAM_PRIMING_V1640 3010u
-typedef struct cats_aac_he_stream_config_v1640 {
-  cats_aac_config codec; /* full output rate, input channels (v2 requires 2) */
-  cats_aac_he_options he;
-  cats_aac_ps_options ps; /* ignored for v1 */
-  unsigned profile; /* 1 HE-AAC, 2 HE-AACv2 */
-  unsigned container; /* 0 ADTS, 1 LOAS/LATM */
-  unsigned config_interval; /* 0 first only */
-  unsigned fractional; /* 0 legacy floor, 1 fractional byte clock */
-  unsigned credit_bytes; /* max unused ADTS bytes carried forward */
-} cats_aac_he_stream_config_v1640;
-/* v1761: measured LC-core candidate selection, without changing SBR/PS. */
-typedef struct cats_aac_he_core_report_v1761 {
-  double spectral_energy, baseline_sse, selected_sse;
-  unsigned policy, measured, trials, fitting, accepted, fallback, selected_kind;
-  unsigned baseline_core_bytes, selected_core_bytes, baseline_adts_bytes, selected_adts_bytes;
-} cats_aac_he_core_report_v1761;
-typedef struct cats_aac_he_stream_packet_v1640 {
-  uint64_t index, start_sample, total_source_frames, total_adts_bytes, total_bytes;
-  size_t bytes, adts_bytes;
-  unsigned consumed_frames, cap_bytes, credit_bytes, priming_samples, end_padding, final_packet;
-  unsigned sbr_bytes, ps_bytes, ps_header, high_resolution, two_envelopes;
-  unsigned ps_frequency_vectors, ps_time_vectors;
-  cats_aac_he_core_report_v1761 core;
-  cats_aac_he_sbr_report_v1777 sbr;
-} cats_aac_he_stream_packet_v1640;
-typedef struct cats_aac_he_stream_v1640 {
-  cats_aac_he_stream_config_v1640 config;
-  cats_aac__he_layout layout;
-  cats_aac__ps_vector prior;
-  uint64_t input_frames, input_blocks, aus, adts_bytes, total_bytes;
-  unsigned magic, core_channels, maximum, eof, done, remainder, credit;
-  int16_t ring[4][2048u * 2u];
-  unsigned core_policy; /* 0 legacy; 1 same AU byte ceiling; 2 full available budget */
-  unsigned sbr_policy; /* 0 legacy; 1 preserve LC budget; 2 reuse saved SBR bytes */
-  cats_aac_he_sbr_history_v1777 sbr_history;
-} cats_aac_he_stream_v1640;
-static inline int cats_aac__he_stream_rate_v1640(const cats_aac_he_stream_v1640 *s, unsigned rate)
-{
-  uint64_t b = (uint64_t)rate * 2048u / (8u * s->config.codec.sample_rate);
-  return b >= 32u && b <= s->maximum;
-}
-static inline int cats_aac_he_stream_init_v1640(cats_aac_he_stream_v1640 *s, const cats_aac_he_stream_config_v1640 *c)
-{
-  cats_aac_he_stream_v1640 t;
-  memset(&t, 0, sizeof(t));
-  if (!s || !c || c->profile < 1 || c->profile > 2 || c->codec.channels < 1||c->codec.channels > 2 ||
-      (c->profile == 2 && (c->codec.channels != 2 || !cats_aac__ps_valid(&c->ps))) ||
-      c->container > 1 || c->config_interval > 256 || c->fractional > 1 || c->credit_bytes > 256u * 1543u ||
-      c->he.high_resolution > 2 || c->he.header_interval > 256 || c->he.harmonic > 1 || c->he.temporal > 2 ||
-      cats_aac__he_layout_init(c->codec.sample_rate, &t.layout))return -1;
-  t.config = *c;
-  t.core_channels = c->profile == 2 ? 1 : c->codec.channels;
-  t.maximum = 768u * t.core_channels + 7u;
-  if (!cats_aac__he_stream_rate_v1640(&t, c->codec.bitrate))return -1;
-  t.magic = CATS_AAC_HE_STREAM_MAGIC_V1640;
-  *s = t;
-  return 0;
-}
-static inline unsigned cats_aac_he_stream_input_capacity_v1640(const cats_aac_he_stream_v1640 *s)
-{
-  return s && s->magic == CATS_AAC_HE_STREAM_MAGIC_V1640 && !s->eof && !s->done ? 2048u : 0u;
-}
-static inline int cats_aac_he_stream_set_bitrate_v1640(cats_aac_he_stream_v1640 *s, unsigned rate)
-{
-  if (!s || s->magic != CATS_AAC_HE_STREAM_MAGIC_V1640 || s->eof || s->done || !cats_aac__he_stream_rate_v1640(s, rate))return -1;
-  s->config.codec.bitrate = rate;
-  return 0;
-}
-/* Optional encoder-only policy, changeable before EOF. The stream and
- * packet layouts grow; callers must recompile. Zero is bit-exact legacy. */
-static inline int cats_aac_he_stream_set_core_policy_v1761(cats_aac_he_stream_v1640 *s, unsigned policy)
-{
-  if (!s || s->magic != CATS_AAC_HE_STREAM_MAGIC_V1640 || s->eof || s->done || policy > 2)return -1;
-  s->core_policy = policy;
-  return 0;
-}
-/* Opt-in; all stream copies (including fMP4) carry actual transmitted
- * SBR history. Disabling invalidates it; re-enable begins frequency-first. */
-static inline int cats_aac_he_stream_set_sbr_policy_v1777(cats_aac_he_stream_v1640 *s, unsigned policy)
-{
-  if (!s || s->magic != CATS_AAC_HE_STREAM_MAGIC_V1640 || s->eof || s->done || policy > 2)return -1;
-  if (!policy || !s->sbr_policy)memset(&s->sbr_history, 0, sizeof(s->sbr_history));
-  s->sbr_policy = policy;
-  return 0;
-}
-/* Score the actual serialized LC core after inverse quantization and
- * M/S. Include FIL overhead in the final comparison; the SBR/PS payload
- * is identical for all candidates. This is not full HE PCM distortion. */
-static inline void cats_aac__he_core_candidate_v1761(cats_aac__decoder *d, const uint8_t *raw, size_t n, unsigned kind, const double spec[8][1024], unsigned ch, const uint8_t *sbr, size_t sn, size_t cap, uint8_t *best, size_t *bestn, cats_aac_he_core_report_v1761 *r)
-{
-  r->trials++;
-  if (!n || n > cap || n > CATS_AAC_HE_STREAM_MAX_PACKET_V1640)return;
-  uint8_t trial[CATS_AAC_HE_STREAM_MAX_PACKET_V1640];
-  memcpy(trial, raw, n);
-  size_t z = cats_aac__he_append(trial, n, cap, sbr, sn);
-  if (!z || (r->policy == 1 && z + 7u > r->baseline_adts_bytes))return;
-  double e = cats_aac__tns_score(d, raw, n, spec, ch);
-  if (!isfinite(e))return;
-  r->fitting++;
-  if (e < r->selected_sse || (e == r->selected_sse && z < *bestn)) {
-    memcpy(best, trial, z);
-    *bestn = z;
-    r->selected_sse = e;
-    r->selected_kind = kind;
-    r->selected_core_bytes = (unsigned)n;
-    r->selected_adts_bytes = (unsigned)(z + 7u);
-    r->accepted++;
-  }
-}
-static inline size_t cats_aac__he_core_select_v1761(uint8_t *dst, size_t raw_n, size_t core_cap, size_t cap, const uint8_t *sbr, size_t sn, const double spec[8][1024], double peak, unsigned ch, unsigned fi, unsigned policy, cats_aac_he_core_report_v1761 *r)
-{
-  if (!raw_n || raw_n > core_cap || core_cap > cap || cap > CATS_AAC_HE_STREAM_MAX_PACKET_V1640)return 0;
-  if (!policy)return cats_aac__he_append(dst, raw_n, cap, sbr, sn);
-  uint8_t raw[CATS_AAC_HE_STREAM_MAX_PACKET_V1640];
-  memcpy(raw, dst, raw_n);
-  size_t bestn = cats_aac__he_append(dst, raw_n, cap, sbr, sn);
-  if (!bestn)return 0;
-  r->policy = policy;
-  r->baseline_core_bytes = r->selected_core_bytes = (unsigned)raw_n;
-  r->baseline_adts_bytes = r->selected_adts_bytes = (unsigned)(bestn + 7u);
-  cats_aac__decoder *d = (cats_aac__decoder*)malloc(sizeof(*d));
-  if (!d || cats_aac__decoder_init(d, fi, ch)) {
-    free(d);
-    r->fallback = 1;
-    return bestn;
-  }
-  double err = cats_aac__tns_score(d, raw, raw_n, spec, ch);
-  if (!isfinite(err)) {
-    free(d);
-    r->fallback = 1;
-    return bestn;
-  }
-  r->measured = 1;
-  r->baseline_sse = r->selected_sse = err;
-  for (unsigned k = 0; k < ch; k++)for (unsigned i = 0; i < 1024; i++)r->spectral_energy += spec[k][i] * spec[k][i];
-  if (!err) {
-    free(d);
-    return bestn;
-  }
-  size_t limit = policy == 1 ? raw_n : core_cap;
-  unsigned gain = 0, filters = 0;
-  size_t n = cats_aac__stream_spectrum_v1691(spec, peak, ch, fi, 2, 0, limit + 7u, raw, &gain, &filters);
-  cats_aac__he_core_candidate_v1761(d, raw, n, 1, spec, ch, sbr, sn, cap, dst, &bestn, r);
-  if (n) {
-    cats_aac_enhanced_stats en;
-    cats_aac_band_stats bs;
-    memset(&en, 0, sizeof(en));
-    memset(&bs, 0, sizeof(bs));
-    n = cats_aac__rd_select(raw, limit, n, spec, ch, fi, gain, 0, &en, &bs);
-    cats_aac__he_core_candidate_v1761(d, raw, n, 2, spec, ch, sbr, sn, cap, dst, &bestn, r);
-  }
-  free(d);
-  return bestn;
-}
-/* The LC encoder is unchanged. The optional extra-budget candidate
- * uses the same source MDCT, policy and SBR/PS bytes as the baseline. */
-static inline size_t cats_aac__he_core_encode_v1777(uint8_t *dst, size_t core_cap, size_t cap, const uint8_t *sbr, size_t sn, const double spec[8][1024], const double mag[8][1024], double peak, unsigned ch, unsigned fi, unsigned policy, cats_aac_he_core_report_v1761 *r)
-{
-  if (core_cap < 2u || core_cap > cap)return 0;
-  unsigned gain = 0;
-  if (peak > 0) {
-    double g = 100 + 4 * log2(peak / pow(8190.0, 4.0 / 3.0));
-    if (g > 0)gain = (unsigned)fmin(255, ceil(g));
-  }
-  unsigned start = gain;
-  size_t n = 0, nz = 0;
-  for (;;) {
-    n = cats_aac__raw(dst, core_cap, spec, mag, ch, fi, gain, cats_aac__bands(fi), &nz, 0);
-    if (n)break;
-    if (gain == 255)return 0;
-    gain = gain > 251 ? 255 : gain + 4;
-  }
-  for (unsigned g = gain > 3 && gain - 3 > start ? gain - 3 : start; g < gain; g++)if (cats_aac__raw(dst, core_cap, spec, mag, ch, fi, g, cats_aac__bands(fi), &nz, 0)) {
-      gain = g;
-      break;
-    }
-  n = cats_aac__raw(dst, core_cap, spec, mag, ch, fi, gain, cats_aac__bands(fi), &nz, 0);
-  return cats_aac__he_core_select_v1761(dst, n, core_cap, cap, sbr, sn, spec, peak, ch, fi, policy, r);
-}
-/* Remove the FIL element just appended by cats_aac__he_append, retaining
- * the exact standalone LC AU for actual inverse-quantized spectral SSE.
- * This helper is restricted to the native writer, not a general demuxer. */
-static inline double cats_aac__he_core_wire_score_v1777(cats_aac__decoder *d, const uint8_t *p, size_t n, size_t sn, const double spec[8][1024], unsigned ch)
-{
-  if (!n || n > CATS_AAC_HE_STREAM_MAX_PACKET_V1640 || !sn || sn > 269)return HUGE_VAL;
-  size_t pos = n * 8u;
-  while (pos && !(p[(pos - 1) / 8] & (1u << (7 - (pos - 1) % 8))))pos--;
-  if (pos < 3u+sn * 8u+(sn >= 15u ? 15u : 7u))return HUGE_VAL;
-  for (unsigned i = 0; i < 3; i++)if (!(p[(pos - 1 - i) / 8] & (1u << (7 - (pos - 1 - i) % 8))))return HUGE_VAL;
-  size_t start = pos - 3u-sn * 8u, pre = start - (sn >= 15u ? 15u : 7u);
-  cats_aac__br br = {p, start, pre, 0};
-  if (cats_aac__get(&br, 3) != 6u)return HUGE_VAL;
-  unsigned z = cats_aac__get(&br, 4);
-  if (z == 15u)z = 14u+cats_aac__get(&br, 8);
-  if (br.bad || z != sn || br.pos != start)return HUGE_VAL;
-  uint8_t raw[CATS_AAC_HE_STREAM_MAX_PACKET_V1640];
-  memcpy(raw, p, (pre + 7u) / 8u);
-  if (pre % 8u)raw[pre / 8u] &= (uint8_t)(0xffu << (8u-pre % 8u));
-  cats_aac__bw w = {raw, sizeof(raw), pre, 0};
-  cats_aac__put(&w, 3, 7);
-  if (w.bits % 8u)cats_aac__put(&w, 8u-(unsigned)(w.bits % 8u), 0);
-  if (w.bad)return HUGE_VAL;
-  return cats_aac__tns_score(d, raw, w.bits / 8u, spec, ch);
-}
-/* The bounded view begins on a 2048-sample boundary. Interior PS samples
- * retain both overlapping FFT windows, and the original EOF is never
- * replaced with downmixed padding. */
-static inline size_t cats_aac__he_stream_au_v1692(cats_aac_he_stream_v1640 *s, const void *view, unsigned high, size_t frames, size_t f, unsigned budget, uint8_t *adts, cats_aac_he_stream_packet_v1640 *m)
-{
-  const cats_aac_he_options *o = &s->config.he;
-  const cats_aac_ps_options *psopt = &s->config.ps;
-  const cats_aac__he_layout *l = &s->layout;
-  unsigned ch = s->core_channels;
-  uint64_t global = s->aus;
-  union {
-    int16_t i[8192];
-    double d[8192];
-  } mono_storage, low_storage;
-  void *mono = high ? (void*)mono_storage.d : (void*)mono_storage.i,*low = high ? (void*)low_storage.d : (void*)low_storage.i;
-  const void *pcm = view,*stereo = NULL;
-  cats_aac_ps_stats pst;
-  memset(&pst, 0, sizeof(pst));
-  pst.he.envelope_min = 127;
-  if (s->config.profile == 2) {
-    if (cats_aac__ps_downmix_v1692(view, high, frames, mono, &pst))return 0;
-    stereo = view;
-    pcm = mono;
-  }
-  size_t core = (frames + 1u) / 2u;
-  cats_aac__he_downsample_v1692(pcm, high, frames, ch, l, low, core);
-  uint8_t ps[269];
-  size_t psn = 0;
-  if (stereo) {
-    cats_aac__ps_vector v[2];
-    memset(v, 0, sizeof(v));
-    for (unsigned e = 0; e < psopt->envelopes; e++)cats_aac__ps_analyze_v1692(stereo, pcm, high, frames, f, e, psopt->envelopes, psopt->bands, psopt->phase, &v[e]);
-    unsigned ph = !global || !psopt->header_interval || global % psopt->header_interval == 0;
-    psn = cats_aac__ps_payload(ps, sizeof(ps), v, &s->prior, psopt, ph, &pst);
-    if (!psn)return 0;
-    s->prior = v[psopt->envelopes - 1];
-    m->ps_header = ph;
-  }
-  cats_aac__he_analysis a[2][2], half[2][2];
-  memset(a, 0, sizeof(a));
-  memset(half, 0, sizeof(half));
-  unsigned want_two = o->temporal == 2;
-  for (unsigned k = 0; k < ch; k++) {
-    cats_aac__he_analyze_v1692(pcm, high, frames, ch, k, f, 0, 16, l, &a[k][0]);
-    if (o->temporal != 1) {
-      for (unsigned e = 0; e < 2; e++)cats_aac__he_analyze_v1692(pcm, high, frames, ch, k, f, e * 8, 8, l, &half[k][e]);
-      double p0 = 0, p1 = 0;
-      for (unsigned i = l->k0; i < 2 * l->k0; i++) {
-        p0 += half[k][0].e[i];
-        p1 += half[k][1].e[i];
-      }
-      if (fmax(p0, p1) > 2000 && fmax(p0, p1) > 4 * (fmin(p0, p1) +1))want_two = 1;
-    }
-  }
-  unsigned res = o->high_resolution == 1, envs = 1, header = !global || !o->header_interval || global % o->header_interval == 0;
-  uint8_t sbr[269];
-  if (want_two) {
-    size_t trial = cats_aac__he_payload_ex(sbr, sizeof(sbr), l, (const cats_aac__he_analysis (*)[2])half, ch, 2, res, header, o->harmonic, NULL, ps, psn);
-    if (o->temporal == 2 || (trial && trial + 8 <= budget / 3))envs = 2;
-  }
-  const cats_aac__he_analysis (*use)[2] = envs == 2 ? (const cats_aac__he_analysis (*)[2])half : (const cats_aac__he_analysis (*)[2])a;
-  if (o->high_resolution == 2) {
-    size_t high = cats_aac__he_payload_ex(sbr, sizeof(sbr), l, use, ch, envs, 1, header, o->harmonic, NULL, ps, psn);
-    if (high && high + 8 <= budget / 4)res = 1;
-  }
-  size_t sn = cats_aac__he_payload_ex(sbr, sizeof(sbr), l, use, ch, envs, res, header, o->harmonic, &pst.he, ps, psn);
-  if (!sn)return 0;
-  size_t reserve = sn;
-  if (s->sbr_policy) {
-    uint8_t trial[269];
-    cats_aac_he_sbr_report_v1777 r;
-    memset(&r, 0, sizeof(r));
-    cats_aac_he_sbr_history_v1777 next;
-    size_t z = cats_aac__he_payload_delta_v1777(trial, sizeof(trial), l, use, ch, envs, res, header, o->harmonic, NULL, ps, psn, &s->sbr_history, &next, &r);
-    if (!z || z > sn)return 0;
-    r.policy = s->sbr_policy;
-    r.baseline_bytes = (unsigned)sn;
-    /* Avoid temporal dependency when byte alignment removes the gain. */
-    if (z < sn) {
-      memcpy(sbr, trial, z);
-      sn = z;
-    } else {
-      r.envelope_time_vectors = r.noise_time_vectors = r.envelope_bits_saved = r.noise_bits_saved = 0;
-    }
-    r.selected_bytes = (unsigned)sn;
-    s->sbr_history = next;
-    m->sbr = r;
-    if (s->sbr_policy == 2)reserve = sn;
-  }
-  if (budget <= reserve + 10u)return 0;
-  double win[2048], spec[8][1024], mag[8][1024], peak = 0;
-  for (unsigned i = 0; i < 2048; i++)win[i] = sin(3.14159265358979323846 * (i + 0.5) / 2048.0);
-  for (unsigned k = 0; k < ch; k++) {
-    cats_aac__mdct_ex_v1692(low, high, core, ch, k, f, win, spec[k]);
-    for (unsigned i = 0; i < 1024; i++) {
-      double v = fabs(spec[k][i]);
-      if (v > peak)peak = v;
-      mag[k][i] = pow(v, 0.75);
-    }
-  }
-  size_t core_cap = budget - 7u-reserve - 2u;
-  uint8_t *dst = adts + 7;
-  m->sbr.core_budget_bytes = s->sbr_policy ? (unsigned)core_cap : 0;
-  m->sbr.used_core_budget_bytes = m->sbr.core_budget_bytes;
-  size_t n = cats_aac__he_core_encode_v1777(dst, core_cap, budget - 7u, sbr, sn, (const double (*)[1024])spec, (const double (*)[1024])mag, peak, ch, l->fi, s->core_policy, &m->core);
-  if (s->sbr_policy == 2 && sn < m->sbr.baseline_bytes) {
-    /* Compare with the same-state baseline LC budget, even if the extra
-     * budget produced a coarser quantization due to the heuristic search. */
-    uint8_t base[CATS_AAC_HE_STREAM_MAX_PACKET_V1640];
-    cats_aac_he_core_report_v1761 br;
-    memset(&br, 0, sizeof(br));
-    size_t bc = budget > m->sbr.baseline_bytes + 10u ? budget - 9u-m->sbr.baseline_bytes : 0;
-    size_t bn = bc ? cats_aac__he_core_encode_v1777(base, bc, budget - 7u, sbr, sn, (const double (*)[1024])spec, (const double (*)[1024])mag, peak, ch, l->fi, s->core_policy, &br) : 0;
-    if (!bn) {
-      m->sbr.core_rescue = n != 0;
-    } else {
-      unsigned take_extra = 0;
-      if (n) {
-        cats_aac__decoder *d = (cats_aac__decoder*)malloc(sizeof(*d));
-        if (d && !cats_aac__decoder_init(d, l->fi, ch)) {
-          double e0 = cats_aac__he_core_wire_score_v1777(d, base, bn, sn, (const double (*)[1024])spec, ch);
-          double e1 = cats_aac__decoder_init(d, l->fi, ch) ? HUGE_VAL : cats_aac__he_core_wire_score_v1777(d, dst, n, sn, (const double (*)[1024])spec, ch);
-          if (isfinite(e0) && isfinite(e1)) {
-            m->sbr.core_compared = 1;
-            m->sbr.core_baseline_sse = e0;
-            take_extra = e1 < e0 || (e1 == e0 && n < bn);
-            m->sbr.core_selected_sse = take_extra ? e1 : e0;
-          }
-        }
-        free(d);
-      }
-      if (!m->sbr.core_compared)m->sbr.core_fallback = 1;
-      if (take_extra)m->sbr.core_extra_selected = 1;
-      else {
-        memcpy(dst, base, bn);
-        n = bn;
-        m->core = br;
-        m->sbr.used_core_budget_bytes = (unsigned)bc;
-      }
-    }
-  }
-  if (!n)return 0;
-  cats_aac__adts(adts, l->fi, ch, (unsigned)(n + 7u));
-  m->sbr_bytes = (unsigned)sn;
-  m->ps_bytes = (unsigned)psn;
-  m->high_resolution = res;
-  m->two_envelopes = envs == 2;
-  m->ps_frequency_vectors = (unsigned)pst.frequency_vectors;
-  m->ps_time_vectors = (unsigned)pst.time_vectors;
-  return n + 7u;
-}
-static inline size_t cats_aac__he_stream_au_v1640(cats_aac_he_stream_v1640 *s, const int16_t *view, size_t frames, size_t f, unsigned budget, uint8_t *adts, cats_aac_he_stream_packet_v1640 *m)
-{
-  return cats_aac__he_stream_au_v1692(s, view, 0, frames, f, budget, adts, m);
-}
-static inline size_t cats_aac__he_stream_loas_v1640(const uint8_t *adts, size_t n, const cats_aac_he_stream_v1640 *s, uint8_t *out)
-{
-  unsigned config = !s->aus || (s->config.config_interval && s->aus % s->config.config_interval == 0);
-  cats_aac__bw w = {out + 3, CATS_AAC_HE_STREAM_MAX_PACKET_V1640 - 3u, 0, 0};
-  cats_aac__put(&w, 1, !config);
-  if (config && cats_aac__latm_write_config_ex(&w, adts, n, s->layout.fi, s->core_channels, s->config.profile))return 0;
-  size_t left = n - 7;
-  while (left >= 255) {
-    cats_aac__put(&w, 8, 255);
-    left -= 255;
-  }
-  cats_aac__put(&w, 8, (unsigned)left);
-  for (size_t i = 7; i < n; i++)cats_aac__put(&w, 8, adts[i]);
-  if (w.bits % 8)cats_aac__put(&w, 8u-(unsigned)(w.bits % 8), 0);
-  size_t z = w.bits / 8;
-  if (w.bad || !z || z > 8191)return 0;
-  out[0] = 0x56;
-  out[1] = (uint8_t)(0xe0u | (z >> 8));
-  out[2] = (uint8_t)z;
-  return z + 3u;
-}
-/* First full/partial block is accepted without producing bytes. Then one AU
- * per push; after EOF drain with NULL,0,1 until final_packet. If a request,
- * output capacity or bit budget cannot fit, nothing is published. */
-static inline int cats_aac_he_stream_push_v1640(cats_aac_he_stream_v1640 *s, const int16_t *pcm, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_he_stream_packet_v1640 *meta)
-{
-  if (!s || s->magic != CATS_AAC_HE_STREAM_MAGIC_V1640 || !meta || !out || s->done || end > 1 || frames > 2048u ||
-      (frames && !pcm) || (!end && frames != 2048u) || (s->eof && (!end || frames)) || (!s->input_blocks && !frames) ||
-      s->input_frames > UINT64_MAX - 8192u-frames || (request && request < 32u))return -1;
-  cats_aac_he_stream_v1640 t = *s;
-  cats_aac_he_stream_packet_v1640 m;
-  memset(&m, 0, sizeof(m));
-  unsigned ch = t.config.codec.channels;
-  if (frames) {
-    int16_t *slot = t.ring[t.input_blocks % 4u];
-    memset(slot, 0, 2048u * ch * sizeof(int16_t));
-    memcpy(slot, pcm, frames * ch * sizeof(int16_t));
-    t.input_blocks++;
-    t.input_frames += frames;
-  }
-  t.eof |= end;
-  m.consumed_frames = (unsigned)frames;
-  m.total_source_frames = t.input_frames;
-  m.priming_samples = CATS_AAC_HE_STREAM_PRIMING_V1640;
-  m.credit_bytes = t.credit;
-  m.total_adts_bytes = t.adts_bytes;
-  m.total_bytes = t.total_bytes;
-  if (!s->input_blocks) {
-    *s = t;
-    *meta = m;
-    return 0;
-  }
-  if (t.aus >= UINT64_MAX / 2048u-1u || t.aus >= t.input_blocks + 2u || t.adts_bytes > UINT64_MAX - CATS_AAC_HE_STREAM_MAX_PACKET_V1640 || t.total_bytes > UINT64_MAX - CATS_AAC_HE_STREAM_MAX_PACKET_V1640)return -1;
-  uint64_t begin = t.aus >= 2u ? t.aus - 2u : 0u;
-  size_t len = (size_t)(t.input_frames - begin * 2048u);
-  if (!len || len > 8192u || begin >= t.input_blocks || t.input_blocks - begin > 4u)return -1;
-  int16_t view[8192u * 2u];
-  for (uint64_t b = begin; b < t.input_blocks; b++) {
-    size_t off = (size_t)(b - begin) * 2048u, take = len - off;
-    if (take > 2048u)take = 2048u;
-    memcpy(view + off * ch, t.ring[b % 4u], take * ch * sizeof(int16_t));
-  }
-  unsigned den = 8u * t.config.codec.sample_rate;
-  uint64_t tokens = (uint64_t)t.config.codec.bitrate * 2048u+t.remainder;
-  unsigned grant = (unsigned)(tokens / den), balance = grant + t.credit, limit = balance < t.maximum ? balance : t.maximum;
-  if (request && limit > request)limit = request;
-  uint8_t adts[CATS_AAC_HE_STREAM_MAX_PACKET_V1640], latm[CATS_AAC_HE_STREAM_MAX_PACKET_V1640];
-  size_t n = cats_aac__he_stream_au_v1640(&t, view, len, (size_t)(t.aus - begin), limit, adts, &m);
-  if (!n || n > limit)return -3;
-  size_t z = n;
-  const uint8_t *src = adts;
-  if (t.config.container) {
-    z = cats_aac__he_stream_loas_v1640(adts, n, &t, latm);
-    if (!z)return -3;
-    src = latm;
-  }
-  if (z > cap)return -3;
-  m.index = t.aus;
-  m.start_sample = t.aus * 2048u;
-  m.bytes = z;
-  m.adts_bytes = n;
-  m.cap_bytes = limit;
-  t.aus++;
-  t.adts_bytes += n;
-  t.total_bytes += z;
-  t.remainder = t.config.fractional ? (unsigned)(tokens % den) : 0;
-  t.credit = balance - (unsigned)n;
-  if (t.credit > t.config.credit_bytes)t.credit = t.config.credit_bytes;
-  m.credit_bytes = t.credit;
-  m.total_adts_bytes = t.adts_bytes;
-  m.total_bytes = t.total_bytes;
-  m.final_packet = t.eof && t.aus == t.input_blocks + 2u;
-  t.done = m.final_packet;
-  if (t.done)m.end_padding = (unsigned)(t.aus * 2048u-t.input_frames - m.priming_samples);
-  memcpy(out, src, z);
-  *s = t;
-  *meta = m;
-  return 0;
-}
 
 
 /* HE-AAC fMP4: same ISO BMFF box writers as LC. HE padding can exceed
@@ -7962,125 +6922,6 @@ static inline int cats_aac_he_stream_push_v1640(cats_aac_he_stream_v1640 *s, con
 #define CATS_AAC_HE_FMP4_MAGIC_V1640 UINT32_C(0x41414341)
 #define CATS_AAC_HE_FMP4_MAX_PAYLOAD_V1640 (64u*1536u)
 #define CATS_AAC_HE_FMP4_MAX_OUTPUT_V1640 (CATS_AAC_HE_FMP4_MAX_PAYLOAD_V1640+4096u+1024u)
-typedef struct cats_aac_he_fmp4_config_v1640 {
-  cats_aac_he_stream_config_v1640 encoder; /* ADTS internally */
-  unsigned fragment_aus;
-  uint64_t source_frames; /* 0 unknown */
-} cats_aac_he_fmp4_config_v1640;
-typedef struct cats_aac_he_fmp4_packet_v1640 {
-  cats_aac_he_stream_packet_v1640 audio;
-  size_t bytes, init_bytes, fragment_bytes;
-  uint64_t fragment_start_sample, total_bytes;
-  unsigned fragment_sequence, fragment_aus;
-} cats_aac_he_fmp4_packet_v1640;
-typedef struct cats_aac_he_fmp4_stream_v1640 {
-  cats_aac_he_stream_v1640 encoder;
-  uint32_t magic;
-  unsigned fragment_aus, queued, sequence, initialized;
-  uint64_t source_frames, total_bytes;
-  size_t payload_bytes;
-  unsigned sizes[64];
-  uint8_t payload[CATS_AAC_HE_FMP4_MAX_PAYLOAD_V1640];
-} cats_aac_he_fmp4_stream_v1640;
-static inline int cats_aac_he_fmp4_init_v1640(cats_aac_he_fmp4_stream_v1640 *s, const cats_aac_he_fmp4_config_v1640 *c)
-{
-  if (!s || !c || c->encoder.container || !c->fragment_aus || c->fragment_aus > 64u || c->source_frames > UINT64_MAX - 8192u)return -1;
-  cats_aac_he_stream_v1640 e;
-  if (cats_aac_he_stream_init_v1640(&e, &c->encoder))return -1;
-  memset(s, 0, sizeof(*s));
-  s->encoder = e;
-  s->fragment_aus = c->fragment_aus;
-  s->source_frames = c->source_frames;
-  s->magic = CATS_AAC_HE_FMP4_MAGIC_V1640;
-  return 0;
-}
-static inline unsigned cats_aac_he_fmp4_input_capacity_v1640(const cats_aac_he_fmp4_stream_v1640 *s)
-{
-  return s && s->magic == CATS_AAC_HE_FMP4_MAGIC_V1640 ? cats_aac_he_stream_input_capacity_v1640(&s->encoder) : 0;
-}
-static inline int cats_aac_he_fmp4_set_bitrate_v1640(cats_aac_he_fmp4_stream_v1640 *s, unsigned bitrate)
-{
-  return s && s->magic == CATS_AAC_HE_FMP4_MAGIC_V1640 ? cats_aac_he_stream_set_bitrate_v1640(&s->encoder, bitrate) : -1;
-}
-/* Backward-compatible ASC: LC core + explicit sync extension SBR and PS. */
-static inline size_t cats_aac__he_stream_asc_v1640(const cats_aac_he_stream_v1640 *s, uint8_t *asc, size_t cap)
-{
-  cats_aac__bw w = {asc, cap, 0, 0};
-  cats_aac__put(&w, 5, 2);
-  cats_aac__put(&w, 4, s->layout.fi);
-  cats_aac__put(&w, 4, s->core_channels);
-  cats_aac__put(&w, 3, 0);
-  cats_aac__put(&w, 11, 0x2b7);
-  cats_aac__put(&w, 5, 5);
-  cats_aac__put(&w, 1, 1);
-  cats_aac__put(&w, 4, s->layout.ext_fi);
-  cats_aac__put(&w, 11, 0x548);
-  cats_aac__put(&w, 1, s->config.profile == 2);
-  if (w.bits % 8)cats_aac__put(&w, 8 - (unsigned)(w.bits % 8), 0);
-  return w.bad ? 0 : w.bits / 8;
-}
-static inline int cats_aac_he_fmp4_push_v1640(cats_aac_he_fmp4_stream_v1640 *s, const int16_t *pcm, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_he_fmp4_packet_v1640 *meta)
-{
-  if (!s || s->magic != CATS_AAC_HE_FMP4_MAGIC_V1640 || !out || !meta || frames > 2048u || s->encoder.input_frames > UINT64_MAX - frames)return -1;
-  uint64_t next = s->encoder.input_frames + frames;
-  if (s->source_frames && (next > s->source_frames || (end && next != s->source_frames)))return -1;
-  cats_aac_he_stream_v1640 e = s->encoder;
-  uint8_t adts[CATS_AAC_HE_STREAM_MAX_PACKET_V1640];
-  cats_aac_he_fmp4_packet_v1640 m;
-  memset(&m, 0, sizeof(m));
-  int rc = cats_aac_he_stream_push_v1640(&e, pcm, frames, end, request, adts, sizeof(adts), &m.audio);
-  if (rc)return rc;
-  m.total_bytes = s->total_bytes;
-  if (!m.audio.bytes) {
-    s->encoder = e;
-    *meta = m;
-    return 0;
-  }
-  if (m.audio.bytes <= 7 || m.audio.bytes - 7 > 1536u)return -3;
-  size_t n = m.audio.bytes - 7u;
-  unsigned count = s->queued + 1u, emit = count == s->fragment_aus || m.audio.final_packet;
-  uint8_t init[4096], head[1024];
-  size_t ni = 0, nh = 0, payload = s->payload_bytes + n;
-  if (!s->initialized) {
-    uint8_t asc[7];
-    size_t an = cats_aac__he_stream_asc_v1640(&e, asc, sizeof(asc));
-    if (!an)return -3;
-    ni = cats_aac__fmp4_init_ex_v1640(init, sizeof(init), asc, an, e.config.codec.sample_rate, e.config.codec.channels, e.maximum - 7u, s->source_frames, 2048u, CATS_AAC_HE_STREAM_PRIMING_V1640);
-    if (!ni)return -3;
-  }
-  if (emit) {
-    if (s->sequence == UINT32_MAX || m.audio.index < s->queued)return -3;
-    m.fragment_sequence = s->sequence + 1u;
-    m.fragment_aus = count;
-    m.fragment_start_sample = (m.audio.index - s->queued) * 2048u;
-    nh = cats_aac__fmp4_fragment_ex_v1640(head, sizeof(head), m.fragment_sequence, m.fragment_start_sample, s->sizes, count, (unsigned)n, 2048u, payload, 2048u);
-    if (!nh)return -3;
-    m.fragment_bytes = nh + payload;
-  }
-  m.init_bytes = ni;
-  m.bytes = ni + m.fragment_bytes;
-  if (m.bytes > cap || s->total_bytes > UINT64_MAX - m.bytes || payload > sizeof(s->payload))return -3;
-  if (ni)memcpy(out, init, ni);
-  if (emit) {
-    memcpy(out + ni, head, nh);
-    memcpy(out + ni + nh, s->payload, s->payload_bytes);
-    memcpy(out + ni + nh + s->payload_bytes, adts + 7, n);
-    s->queued = 0;
-    s->payload_bytes = 0;
-    s->sequence = m.fragment_sequence;
-  } else {
-    memcpy(s->payload + s->payload_bytes, adts + 7, n);
-    s->sizes[s->queued] = (unsigned)n;
-    s->queued = count;
-    s->payload_bytes = payload;
-  }
-  s->initialized = 1;
-  s->encoder = e;
-  s->total_bytes += m.bytes;
-  m.total_bytes = s->total_bytes;
-  *meta = m;
-  return 0;
-}
 
 
 /* v1691: high-depth native AAC-LC input, 16/20/24/32 signed right-aligned
@@ -8095,611 +6936,7 @@ static inline int cats_aac_he_fmp4_push_v1640(cats_aac_he_fmp4_stream_v1640 *s, 
  * Large state and bounded scratch: use heap state on small-stack targets. */
 #define CATS_AAC_DEPTH_MAGIC_V1691 UINT32_C(0x41414391)
 #define CATS_AAC_DEPTH_FMP4_MAGIC_V1691 UINT32_C(0x41414d91)
-typedef struct cats_aac_depth_stream_v1691 {
-  cats_aac_stream_config_v1638 config;
-  uint32_t magic;
-  unsigned depth, fi, minimum, maximum, seq, want, eof, done, credit, remainder;
-  uint64_t input_frames, input_blocks, aus, adts_bytes;
-  double prev[1024u * 8u], current[1024u * 8u];
-  unsigned refinement_policy; /* 0 off; 1/2 spectral; 3/4 overlap-aware */
-  size_t refinement_prior_bytes;
-  uint8_t refinement_prior[CATS_AAC_REFINE_HISTORY_V1729];
-  unsigned quality_snr_db; /* 0 off, 1..80 measured quality target */
-} cats_aac_depth_stream_v1691;
-static inline int cats_aac__depth_rate_valid_v1691(const cats_aac_depth_stream_v1691 *s, unsigned bitrate)
-{
-  unsigned rate = s->config.codec.sample_rate, ch = s->config.codec.channels;
-  return bitrate && (uint64_t)bitrate <= (uint64_t)rate * 6u * ch &&
-         (uint64_t)bitrate * 1024u / (8u * rate) >= s->minimum;
-}
-static inline int cats_aac_depth_stream_init_v1691(cats_aac_depth_stream_v1691 *s, const cats_aac_stream_config_v1638 *c, unsigned depth)
-{
-  if (!s || !c || (depth != 16 && depth != 20 && depth != 24 && depth != 32) || !c->codec.channels || c->codec.channels > 8 || c->mode > 2 || c->container > 1)return -1;
-  unsigned fi = 0;
-  while (fi < 13 && cats_aac__rates[fi] != c->codec.sample_rate)fi++;
-  if (fi == 13)return -1;
-  unsigned legal = 768u * c->codec.channels + 7u;
-  size_t minimum = cats_aac__rate_minimum(c->codec.channels, fi);
-  if (!minimum || minimum > legal || c->max_au_bytes > legal || c->credit_bytes > 256u * legal)return -1;
-  cats_aac_depth_stream_v1691 t;
-  memset(&t, 0, sizeof(t));
-  t.config = *c;
-  t.depth = depth;
-  t.fi = fi;
-  t.minimum = (unsigned)minimum;
-  t.maximum = c->max_au_bytes ? c->max_au_bytes : legal;
-  if (t.maximum < t.minimum || !cats_aac__depth_rate_valid_v1691(&t, c->codec.bitrate))return -1;
-  t.magic = CATS_AAC_DEPTH_MAGIC_V1691;
-  *s = t;
-  return 0;
-}
-/* Rate change affects the NEXT coded AU, not a specific source sample. It
- * preserves input/MDCT history, fractional-byte phase and accumulated credit.
- * Reconfiguration is allowed before EOF only. */
-static inline int cats_aac_depth_stream_set_bitrate_v1691(cats_aac_depth_stream_v1691 *s, unsigned bitrate)
-{
-  if (!s || s->magic != CATS_AAC_DEPTH_MAGIC_V1691 || s->eof || !cats_aac__depth_rate_valid_v1691(s, bitrate))return -1;
-  s->config.codec.bitrate = bitrate;
-  return 0;
-}
-/* Applies to the next coded AU, including a buffered source block. */
-static inline int cats_aac_depth_stream_set_refinement_v1728(cats_aac_depth_stream_v1691 *s, unsigned policy)
-{
-  if (!s || s->magic != CATS_AAC_DEPTH_MAGIC_V1691 || s->eof || policy > 2u)return -1;
-  s->refinement_policy = policy;
-  return 0;
-}
-/* 3: overlap-aware conservative, 4: overlap-aware use AU budget. */
-static inline int cats_aac_depth_stream_set_refinement_v1729(cats_aac_depth_stream_v1691 *s, unsigned policy)
-{
-  if (!s || s->magic != CATS_AAC_DEPTH_MAGIC_V1691 || s->eof || policy > 4u)return -1;
-  s->refinement_policy = policy;
-  return 0;
-}
-/* Enable/disable quality-target selection for the next coded AU. The
- * existing rate/credit clock remains authoritative; no debt is introduced. */
-static inline int cats_aac_depth_stream_set_quality_v1760(cats_aac_depth_stream_v1691 *s, unsigned snr_db)
-{
-  if (!s || s->magic != CATS_AAC_DEPTH_MAGIC_V1691 || s->eof || snr_db > 80u)return -1;
-  s->quality_snr_db = snr_db;
-  return 0;
-}
-/* Fixed input quantum while accepting data. Only the last source block may
- * be partial (end=1). Once EOF is declared, call with NULL,0,1 until final. */
-static inline unsigned cats_aac_depth_stream_input_capacity_v1691(const cats_aac_depth_stream_v1691 *s)
-{
-  return s && s->magic == CATS_AAC_DEPTH_MAGIC_V1691 && !s->eof ? 1024u : 0u;
-}
-static inline void cats_aac__mdct_v1691(const double *pcm, size_t samples, unsigned ch, unsigned channel, size_t au, const double *win, double *v)
-{
-  cats_aac__mdct_ex_v1692(pcm, 1, samples, ch, channel, au, win, v);
-}
-static inline void cats_aac__short_mdct_v1691(const double *pcm, size_t samples, unsigned ch, unsigned channel, size_t au, double *v)
-{
-  double x[256], win[256];
-  for (unsigned i = 0; i < 256; i++)win[i] = sin(3.14159265358979323846 * (i + 0.5) / 256.0);
-  for (unsigned w = 0; w < 8; w++) {
-    for (unsigned i = 0; i < 256; i++) {
-      size_t at = au * 1024u+448u+128u * w + i;
-      x[i] = (at >= 1024u && at - 1024u < samples ? pcm[(at - 1024u) * ch + channel] : 0) * win[i];
-    }
-    for (unsigned k = 0; k < 128; k++) {
-      double step = 3.14159265358979323846 * (k + 0.5) / 128.0, a = step * 64.5, c = cos(a), s = sin(a), cd = cos(step), sd = sin(step), sum = 0;
-      for (unsigned i = 0; i < 256; i++) {
-        sum += x[i] * c;
-        double nc = c * cd - s * sd;
-        s = s * cd + c * sd;
-        c = nc;
-      }
-      v[w * 128 + k] = 2.0 * sum;
-    }
-  }
-}
-/* Conservative lookahead attack detection (128-sample energy steps). It is
- * independent of bitrate, ignores LFE, and does not switch for steady tones. */
-static inline int cats_aac__attack_v1691(const double *pcm, size_t samples, unsigned ch, size_t au)
-{
-  if (!au)return 0;
-  size_t begin = au * 1024u-512u;
-  if (begin >= samples)return 0;
-  for (unsigned k = 0; k < ch; k++) {
-    if (ch >= 6 && k == 3)continue;
-    double prev = 0;
-    for (size_t i = begin - 128u; i < begin; i++) {
-      double v = i < samples ? pcm[i * ch + k] : 0;
-      prev += v * v;
-    }
-    for (unsigned j = 0; j < 8; j++) {
-      double e = 0;
-      size_t start = begin + j * 128u;
-      for (unsigned i = 0; i < 128; i++) {
-        size_t at = start + i;
-        double v = at < samples ? pcm[at * ch + k] : 0;
-        e += v * v;
-      }
-      if (e > 8388608.0 && e > 8.0 * (prev + 1.0))return 1;
-      prev = e;
-    }
-  }
-  return 0;
-}
-static inline size_t cats_aac__depth_au_v1691(const double *blocks, unsigned ch, unsigned fi, unsigned mode, unsigned seq, unsigned rate, size_t budget, uint8_t *dst, unsigned *gain_out, unsigned *filters, unsigned policy, cats_aac_refinement_v1728 *report, const cats_aac__time_context_v1729 *ctx, unsigned target, cats_aac_quality_v1760 *quality)
-{
-  double win[2048], startwin[2048], stopwin[2048], spec[8][1024];
-  for (unsigned i = 0; i < 2048; i++)win[i] = sin(3.14159265358979323846 * (i + 0.5) / 2048.0);
-  for (unsigned i = 0; i < 2048; i++)startwin[i] = i < 1024 ? win[i] : i < 1472 ? 1.0 : i < 1600 ? sin(3.14159265358979323846 * (i - 1472 + 128.5) / 256.0) : 0.0;
-  for (unsigned i = 0; i < 2048; i++)stopwin[i] = startwin[2047 - i];
-  double peak = 0;
-  for (unsigned k = 0; k < ch; k++) {
-    unsigned qseq = ch >= 6 && k == 3 ? 0 : seq;
-    if (qseq == 2)cats_aac__short_mdct_v1691(blocks, 3072, ch, k, 1, spec[k]);
-    else cats_aac__mdct_v1691(blocks, 3072, ch, k, 1, qseq == 1 ? startwin : qseq == 3 ? stopwin : win, spec[k]);
-    for (unsigned i = 0; i < 1024; i++) {
-      if (ch >= 6 && k == 3 && (2.0 * i + 1.0) * rate > 491520.0)spec[k][i] = 0;
-      double a = fabs(spec[k][i]);
-      if (a > peak)peak = a;
-    }
-  }
-  return cats_aac__quality_spectrum_v1760((const double (*)[1024])spec, peak, ch, fi, mode, seq, budget, dst, gain_out, filters, policy, report, ctx, target, quality);
-}
-/* v1692: normalized binary64 PCM input. Depth zero selects finite
- * normalized doubles in [-1,1]; integer inputs use the original signed
- * right-aligned convention. Reject out-of-range samples before publication. */
-static inline int cats_aac__normalize_v1692(const void *pcm, size_t n, unsigned depth, double *out)
-{
-  if (depth == 0) {
-    const double *p = (const double*)pcm;
-    for (size_t i = 0; i < n; i++) {
-      double x = p[i];
-      if (!isfinite(x) || x < -1.0 || x > 1.0)return -1;
-      out[i] = x * 32768.0;
-    }
-    return 0;
-  }
-  if (depth != 16 && depth != 20 && depth != 24 && depth != 32)return -1;
-  const int32_t *p = (const int32_t*)pcm;
-  int64_t bound = INT64_C(1) << (depth - 1u);
-  double scale = ldexp(1.0, 16 - (int)depth);
-  for (size_t i = 0; i < n; i++) {
-    if ((int64_t)p[i] < -bound || (int64_t)p[i] >= bound)return -1;
-    out[i] = (double)p[i] * scale;
-  }
-  return 0;
-}
-static inline int cats_aac__depth_stream_push_v1692(cats_aac_depth_stream_v1691 *s, const void *pcm, unsigned floating, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_stream_packet_v1638 *meta)
-{
-  if (!s || s->magic != CATS_AAC_DEPTH_MAGIC_V1691 || !meta || !out || s->done || ((s->depth == 0) != floating) || end > 1u || frames > 1024u ||
-      (frames && !pcm) || (!end && frames != 1024u) || (s->eof && (!end || frames)) || (!s->input_blocks && !frames) ||
-      s->input_frames > UINT64_MAX - 2048u-frames || (request && request < s->minimum))return -1;
-  unsigned ch = s->config.codec.channels;
-  size_t block = 1024u * ch, blockbytes = block * sizeof(double);
-  double input[1024u * 8u];
-  if (cats_aac__normalize_v1692(pcm, frames * ch, s->depth, input))return -1;
-  cats_aac_stream_packet_v1638 m;
-  memset(&m, 0, sizeof(m));
-  m.consumed_frames = (unsigned)frames;
-  m.priming_samples = 1024;
-  m.total_source_frames = s->input_frames + frames;
-  m.credit_bytes = s->credit;
-  m.adts_total_bytes = s->adts_bytes;
-  if (!s->input_blocks) {
-    memset(s->current, 0, blockbytes);
-    memcpy(s->current, input, frames * ch * sizeof(double));
-    s->input_frames = frames;
-    s->input_blocks = 1;
-    s->eof = end;
-    *meta = m;
-    return 0;
-  }
-  uint64_t blocks_count = s->input_blocks + (frames != 0);
-  unsigned eof = s->eof || end;
-  if (s->aus >= UINT64_MAX / 1024u-1u || s->adts_bytes > UINT64_MAX - CATS_AAC_STREAM_MAX_PACKET_V1638)return -1;
-  if (eof && s->aus >= blocks_count + 1u)return -1;
-  uint64_t tokens = (uint64_t)s->config.codec.bitrate * 1024u+s->remainder;
-  unsigned denom = 8u * s->config.codec.sample_rate, grant = (unsigned)(tokens / denom), remainder = (unsigned)(tokens % denom);
-  unsigned balance = grant + s->credit, limit = balance < s->maximum ? balance : s->maximum;
-  if (request && limit > request)limit = request;
-  if (limit < s->minimum)return -3;
-  double view[3u * 1024u * 8u];
-  memcpy(view, s->prev, blockbytes);
-  memcpy(view + block, s->current, blockbytes);
-  memset(view + 2u * block, 0, blockbytes);
-  if (frames)memcpy(view + 2u * block, input, frames * ch * sizeof(double));
-  unsigned next = (unsigned)cats_aac__attack_v1691(view, 3072, ch, 2), seq = s->seq == 1 ? 2u : s->seq == 2 ? (s->want || next ? 2u : 3u) : next ? 1u : 0u;
-  uint8_t adts[8192], latm[CATS_AAC_STREAM_MAX_PACKET_V1638];
-  cats_aac__time_context_v1729 ctx = {s->refinement_prior, s->refinement_prior_bytes, view, 1u,
-                                      s->aus ? cats_aac__valid_block_v1729((s->aus - 1u) * 1024u, m.total_source_frames) : 0u,
-                                      cats_aac__valid_block_v1729(s->aus * 1024u, m.total_source_frames)
-                                     };
-  size_t n = cats_aac__depth_au_v1691(view, ch, s->fi, s->config.mode, seq, s->config.codec.sample_rate, limit, adts + 7, &m.baseline_gain, &m.tns_filters, s->refinement_policy, &m.refinement, &ctx, s->quality_snr_db, &m.quality);
-  if (!n || n + 7u > limit)return -3;
-  n += 7u;
-  unsigned cfg = ch >= 7 ? 0 : ch;
-  cats_aac__adts(adts, s->fi, cfg, (unsigned)n);
-  size_t z = n;
-  const uint8_t *src = adts;
-  if (s->config.container) {
-    int config = !s->aus || (s->config.config_interval && s->aus % s->config.config_interval == 0);
-    z = cats_aac__stream_loas_v1638(adts, n, s->fi, cfg, config, latm);
-    if (!z)return -3;
-    src = latm;
-  }
-  if (z > cap)return -3;
-  m.index = s->aus;
-  m.start_sample = s->aus * 1024u;
-  m.bytes = z;
-  m.adts_bytes = n;
-  m.cap_bytes = limit;
-  m.window_sequence = seq;
-  m.adts_total_bytes = s->adts_bytes + n;
-  m.credit_bytes = balance - (unsigned)n;
-  if (m.credit_bytes > s->config.credit_bytes)m.credit_bytes = s->config.credit_bytes;
-  m.final_packet = eof && s->aus == blocks_count;
-  if (m.final_packet)m.end_padding = (unsigned)((blocks_count * 1024u) - m.total_source_frames);
-  if (n - 7u > sizeof(s->refinement_prior))return -3;
-  /* Publication point: no subsequent fallible work. */
-  memcpy(s->refinement_prior, adts + 7, n - 7u);
-  s->refinement_prior_bytes = n - 7u;
-  memcpy(out, src, z);
-  memcpy(s->prev, s->current, blockbytes);
-  memcpy(s->current, view + 2u * block, blockbytes);
-  s->input_frames = m.total_source_frames;
-  s->input_blocks = blocks_count;
-  s->aus++;
-  s->adts_bytes = m.adts_total_bytes;
-  s->seq = seq;
-  s->want = next;
-  s->eof = eof;
-  s->done = m.final_packet;
-  s->credit = m.credit_bytes;
-  s->remainder = remainder;
-  *meta = m;
-  return 0;
-}
-static inline int cats_aac_depth_stream_push_v1691(cats_aac_depth_stream_v1691 *s, const int32_t *pcm, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_stream_packet_v1638 *meta)
-{
-  return cats_aac__depth_stream_push_v1692(s, pcm, 0, frames, end, request, out, cap, meta);
-}
-static inline int cats_aac_float_stream_init_v1692(cats_aac_depth_stream_v1691 *s, const cats_aac_stream_config_v1638 *c)
-{
-  int rc = cats_aac_depth_stream_init_v1691(s, c, 32);
-  if (!rc)s->depth = 0;
-  return rc;
-}
-static inline int cats_aac_float_stream_push_v1692(cats_aac_depth_stream_v1691 *s, const double *pcm, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_stream_packet_v1638 *meta)
-{
-  return cats_aac__depth_stream_push_v1692(s, pcm, 1, frames, end, request, out, cap, meta);
-}
 
-typedef struct cats_aac_depth_fmp4_stream_v1691 {
-  cats_aac_depth_stream_v1691 encoder;
-  uint32_t magic;
-  unsigned fragment_aus, queued, sequence, initialized;
-  uint64_t source_frames, total_bytes;
-  size_t payload_bytes;
-  unsigned sizes[CATS_AAC_FMP4_MAX_AUS_V1639];
-  uint8_t payload[CATS_AAC_FMP4_MAX_PAYLOAD_V1639];
-} cats_aac_depth_fmp4_stream_v1691;
-static inline int cats_aac_depth_fmp4_init_v1691(cats_aac_depth_fmp4_stream_v1691 *s, const cats_aac_fmp4_config_v1639 *c, unsigned depth)
-{
-  if (!s || !c || c->encoder.container || !c->fragment_aus || c->fragment_aus > CATS_AAC_FMP4_MAX_AUS_V1639 || c->source_frames > UINT64_MAX - 2048u)return -1;
-  cats_aac_depth_stream_v1691 e;
-  if (cats_aac_depth_stream_init_v1691(&e, &c->encoder, depth))return -1;
-  memset(s, 0, sizeof(*s));
-  s->encoder = e;
-  s->fragment_aus = c->fragment_aus;
-  s->source_frames = c->source_frames;
-  s->magic = CATS_AAC_DEPTH_FMP4_MAGIC_V1691;
-  return 0;
-}
-static inline unsigned cats_aac_depth_fmp4_input_capacity_v1691(const cats_aac_depth_fmp4_stream_v1691 *s)
-{
-  return s && s->magic == CATS_AAC_DEPTH_FMP4_MAGIC_V1691 ? cats_aac_depth_stream_input_capacity_v1691(&s->encoder) : 0;
-}
-static inline int cats_aac_depth_fmp4_set_bitrate_v1691(cats_aac_depth_fmp4_stream_v1691 *s, unsigned bitrate)
-{
-  return s && s->magic == CATS_AAC_DEPTH_FMP4_MAGIC_V1691 ? cats_aac_depth_stream_set_bitrate_v1691(&s->encoder, bitrate) : -1;
-}
-static inline int cats_aac__depth_fmp4_push_v1692(cats_aac_depth_fmp4_stream_v1691 *s, const void *pcm, unsigned floating, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_fmp4_packet_v1639 *meta)
-{
-  if (!s || s->magic != CATS_AAC_DEPTH_FMP4_MAGIC_V1691 || !out || !meta || frames > 1024u || s->encoder.input_frames > UINT64_MAX - frames)return -1;
-  uint64_t next = s->encoder.input_frames + frames;
-  if (s->source_frames && (next > s->source_frames || (end && next != s->source_frames)))return -1;
-  cats_aac_depth_stream_v1691 e = s->encoder;
-  uint8_t adts[CATS_AAC_STREAM_MAX_PACKET_V1638];
-  cats_aac_fmp4_packet_v1639 m;
-  memset(&m, 0, sizeof(m));
-  int rc = cats_aac__depth_stream_push_v1692(&e, pcm, floating, frames, end, request, adts, sizeof(adts), &m.audio);
-  if (rc)return rc;
-  m.total_bytes = s->total_bytes;
-  if (!m.audio.bytes) {
-    s->encoder = e;
-    *meta = m;
-    return 0;
-  }
-  if (m.audio.bytes <= 7u || m.audio.bytes - 7u > CATS_AAC_FMP4_MAX_RAW_V1639)return -3;
-  size_t n = m.audio.bytes - 7u;
-  unsigned count = s->queued + 1u, emit = count == s->fragment_aus || m.audio.final_packet;
-  uint8_t init[4096], head[1024];
-  size_t ni = 0, nh = 0, payload = s->payload_bytes + n;
-  if (!s->initialized) {
-    uint8_t asc[1024];
-    size_t an = 0;
-    unsigned rate, ch;
-    if (cats_aac_adts_config(adts, m.audio.bytes, asc, sizeof(asc), &an, &rate, &ch) || rate != e.config.codec.sample_rate || ch != e.config.codec.channels)return -3;
-    ni = cats_aac__fmp4_init_v1639(init, sizeof(init), asc, an, rate, ch, e.maximum - 7u, s->source_frames);
-    if (!ni)return -3;
-  }
-  if (emit) {
-    if (s->sequence == UINT32_MAX || m.audio.index < s->queued || m.audio.end_padding >= 1024u)return -3;
-    m.fragment_sequence = s->sequence + 1u;
-    m.fragment_aus = count;
-    m.fragment_start_sample = (m.audio.index - s->queued) * 1024u;
-    nh = cats_aac__fmp4_fragment_v1639(head, sizeof(head), m.fragment_sequence, m.fragment_start_sample, s->sizes, count, (unsigned)n, 1024u-m.audio.end_padding, payload);
-    if (!nh)return -3;
-    m.fragment_bytes = nh + payload;
-  }
-  m.init_bytes = ni;
-  m.bytes = ni + m.fragment_bytes;
-  if (m.bytes > cap || s->total_bytes > UINT64_MAX - m.bytes || payload > sizeof(s->payload))return -3;
-  /* Publication point, only bounded copies remain. */
-  if (ni)memcpy(out, init, ni);
-  if (emit) {
-    memcpy(out + ni, head, nh);
-    memcpy(out + ni + nh, s->payload, s->payload_bytes);
-    memcpy(out + ni + nh + s->payload_bytes, adts + 7, n);
-    s->queued = 0;
-    s->payload_bytes = 0;
-    s->sequence = m.fragment_sequence;
-  } else {
-    memcpy(s->payload + s->payload_bytes, adts + 7, n);
-    s->sizes[s->queued] = (unsigned)n;
-    s->queued = count;
-    s->payload_bytes = payload;
-  }
-  s->initialized = 1;
-  s->encoder = e;
-  s->total_bytes += m.bytes;
-  m.total_bytes = s->total_bytes;
-  *meta = m;
-  return 0;
-}
-static inline int cats_aac_depth_fmp4_push_v1691(cats_aac_depth_fmp4_stream_v1691 *s, const int32_t *pcm, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_fmp4_packet_v1639 *meta)
-{
-  return cats_aac__depth_fmp4_push_v1692(s, pcm, 0, frames, end, request, out, cap, meta);
-}
-static inline int cats_aac_float_fmp4_init_v1692(cats_aac_depth_fmp4_stream_v1691 *s, const cats_aac_fmp4_config_v1639 *c)
-{
-  int rc = cats_aac_depth_fmp4_init_v1691(s, c, 32);
-  if (!rc)s->encoder.depth = 0;
-  return rc;
-}
-static inline int cats_aac_float_fmp4_push_v1692(cats_aac_depth_fmp4_stream_v1691 *s, const double *pcm, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_fmp4_packet_v1639 *meta)
-{
-  return cats_aac__depth_fmp4_push_v1692(s, pcm, 1, frames, end, request, out, cap, meta);
-}
-
-
-
-/* HE-AAC v1/v2 precision path. Reuse the legacy rate, SBR/PS and mux helpers;
- * control.ring is unused in this state. Depth=0
- * denotes normalized finite double input; other depths use signed int32.
- * For 16-bit input the new FIR and PS synthesis retain fractional values;
- * use the original v1640 API for historical bit-exact output. */
-typedef struct cats_aac_he_depth_stream_v1692 {
-  cats_aac_he_stream_v1640 control;
-  unsigned depth;
-  double ring[4][2048u * 2u];
-} cats_aac_he_depth_stream_v1692;
-static inline int cats_aac_he_depth_stream_init_v1692(cats_aac_he_depth_stream_v1692 *s, const cats_aac_he_stream_config_v1640 *c, unsigned depth)
-{
-  if (!s || (depth && depth != 16 && depth != 20 && depth != 24 && depth != 32))return -1;
-  cats_aac_he_stream_v1640 e;
-  if (cats_aac_he_stream_init_v1640(&e, c))return -1;
-  memset(s, 0, sizeof(*s));
-  s->control = e;
-  s->depth = depth;
-  return 0;
-}
-static inline unsigned cats_aac_he_depth_stream_input_capacity_v1692(const cats_aac_he_depth_stream_v1692 *s)
-{
-  return s ? cats_aac_he_stream_input_capacity_v1640(&s->control) : 0;
-}
-static inline int cats_aac_he_depth_stream_set_bitrate_v1692(cats_aac_he_depth_stream_v1692 *s, unsigned rate)
-{
-  return s ? cats_aac_he_stream_set_bitrate_v1640(&s->control, rate) : -1;
-}
-static inline int cats_aac_he_depth_stream_set_core_policy_v1761(cats_aac_he_depth_stream_v1692 *s, unsigned policy)
-{
-  return s ? cats_aac_he_stream_set_core_policy_v1761(&s->control, policy) : -1;
-}
-static inline int cats_aac_he_depth_stream_set_sbr_policy_v1777(cats_aac_he_depth_stream_v1692 *s, unsigned policy)
-{
-  return s ? cats_aac_he_stream_set_sbr_policy_v1777(&s->control, policy) : -1;
-}
-static inline int cats_aac__he_depth_push_v1692(cats_aac_he_depth_stream_v1692 *s, const void *pcm, unsigned floating, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_he_stream_packet_v1640 *meta)
-{
-  if (!s || s->control.magic != CATS_AAC_HE_STREAM_MAGIC_V1640 || ((s->depth == 0) != floating) || !meta || !out || s->control.done || end > 1 || frames > 2048u ||
-      (frames && !pcm) || (!end && frames != 2048u) || (s->control.eof && (!end || frames)) || (!s->control.input_blocks && !frames) ||
-      s->control.input_frames > UINT64_MAX - 8192u-frames || (request && request < 32u))return -1;
-  cats_aac_he_stream_v1640 t = s->control;
-  cats_aac_he_stream_packet_v1640 m;
-  memset(&m, 0, sizeof(m));
-  unsigned ch = t.config.codec.channels;
-  double input[2048u * 2u];
-  if (cats_aac__normalize_v1692(pcm, frames * ch, s->depth, input))return -1;
-  if (frames) {
-    t.input_blocks++;
-    t.input_frames += frames;
-  }
-  t.eof |= end;
-  m.consumed_frames = (unsigned)frames;
-  m.total_source_frames = t.input_frames;
-  m.priming_samples = CATS_AAC_HE_STREAM_PRIMING_V1640;
-  m.credit_bytes = t.credit;
-  m.total_adts_bytes = t.adts_bytes;
-  m.total_bytes = t.total_bytes;
-  if (!s->control.input_blocks) {
-    memcpy(s->ring[0], input, frames * ch * sizeof(double));
-    s->control = t;
-    *meta = m;
-    return 0;
-  }
-  if (t.aus >= UINT64_MAX / 2048u-1u || t.aus >= t.input_blocks + 2u || t.adts_bytes > UINT64_MAX - CATS_AAC_HE_STREAM_MAX_PACKET_V1640 || t.total_bytes > UINT64_MAX - CATS_AAC_HE_STREAM_MAX_PACKET_V1640)return -1;
-  uint64_t begin = t.aus >= 2u ? t.aus - 2u : 0u;
-  size_t len = (size_t)(t.input_frames - begin * 2048u);
-  if (!len || len > 8192u || begin >= t.input_blocks || t.input_blocks - begin > 4u)return -1;
-  double view[8192u * 2u];
-  for (uint64_t b = begin; b < t.input_blocks; b++) {
-    size_t off = (size_t)(b - begin) * 2048u, take = len - off;
-    if (take > 2048u)take = 2048u;
-    memcpy(view + off * ch, (frames && b == t.input_blocks - 1u) ? input : s->ring[b % 4u], take * ch * sizeof(double));
-  }
-  unsigned den = 8u * t.config.codec.sample_rate;
-  uint64_t tokens = (uint64_t)t.config.codec.bitrate * 2048u+t.remainder;
-  unsigned grant = (unsigned)(tokens / den), balance = grant + t.credit, limit = balance < t.maximum ? balance : t.maximum;
-  if (request && limit > request)limit = request;
-  uint8_t adts[CATS_AAC_HE_STREAM_MAX_PACKET_V1640], latm[CATS_AAC_HE_STREAM_MAX_PACKET_V1640];
-  size_t n = cats_aac__he_stream_au_v1692(&t, view, 1, len, (size_t)(t.aus - begin), limit, adts, &m);
-  if (!n || n > limit)return -3;
-  size_t z = n;
-  const uint8_t *src = adts;
-  if (t.config.container) {
-    z = cats_aac__he_stream_loas_v1640(adts, n, &t, latm);
-    if (!z)return -3;
-    src = latm;
-  }
-  if (z > cap)return -3;
-  m.index = t.aus;
-  m.start_sample = t.aus * 2048u;
-  m.bytes = z;
-  m.adts_bytes = n;
-  m.cap_bytes = limit;
-  t.aus++;
-  t.adts_bytes += n;
-  t.total_bytes += z;
-  t.remainder = t.config.fractional ? (unsigned)(tokens % den) : 0;
-  t.credit = balance - (unsigned)n;
-  if (t.credit > t.config.credit_bytes)t.credit = t.config.credit_bytes;
-  m.credit_bytes = t.credit;
-  m.total_adts_bytes = t.adts_bytes;
-  m.total_bytes = t.total_bytes;
-  m.final_packet = t.eof && t.aus == t.input_blocks + 2u;
-  t.done = m.final_packet;
-  if (t.done)m.end_padding = (unsigned)(t.aus * 2048u-t.input_frames - m.priming_samples);
-  memcpy(out, src, z);
-  if (frames)memcpy(s->ring[(t.input_blocks - 1u) % 4u], input, frames * ch * sizeof(double));
-  s->control = t;
-  *meta = m;
-  return 0;
-}
-static inline int cats_aac_he_depth_stream_push_v1692(cats_aac_he_depth_stream_v1692 *s, const int32_t *pcm, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_he_stream_packet_v1640 *meta)
-{
-  return cats_aac__he_depth_push_v1692(s, pcm, 0, frames, end, request, out, cap, meta);
-}
-static inline int cats_aac_he_float_stream_push_v1692(cats_aac_he_depth_stream_v1692 *s, const double *pcm, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_he_stream_packet_v1640 *meta)
-{
-  return cats_aac__he_depth_push_v1692(s, pcm, 1, frames, end, request, out, cap, meta);
-}
-typedef struct cats_aac_he_depth_fmp4_stream_v1692 {
-  cats_aac_he_depth_stream_v1692 encoder;
-  uint32_t magic;
-  unsigned fragment_aus, queued, sequence, initialized;
-  uint64_t source_frames, total_bytes;
-  size_t payload_bytes;
-  unsigned sizes[64];
-  uint8_t payload[CATS_AAC_HE_FMP4_MAX_PAYLOAD_V1640];
-} cats_aac_he_depth_fmp4_stream_v1692;
-static inline int cats_aac_he_depth_fmp4_init_v1692(cats_aac_he_depth_fmp4_stream_v1692 *s, const cats_aac_he_fmp4_config_v1640 *c, unsigned depth)
-{
-  if (!s || !c || c->encoder.container || !c->fragment_aus || c->fragment_aus > 64u || c->source_frames > UINT64_MAX - 8192u)return -1;
-  cats_aac_he_depth_stream_v1692 e;
-  if (cats_aac_he_depth_stream_init_v1692(&e, &c->encoder, depth))return -1;
-  memset(s, 0, sizeof(*s));
-  s->encoder = e;
-  s->fragment_aus = c->fragment_aus;
-  s->source_frames = c->source_frames;
-  s->magic = CATS_AAC_HE_FMP4_MAGIC_V1640;
-  return 0;
-}
-static inline unsigned cats_aac_he_depth_fmp4_input_capacity_v1692(const cats_aac_he_depth_fmp4_stream_v1692 *s)
-{
-  return s && s->magic == CATS_AAC_HE_FMP4_MAGIC_V1640 ? cats_aac_he_depth_stream_input_capacity_v1692(&s->encoder) : 0;
-}
-static inline int cats_aac_he_depth_fmp4_set_bitrate_v1692(cats_aac_he_depth_fmp4_stream_v1692 *s, unsigned bitrate)
-{
-  return s && s->magic == CATS_AAC_HE_FMP4_MAGIC_V1640 ? cats_aac_he_depth_stream_set_bitrate_v1692(&s->encoder, bitrate) : -1;
-}
-static inline int cats_aac__he_depth_fmp4_push_v1692(cats_aac_he_depth_fmp4_stream_v1692 *s, const void *pcm, unsigned floating, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_he_fmp4_packet_v1640 *meta)
-{
-  if (!s || s->magic != CATS_AAC_HE_FMP4_MAGIC_V1640 || !out || !meta || frames > 2048u || s->encoder.control.input_frames > UINT64_MAX - frames)return -1;
-  uint64_t next = s->encoder.control.input_frames + frames;
-  if (s->source_frames && (next > s->source_frames || (end && next != s->source_frames)))return -1;
-  cats_aac_he_depth_stream_v1692 e = s->encoder;
-  uint8_t adts[CATS_AAC_HE_STREAM_MAX_PACKET_V1640];
-  cats_aac_he_fmp4_packet_v1640 m;
-  memset(&m, 0, sizeof(m));
-  int rc = cats_aac__he_depth_push_v1692(&e, pcm, floating, frames, end, request, adts, sizeof(adts), &m.audio);
-  if (rc)return rc;
-  m.total_bytes = s->total_bytes;
-  if (!m.audio.bytes) {
-    s->encoder = e;
-    *meta = m;
-    return 0;
-  }
-  if (m.audio.bytes <= 7 || m.audio.bytes - 7 > 1536u)return -3;
-  size_t n = m.audio.bytes - 7u;
-  unsigned count = s->queued + 1u, emit = count == s->fragment_aus || m.audio.final_packet;
-  uint8_t init[4096], head[1024];
-  size_t ni = 0, nh = 0, payload = s->payload_bytes + n;
-  if (!s->initialized) {
-    uint8_t asc[7];
-    size_t an = cats_aac__he_stream_asc_v1640(&e.control, asc, sizeof(asc));
-    if (!an)return -3;
-    ni = cats_aac__fmp4_init_ex_v1640(init, sizeof(init), asc, an, e.control.config.codec.sample_rate, e.control.config.codec.channels, e.control.maximum - 7u, s->source_frames, 2048u, CATS_AAC_HE_STREAM_PRIMING_V1640);
-    if (!ni)return -3;
-  }
-  if (emit) {
-    if (s->sequence == UINT32_MAX || m.audio.index < s->queued)return -3;
-    m.fragment_sequence = s->sequence + 1u;
-    m.fragment_aus = count;
-    m.fragment_start_sample = (m.audio.index - s->queued) * 2048u;
-    nh = cats_aac__fmp4_fragment_ex_v1640(head, sizeof(head), m.fragment_sequence, m.fragment_start_sample, s->sizes, count, (unsigned)n, 2048u, payload, 2048u);
-    if (!nh)return -3;
-    m.fragment_bytes = nh + payload;
-  }
-  m.init_bytes = ni;
-  m.bytes = ni + m.fragment_bytes;
-  if (m.bytes > cap || s->total_bytes > UINT64_MAX - m.bytes || payload > sizeof(s->payload))return -3;
-  if (ni)memcpy(out, init, ni);
-  if (emit) {
-    memcpy(out + ni, head, nh);
-    memcpy(out + ni + nh, s->payload, s->payload_bytes);
-    memcpy(out + ni + nh + s->payload_bytes, adts + 7, n);
-    s->queued = 0;
-    s->payload_bytes = 0;
-    s->sequence = m.fragment_sequence;
-  } else {
-    memcpy(s->payload + s->payload_bytes, adts + 7, n);
-    s->sizes[s->queued] = (unsigned)n;
-    s->queued = count;
-    s->payload_bytes = payload;
-  }
-  s->initialized = 1;
-  s->encoder = e;
-  s->total_bytes += m.bytes;
-  m.total_bytes = s->total_bytes;
-  *meta = m;
-  return 0;
-}
-static inline int cats_aac_he_depth_fmp4_push_v1692(cats_aac_he_depth_fmp4_stream_v1692 *s, const int32_t *pcm, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_he_fmp4_packet_v1640 *meta)
-{
-  return cats_aac__he_depth_fmp4_push_v1692(s, pcm, 0, frames, end, request, out, cap, meta);
-}
-static inline int cats_aac_he_float_fmp4_push_v1692(cats_aac_he_depth_fmp4_stream_v1692 *s, const double *pcm, size_t frames, unsigned end, unsigned request, uint8_t *out, size_t cap, cats_aac_he_fmp4_packet_v1640 *meta)
-{
-  return cats_aac__he_depth_fmp4_push_v1692(s, pcm, 1, frames, end, request, out, cap, meta);
-}
 
 #ifdef __cplusplus
 }
@@ -8989,6 +7226,22 @@ static inline int cats_aac_audio_decode(const uint8_t *src, size_t n, cats_audio
   out->bits = CATS_AUDIO_DECODE_BITS;
   return CATS_OK;
 }
+/* ---- full-precision input for the lossy encoders (identical in each header; defined once) ---- */
+#ifndef CATS_COMMON_F64_V1
+#define CATS_COMMON_F64_V1
+/* Samples above 16 bits as doubles with `full` as full scale (malloc). */
+static inline double *cats__audio_f64(const cats_audio *a, double full)
+{
+  size_t i, n = a->frames * a->channels;
+  double *o = (double *)malloc(n * sizeof *o + 8), scale = full / (double)(1u << (a->bits - 1));
+  if (o) {
+    for (i = 0; i < n; i++) {
+      o[i] = a->pcm[i] * scale;
+    }
+  }
+  return o;
+}
+#endif /* CATS_COMMON_F64_V1 */
 static inline int cats_aac__audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n, int m4a)
 {
   cats_aac_config c;
@@ -9001,9 +7254,45 @@ static inline int cats_aac__audio_encode(const cats_audio *in, const cats_option
   c.sample_rate = in->sample_rate;
   c.channels = in->channels;
   c.bitrate = (unsigned)(opt && opt->bitrate > 0 ? opt->bitrate : 128000);
+  if (in->bits > 16 && c.bitrate > 32000 * c.channels) {
+    double *f64 = cats__audio_f64(in, 32768.0);
+    if (!f64) {
+      return CATS_ERR_NOMEM;
+    }
+    size_t samples = in->frames * in->channels, n = 0;
+    if (m4a) { /* as cats_aac_encode_m4a() mode 0 */
+      cats_aac_band_stats bands;
+      uint8_t *adts = NULL;
+      rc = cats_aac__encode_adts_enhanced_rate(f64, 1, samples, &c, &adts, &n, &st, NULL, &bands, NULL, NULL);
+      if (!rc) {
+        rc = cats_aac_mux_m4a(adts, n, st.priming_samples, st.end_padding, out, out_n, NULL);
+      }
+      free(adts);
+    } else {
+      rc = cats_aac__encode_adts(f64, 1, samples, &c, out, out_n, &st, 0, NULL);
+    }
+    free(f64);
+    return rc == -2 ? CATS_ERR_NOMEM : rc ? CATS_ERR_ENCODE : CATS_OK;
+  }
   s16 = cats__audio_s16(in);
   if (!s16) {
     return CATS_ERR_NOMEM;
+  }
+  if (m4a && c.sample_rate >= 32000 && c.sample_rate <= 48000 && c.channels <= 2 && c.bitrate <= 32000 * c.channels) {
+    /* low rates: HE-AAC, and parametric stereo (v2) below 40 kbit/s */
+    cats_aac_he_options he = {2, 16, 1, 0};
+    cats_aac_ps_options ps = {20, 1, 1, 16, 0};
+    cats_aac_he_stats hs;
+    cats_aac_ps_stats pst;
+    if (c.channels == 2 && c.bitrate < 40000) {
+      rc = cats_aac_encode_hev2_m4a(s16, in->frames * in->channels, &c, &he, &ps, out, out_n, &pst, NULL);
+    } else {
+      rc = cats_aac_encode_he_m4a(s16, in->frames * in->channels, &c, &he, out, out_n, &hs, NULL);
+    }
+    if (!rc) {
+      free(s16);
+      return CATS_OK;
+    }
   }
   rc = m4a ? cats_aac_encode_m4a(s16, in->frames * in->channels, &c, 0, out, out_n, &st, NULL, NULL)
        : cats_aac_encode_adts(s16, in->frames * in->channels, &c, out, out_n, &st);

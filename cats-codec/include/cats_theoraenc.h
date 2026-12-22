@@ -1146,10 +1146,7 @@ static inline int cats_thenc__choose(cats_thenc *e, cats_thenc__pack_fn fn, cons
   return fn(e, ctx, qi, out, outn);
 }
 
-/* Encode one frame. planes are top-down with the given strides and cover the full 16-aligned frame. *out is
- * malloc'ed. The frame is a keyframe at the start, every e->keyint frames, on cats_thenc_force_key() and on scene
- * changes; other frames are predicted from the previous reconstruction. */
-static inline void cats_thenc_force_key(cats_thenc *e) { e->force_key = 1; }
+
 static inline int cats_thenc_frame(cats_thenc *e, const uint8_t *const planes[3], const int strides[3], uint8_t **out, size_t *outn, int64_t *granpos)
 {
   cats_thdec *d = e->dq;

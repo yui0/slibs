@@ -233,7 +233,6 @@ static inline int cats_tiff__lzw_decode_v956(const uint8_t*src, size_t n,
 }
 #endif
 
-
 /* ---- end cats_tiff_lzw_v956.h ---- */
 
 /* On success reports exact bytes. The source may have row padding.
@@ -496,7 +495,6 @@ static inline int cats_tiff_encode_lzw_v956(const uint8_t *src, size_t src_capac
   return 0;
 }
 
-
 typedef struct cats_tiff__tag {
   uint16_t type;
   uint32_t count, value;
@@ -534,16 +532,15 @@ static inline int cats_tiff__array32(const uint8_t *src, size_t bytes, int be,
   *value = sz == 2u ? cats_tiff__r16(src + off, be) : cats_tiff__r32(src + off, be);
   return 0;
 }
-/* Caller owns output buffer, which may include row padding; no allocation.
- * Invalid/truncated files are rejected before writing any pixel output. */
-#ifndef CATS_NATIVE_RFC1950_CORE_V1744
-#define CATS_NATIVE_RFC1950_CORE_V1744
+#ifndef CATS_NATIVE_RFC1950_CORE_V1744_P1
+#define CATS_NATIVE_RFC1950_CORE_V1744_P1
 /* Embedded native RFC1950/1951 core from cats_png.h (same project, MPL-2.0).
  * Kept here for standalone HDR header; no runtime zlib or PNG header needed. */
 static inline uint32_t cats_exr_z__u32(const uint8_t*p)
 {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
+
 static inline void cats_exr_z__put32(uint8_t*p, uint32_t x)
 {
   p[0] = (uint8_t)(x >> 24);
@@ -551,10 +548,12 @@ static inline void cats_exr_z__put32(uint8_t*p, uint32_t x)
   p[2] = (uint8_t)(x >> 8);
   p[3] = (uint8_t)x;
 }
+
 typedef struct cats_exr_z__bit {
   const uint8_t*p;
   size_t bytes, bit;
 } cats_exr_z__bit;
+
 static inline int cats_exr_z__get(cats_exr_z__bit*b, unsigned n, uint32_t*out)
 {
   uint32_t v = 0;
@@ -565,20 +564,24 @@ static inline int cats_exr_z__get(cats_exr_z__bit*b, unsigned n, uint32_t*out)
   *out = v;
   return 1;
 }
+
 typedef struct cats_exr_z__node {
   int16_t child[2], symbol;
 } cats_exr_z__node;
+
 typedef struct cats_exr_z__huff {
   cats_exr_z__node node[576];
   uint16_t fast[512];
   unsigned used;
 } cats_exr_z__huff;
+
 static inline void cats_exr_z__hinit(cats_exr_z__huff*h)
 {
   h->used = 1;
   h->node[0].child[0] = h->node[0].child[1] = h->node[0].symbol = -1;
   memset(h->fast, 0, sizeof(h->fast));
 }
+
 static inline int cats_exr_z__hbuild(cats_exr_z__huff*h, const uint8_t*lens, unsigned count)
 {
   unsigned sizes[16] = {0}, next[16] = {0}, i, k, c, max = 0;
@@ -626,6 +629,7 @@ static inline int cats_exr_z__hbuild(cats_exr_z__huff*h, const uint8_t*lens, uns
     }
   return 1;
 }
+
 static inline int cats_exr_z__hread(cats_exr_z__bit*b, const cats_exr_z__huff*h, unsigned *v)
 {
   unsigned i;
@@ -653,6 +657,7 @@ static inline int cats_exr_z__hread(cats_exr_z__bit*b, const cats_exr_z__huff*h,
   }
   return 0;
 }
+
 static inline uint32_t cats_exr_z__adler(const uint8_t*p, size_t n)
 {
   uint32_t s1 = 1, s2 = 0;
@@ -669,6 +674,7 @@ static inline uint32_t cats_exr_z__adler(const uint8_t*p, size_t n)
   s2 %= 65521u;
   return s2 << 16 | s1;
 }
+
 static inline int cats_exr_z__inflate(const uint8_t*src, size_t sn, uint8_t*dst, size_t cap)
 {
   static const uint8_t order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
@@ -787,12 +793,14 @@ static inline int cats_exr_z__inflate(const uint8_t*src, size_t sn, uint8_t*dst,
   if (((b.bit + 7u) / 8u) != b.bytes)return (-1);
   return 0;
 }
+
 typedef struct cats_exr_z__bw {
   uint8_t *p;
   size_t n, cap;
   uint64_t bits;
   unsigned pending;
 } cats_exr_z__bw;
+
 static inline int cats_exr_z__bw_write(cats_exr_z__bw*w, unsigned value, unsigned count)
 {
   if (count > 16 || w->pending > 48)return 0;
@@ -806,6 +814,7 @@ static inline int cats_exr_z__bw_write(cats_exr_z__bw*w, unsigned value, unsigne
   }
   return 1;
 }
+
 static inline unsigned cats_exr_z__reverse(unsigned c, unsigned len)
 {
   unsigned r = 0, i;
@@ -815,6 +824,7 @@ static inline unsigned cats_exr_z__reverse(unsigned c, unsigned len)
   }
   return r;
 }
+
 static inline int cats_exr_z__lit(cats_exr_z__bw*w, unsigned s)
 {
   unsigned code, n;
@@ -833,6 +843,7 @@ static inline int cats_exr_z__lit(cats_exr_z__bw*w, unsigned s)
   } else return 0;
   return cats_exr_z__bw_write(w, cats_exr_z__reverse(code, n), n);
 }
+
 static inline int cats_exr_z__match(cats_exr_z__bw*w, unsigned length, unsigned distance)
 {
   static const uint16_t lb[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
@@ -848,10 +859,12 @@ static inline int cats_exr_z__match(cats_exr_z__bw*w, unsigned length, unsigned 
          cats_exr_z__bw_write(w, cats_exr_z__reverse(d, 5u), 5u) &&
          cats_exr_z__bw_write(w, distance - db[d], de[d]);
 }
+
 static inline unsigned cats_exr_z__hash3(const uint8_t*p)
 {
   return ((unsigned)p[0] * 251u+(unsigned)p[1] * 139u+(unsigned)p[2] * 317u) & 32767u;
 }
+
 static inline int cats_exr_z__deflate_fixed(const uint8_t*raw, size_t n, uint8_t*out, size_t cap,
     int32_t *last, size_t hash_count, size_t *used)
 {
@@ -917,8 +930,7 @@ static inline int cats_exr_z__deflate_fixed(const uint8_t*raw, size_t n, uint8_t
   *used = w.n;
   return 1;
 }
-
-#endif /* CATS_NATIVE_RFC1950_CORE_V1744 */
+#endif /* CATS_NATIVE_RFC1950_CORE_V1744_P1 */
 /* Deflate strip (compression 8 / 32946) with optional horizontal predictor (tag 317 = 2, 8-bit samples). */
 static inline int cats_tiff__deflate_strip(const uint8_t*src, size_t length, uint8_t*dst, size_t required,
     size_t stride, size_t rowbytes, uint32_t first_row, unsigned channels, unsigned predictor)
@@ -1073,11 +1085,7 @@ static inline int cats_tiff_decode(const uint8_t *src, size_t bytes,
 #define CATS_TIFF_EXTENDED_V1744
 #include <stdlib.h>
 #define CATS_TIFF_MAX_RAW_V1744 ((size_t)134217728u)
-typedef struct cats_tiff_config_v1744 {
-  uint32_t width, height, rows_per_strip;
-  unsigned channels, bits, sample_format, compression, predictor;
-  size_t max_bytes;
-} cats_tiff_config_v1744;
+
 typedef struct cats_tiff_extended_info_v1744 {
   uint32_t width, height, rows_per_strip, strips;
   unsigned channels, bits, sample_format, compression, predictor, big_endian;
@@ -1111,31 +1119,7 @@ static inline void cats_tiff_put_sample_v1744(uint8_t*p, unsigned b, uint32_t v)
   unsigned j;
   for (j = 0; j < b; j++)p[j] = (uint8_t)(v >> (8u * j));
 }
-/* Horizontal integer differencing modulo sample size; floating-point bytes
- * are transposed into significance planes (MSB first), then differenced
- * across the complete row with a channel stride. No FP arithmetic. */
-static inline void cats_tiff_forward_v1744(const uint8_t*src, uint8_t*dst, size_t ns, unsigned ch, unsigned b, unsigned pred)
-{
-  size_t i;
-  unsigned j;
-  if (pred == 1u) {
-    memcpy(dst, src, ns * b);
-    return;
-  }
-  if (pred == 2u) {
-    for (i = 0; i < ns; i++) {
-      uint32_t v = cats_tiff_sample_v1744(src + i * b, b, 0);
-      if (i >= ch)v -= cats_tiff_sample_v1744(src + (i - ch) * b, b, 0);
-      cats_tiff_put_sample_v1744(dst + i * b, b, v);
-    }
-  } else {
-    for (j = 0; j < b; j++)for (i = 0; i < ns; i++)dst[(size_t)j * ns + i] = src[i * b + b - 1u-j];
-    for (i = ns * b; i > ch;) {
-      i--;
-      dst[i] = (uint8_t)(dst[i] - dst[i - ch]);
-    }
-  }
-}
+
 static inline void cats_tiff_inverse_v1744(uint8_t*row, uint8_t*scratch, size_t ns, unsigned ch, unsigned b, unsigned pred, int be)
 {
   size_t i;
@@ -1156,298 +1140,8 @@ static inline void cats_tiff_inverse_v1744(uint8_t*row, uint8_t*scratch, size_t 
       cats_tiff_put_sample_v1744(row + i * b, b, v);
     }
 }
-static inline uint32_t cats_tiff_short_array_v1744(uint8_t*dst, size_t*pos, unsigned n, unsigned value)
-{
-  uint32_t result = value;
-  unsigned j;
-  if (n == 2u)return result | ((uint32_t)value << 16u);
-  if (n > 2u) {
-    result = (uint32_t) * pos;
-    for (j = 0; j < n; j++) {
-      cats_tiff__w16(dst + *pos, (uint16_t)value);
-      *pos += 2u;
-    }
-  }
-  return result;
-}
-static inline int cats_tiff_encode_one_v1744(const uint8_t*src, size_t stride, const cats_tiff_config_v1744*c,
-    size_t row, size_t raw, unsigned comp, unsigned pred, uint8_t**out, size_t*bytes, cats_tiff_extended_info_v1744*info)
-{
-  uint8_t *dst = NULL,*stage = NULL;
-  int32_t*hash = NULL;
-  size_t cap, pos, arr, offsets = 0, counts = 0, idx = 0;
-  unsigned i, rps = c->rows_per_strip ? c->rows_per_strip : 64u, ns, entries, extra = (c->channels == 2u || c->channels == 4u);
-  uint32_t bitval, fmtval, offval = 0, countval = 0;
-  int rc = -1;
-  if (rps > c->height)rps = c->height;
-  ns = 1u+(c->height - 1u) / rps;
-  entries = 11u+extra + (pred != 1u);
-  /* 11 baseline fields including SampleFormat, plus ExtraSamples/Predictor. */
-  arr = 8u+2u+(size_t)entries * 12u+4u;
-  pos = arr + (c->channels > 2u ? 4u * c->channels : 0u) + (ns > 1u ? 8u * ns : 0u);
-  pos = (pos + 1u) & ~(size_t)1u;
-  if (raw > (SIZE_MAX - pos - (size_t)ns * 17u) / 2u)return -1;
-  cap = pos + 2u * raw + (size_t)ns * 17u;
-  if (cap > UINT32_MAX)return -1;
-  dst = (uint8_t*)malloc(cap);
-  if (!dst) {
-    rc = -2;
-    goto cleanup;
-  }
-  stage = (uint8_t*)malloc(row * rps);
-  if (!stage) {
-    rc = -2;
-    goto cleanup;
-  }
-  if (comp == 8u) {
-    hash = (int32_t*)malloc(32768u * sizeof(*hash));
-    if (!hash) {
-      rc = -2;
-      goto cleanup;
-    }
-  }
-  memset(dst, 0, pos);
-  dst[0] = 'I';
-  dst[1] = 'I';
-  cats_tiff__w16(dst + 2, 42u);
-  cats_tiff__w32(dst + 4, 8u);
-  cats_tiff__w16(dst + 8, (uint16_t)entries);
-  bitval = cats_tiff_short_array_v1744(dst, &arr, c->channels, c->bits);
-  fmtval = cats_tiff_short_array_v1744(dst, &arr, c->channels, c->sample_format);
-  if (ns > 1u) {
-    offsets = arr;
-    counts = arr + 4u * ns;
-    offval = (uint32_t)offsets;
-    countval = (uint32_t)counts;
-  }
-  for (i = 0; i < ns; i++) {
-    unsigned y = i * rps, rows = c->height - y, j;
-    size_t n = 0, start;
-    if (rows > rps)rows = rps;
-    if (pos & 1u)dst[pos++] = 0;
-    start = pos;
-    for (j = 0; j < rows; j++)cats_tiff_forward_v1744(src + (size_t)(y + j) * stride, stage + (size_t)j * row,
-        (size_t)c->width * c->channels, c->channels, c->bits / 8u, pred);
-    if (comp == 1u) {
-      n = row * rows;
-      memcpy(dst + pos, stage, n);
-    } else if (comp == 32773u) {
-      for (j = 0; j < rows; j++) {
-        size_t z = 0;
-        if (cats_tiff__packbits_row_v955(stage + (size_t)j * row, row, dst + pos + n, cap - pos - n, &z))goto cleanup;
-        n += z;
-      }
-    } else if (comp == 5u) {
-      size_t z = 0;
-      if (cats_tiff__lzw_encode_v956(stage, row, row, rows, NULL, 0, &z) || z > cap - pos || cats_tiff__lzw_encode_v956(stage, row, row, rows, dst + pos, z, &n) || z != n)goto cleanup;
-    } else if (!cats_exr_z__deflate_fixed(stage, row * rows, dst + pos, cap - pos, hash, 32768u, &n))goto cleanup;
-    if (!n || n > cap - pos)goto cleanup;
-    pos += n;
-    if (ns == 1u) {
-      offval = (uint32_t)start;
-      countval = (uint32_t)n;
-    } else {
-      cats_tiff__w32(dst + offsets + 4u * i, (uint32_t)start);
-      cats_tiff__w32(dst + counts + 4u * i, (uint32_t)n);
-    }
-  }
-#define CATS_TIFF_ADD1744(T,Y,N,V) do{cats_tiff__entry(dst+10u+12u*idx,(T),(Y),(N),(V));idx++;}while(0)
-  CATS_TIFF_ADD1744(256u, 4u, 1u, c->width);
-  CATS_TIFF_ADD1744(257u, 4u, 1u, c->height);
-  CATS_TIFF_ADD1744(258u, 3u, c->channels, bitval);
-  CATS_TIFF_ADD1744(259u, 3u, 1u, comp);
-  CATS_TIFF_ADD1744(262u, 3u, 1u, c->channels <= 2u ? 1u : 2u);
-  CATS_TIFF_ADD1744(273u, 4u, ns, offval);
-  CATS_TIFF_ADD1744(277u, 3u, 1u, c->channels);
-  CATS_TIFF_ADD1744(278u, 4u, 1u, rps);
-  CATS_TIFF_ADD1744(279u, 4u, ns, countval);
-  CATS_TIFF_ADD1744(284u, 3u, 1u, 1u);
-  if (pred != 1u)CATS_TIFF_ADD1744(317u, 3u, 1u, pred);
-  if (extra)CATS_TIFF_ADD1744(338u, 3u, 1u, 2u);
-  CATS_TIFF_ADD1744(339u, 3u, c->channels, fmtval);
-#undef CATS_TIFF_ADD1744
-  if (idx != entries)goto cleanup;
-  {
-    uint8_t*smaller = (uint8_t*)realloc(dst, pos);
-    if (smaller)dst = smaller;
-  }
-  memset(info, 0, sizeof(*info));
-  info->width = c->width;
-  info->height = c->height;
-  info->channels = c->channels;
-  info->bits = c->bits;
-  info->sample_format = c->sample_format;
-  info->compression = comp;
-  info->predictor = pred;
-  info->rows_per_strip = rps;
-  info->strips = ns;
-  info->raw_bytes = raw;
-  info->encoded_bytes = pos;
-  *out = dst;
-  *bytes = pos;
-  dst = NULL;
-  rc = 0;
-cleanup: free(dst);
-  free(stage);
-  free(hash);
-  return rc;
-}
-/* compression=0: compare raw, PackBits, LZW, Deflate. predictor=0:
- * compare 1 and the applicable 2/3. Nonzero predictor forces that predictor.
- * Ties follow candidate order (raw, PackBits, LZW, Deflate; none first). */
-static inline int cats_tiff_encode_extended_v1744(const uint8_t*src, size_t src_bytes, size_t stride,
-    const cats_tiff_config_v1744*c, uint8_t**out, size_t*bytes, cats_tiff_extended_info_v1744*report)
-{
-  static const unsigned comps[4] = {1u, 32773u, 5u, 8u};
-  cats_tiff_extended_info_v1744 best_info, tmp;
-  uint8_t*best = NULL;
-  size_t row, raw, best_n = 0;
-  unsigned a, b, tries = 0;
-  int rc = -1;
-  if (!src || !c || !out || !bytes || cats_tiff_shape_v1744(c->width, c->height, c->channels, c->bits, c->sample_format, &row, &raw) ||
-      stride < row || (size_t)(c->height - 1u) > (SIZE_MAX - row) / stride || src_bytes < (size_t)(c->height - 1u) * stride + row ||
-      c->predictor > 3u || (c->compression && c->compression != 1u && c->compression != 32773u && c->compression != 5u && c->compression != 8u))return -1;
-  for (a = 0; a < 4; a++)for (b = 0; b < 2; b++) {
-      unsigned comp = comps[a], pred = b ? (c->sample_format == 3u ? 3u : 2u) : 1u;
-      uint8_t*p = NULL;
-      size_t n = 0;
-      if ((c->compression && c->compression != comp) || (c->predictor && c->predictor != pred) || !cats_tiff_policy_v1744(c->sample_format, comp, pred))continue;
-      rc = cats_tiff_encode_one_v1744(src, stride, c, row, raw, comp, pred, &p, &n, &tmp);
-      if (rc) {
-        free(best);
-        return rc;
-      }
-      tries++;
-      if (!best || n < best_n) {
-        free(best);
-        best = p;
-        best_n = n;
-        best_info = tmp;
-      } else free(p);
-    }
-  if (!best)return -1;
-  if (c->max_bytes && best_n > c->max_bytes) {
-    free(best);
-    return -3;
-  }
-  best_info.candidates = tries;
-  *out = best;
-  *bytes = best_n;
-  if (report) * report = best_info;
-  return 0;
-}
-/* Decoder accepts classic TIFF strip images of the supported sample types,
- * both byte orders, Compression 1/5/8/32946/32773. Unknown metadata ignored;
- * no tiles, planar-separated, mixed depths, extra non-alpha channels or
- * photometric conversion. Returns packed LE bytes, preserves all FP bits. */
-static inline int cats_tiff_decode_extended_v1744(const uint8_t*src, size_t len, size_t max_raw, uint8_t**out, size_t*bytes, cats_tiff_extended_info_v1744*report)
-{
-  cats_tiff__tag t[340];
-  uint8_t seen[340] = {0},*dst = NULL,*scratch = NULL;
-  cats_tiff_extended_info_v1744 info;
-  uint32_t ifd, n, i, w, h, ch = 1u, bits = 1u, fmt = 1u, comp = 1u, photo, planar = 1u, rps = UINT32_MAX, pred = 1u, fill = 1u, ns, v;
-  size_t row, raw;
-  int be, rc = -1;
-  if (!src || !out || !bytes || len < 8u || len > UINT32_MAX || len > SIZE_MAX / 8u)return -1;
-  if (src[0] == 'I' && src[1] == 'I')be = 0;
-  else if (src[0] == 'M' && src[1] == 'M')be = 1;
-  else return -1;
-  if (cats_tiff__r16(src + 2, be) != 42u)return -1;
-  ifd = cats_tiff__r32(src + 4, be);
-  if (ifd < 8u || ifd > len || len - ifd < 6u)return -1;
-  n = cats_tiff__r16(src + ifd, be);
-  if (n > 1024u || (size_t)n > (len - ifd - 6u) / 12u)return -1;
-  memset(t, 0, sizeof(t));
-  for (i = 0; i < n; i++) {
-    size_t at = (size_t)ifd + 2u+12u * i;
-    unsigned tag = cats_tiff__r16(src + at, be);
-    if (tag >= 340u)continue;
-    if (seen[tag])return -1;
-    seen[tag] = 1;
-    t[tag].where = at;
-    t[tag].type = cats_tiff__r16(src + at + 2u, be);
-    t[tag].count = cats_tiff__r32(src + at + 4u, be);
-    t[tag].value = cats_tiff__r32(src + at + 8u, be);
-  }
-  if (!seen[256] || !seen[257] || !seen[262] || !seen[273] || !seen[279] || seen[322] || seen[323] || seen[324] || seen[325])return -1;
-#define CATS_TIFF_GET1744(T,V) do{if(seen[T]&&cats_tiff__get_scalar(src,len,be,t[T],&(V)))return -1;}while(0)
-  CATS_TIFF_GET1744(256, w);
-  CATS_TIFF_GET1744(257, h);
-  CATS_TIFF_GET1744(259, comp);
-  CATS_TIFF_GET1744(262, photo);
-  CATS_TIFF_GET1744(266, fill);
-  CATS_TIFF_GET1744(277, ch);
-  CATS_TIFF_GET1744(278, rps);
-  CATS_TIFF_GET1744(284, planar);
-  CATS_TIFF_GET1744(317, pred);
-#undef CATS_TIFF_GET1744
-  if (ch < 1u || ch > 4u || !rps || fill != 1u || planar != 1u || photo != (ch <= 2u ? 1u : 2u))return -1;
-  if (!seen[258] || t[258].type != 3u || t[258].count != ch || cats_tiff__array32(src, len, be, t[258], 0, &bits))return -1;
-  for (i = 1; i < ch; i++)if (cats_tiff__array32(src, len, be, t[258], i, &v) || v != bits)return -1;
-  if (seen[339]) {
-    if (t[339].type != 3u || t[339].count != ch || cats_tiff__array32(src, len, be, t[339], 0, &fmt))return -1;
-    for (i = 1; i < ch; i++)if (cats_tiff__array32(src, len, be, t[339], i, &v) || v != fmt)return -1;
-  }
-  if (seen[338] && ((ch != 2u && ch != 4u) || t[338].count != 1u || cats_tiff__array32(src, len, be, t[338], 0, &v) || v > 2u))return -1;
-  if (cats_tiff_shape_v1744(w, h, ch, bits, fmt, &row, &raw) || !cats_tiff_policy_v1744(fmt, comp, pred) || (max_raw && raw > max_raw))return -1;
-  if (rps > h)rps = h;
-  ns = 1u+(h - 1u) / rps;
-  if (t[273].count != ns || t[279].count != ns)return -1;
-  for (i = 0; i < ns; i++) {
-    uint32_t off, z, rows = h - i * rps;
-    if (rows > rps)rows = rps;
-    if (cats_tiff__array32(src, len, be, t[273], i, &off) || cats_tiff__array32(src, len, be, t[279], i, &z) ||
-        !z || off > len || z > len - off || (comp == 1u && z != (size_t)rows * row))return -1;
-  }
-  dst = (uint8_t*)malloc(raw);
-  if (!dst) {
-    rc = -2;
-    goto cleanup;
-  }
-  if (pred == 3u) {
-    scratch = (uint8_t*)malloc(row);
-    if (!scratch) {
-      rc = -2;
-      goto cleanup;
-    }
-  }
-  for (i = 0; i < ns; i++) {
-    uint32_t off = 0, z = 0, y = i * rps, rows = h - y, j;
-    uint8_t*p = dst + (size_t)y * row;
-    size_t need;
-    if (rows > rps)rows = rps;
-    need = (size_t)rows * row;
-    if (cats_tiff__array32(src, len, be, t[273], i, &off) || cats_tiff__array32(src, len, be, t[279], i, &z))goto cleanup;
-    if (comp == 1u)memcpy(p, src + off, need);
-    else if (comp == 32773u) {
-      if (cats_tiff__packbits_strip_v955(src + off, z, p, need, row, row, 0))goto cleanup;
-    } else if (comp == 5u) {
-      if (cats_tiff__lzw_decode_v956(src + off, z, p, need, row, row, 0))goto cleanup;
-    } else if (cats_exr_z__inflate(src + off, z, p, need))goto cleanup;
-    for (j = 0; j < rows; j++)cats_tiff_inverse_v1744(p + (size_t)j * row, scratch, (size_t)w * ch, ch, bits / 8u, pred, be);
-  }
-  memset(&info, 0, sizeof(info));
-  info.width = w;
-  info.height = h;
-  info.channels = ch;
-  info.bits = bits;
-  info.sample_format = fmt;
-  info.compression = comp;
-  info.predictor = pred;
-  info.rows_per_strip = rps;
-  info.strips = ns;
-  info.big_endian = (unsigned)be;
-  info.raw_bytes = raw;
-  info.encoded_bytes = len;
-  *out = dst;
-  *bytes = raw;
-  if (report) * report = info;
-  dst = NULL;
-  rc = 0;
-cleanup: free(dst);
-  free(scratch);
-  return rc;
-}
+
+
 #endif /* CATS_TIFF_EXTENDED_V1744 */
 
 /* v1745: classic TIFF tile/strip and contiguous/separate planes.
@@ -1455,11 +1149,7 @@ cleanup: free(dst);
  * is zero, predictions restart each stored row. No floating point arithmetic. */
 #ifndef CATS_TIFF_STORAGE_V1745
 #define CATS_TIFF_STORAGE_V1745
-typedef struct cats_tiff_storage_config_v1745 {
-  cats_tiff_config_v1744 image;
-  uint32_t tile_width, tile_height;
-  unsigned storage, planar; /* storage: 0 strips, 1 tiles, 2 auto; planar: 0 auto, 1 chunky, 2 separate */
-} cats_tiff_storage_config_v1745;
+
 typedef struct cats_tiff_storage_info_v1745 {
   cats_tiff_extended_info_v1744 image;
   uint32_t tile_width, tile_height, blocks;
@@ -1522,236 +1212,8 @@ static inline uint64_t cats_tiff_r64_v1746(const uint8_t*p, int be)
 {
   return be ? ((uint64_t)cats_tiff__r32(p, 1) << 32) | cats_tiff__r32(p + 4, 1) : ((uint64_t)cats_tiff__r32(p + 4, 0) << 32) | cats_tiff__r32(p, 0);
 }
-static inline void cats_tiff_w64_v1746(uint8_t*p, uint64_t v)
-{
-  cats_tiff__w32(p, (uint32_t)v);
-  cats_tiff__w32(p + 4, (uint32_t)(v >> 32));
-}
-static inline void cats_tiff_write_offset_v1746(uint8_t*p, unsigned big, uint64_t v)
-{
-  if (big)cats_tiff_w64_v1746(p, v);
-  else cats_tiff__w32(p, (uint32_t)v);
-}
-static inline void cats_tiff_entry_v1746(uint8_t*p, unsigned big, uint16_t tag, uint16_t type, uint64_t count, uint64_t value)
-{
-  if (!big) {
-    cats_tiff__entry(p, tag, type, (uint32_t)count, (uint32_t)value);
-    return;
-  }
-  cats_tiff__w16(p, tag);
-  cats_tiff__w16(p + 2, type);
-  cats_tiff_w64_v1746(p + 4, count);
-  cats_tiff_w64_v1746(p + 12, value);
-}
-static inline int cats_tiff_encode_storage_one_fmt_v1746(const uint8_t*src, size_t stride, const cats_tiff_storage_config_v1745*c, const cats_tiff_geometry_v1745*g, unsigned planar, unsigned comp, unsigned pred, unsigned big, uint8_t**out, size_t*bytes, cats_tiff_storage_info_v1745*info)
-{
-  uint8_t *dst = NULL,*stage = NULL,*line = NULL;
-  int32_t*hash = NULL;
-  size_t pos, arr, cap, offsets = 0, counts = 0, idx = 0, hs = big ? 16u : 8u, cs = big ? 8u : 2u, es = big ? 20u : 12u, os = big ? 8u : 4u, align = big ? 8u : 2u, over = big ? 24u : 17u;
-  uint32_t i, ns = g->blocks;
-  uint64_t bitval, fmtval, offval = 0, countval = 0;
-  unsigned extra = (g->ch == 2u || g->ch == 4u), entries = 11u+extra + (pred != 1u) + g->tiled;
-  int rc = -1;
-  arr = hs + cs + (size_t)entries * es + os;
-  if (big)arr = (arr + 7u) & ~(size_t)7u;
-  if ((size_t)ns > (SIZE_MAX - arr - 16u) / (2u * os))return -1;
-  pos = arr + (!big && g->ch > 2u ? 4u * g->ch : 0u) + (ns > 1u ? 2u * os * (size_t)ns : 0u);
-  pos = (pos + align - 1u) & ~(align - 1u);
-  if ((size_t)ns > (SIZE_MAX - pos) / over || g->stored > (SIZE_MAX - pos - (size_t)ns * over) / 2u)return -1;
-  cap = pos + 2u * g->stored + (size_t)ns * over;
-  if (!big && cap > UINT32_MAX)return -1;
-  dst = (uint8_t*)malloc(cap);
-  stage = (uint8_t*)malloc(g->block_max);
-  line = (uint8_t*)malloc(g->block_row);
-  if (!dst || !stage || !line) {
-    rc = -2;
-    goto cleanup;
-  }
-  if (comp == 8u) {
-    hash = (int32_t*)malloc(32768u * sizeof(*hash));
-    if (!hash) {
-      rc = -2;
-      goto cleanup;
-    }
-  }
-  memset(dst, 0, pos);
-  dst[0] = 'I';
-  dst[1] = 'I';
-  cats_tiff__w16(dst + 2, (uint16_t)(big ? 43u : 42u));
-  if (big) {
-    cats_tiff__w16(dst + 4, 8u);
-    cats_tiff_w64_v1746(dst + 8, 16u);
-    cats_tiff_w64_v1746(dst + 16, entries);
-    bitval = fmtval = 0;
-    for (i = 0; i < g->ch; i++) {
-      bitval |= (uint64_t)c->image.bits << (16u * i);
-      fmtval |= (uint64_t)c->image.sample_format << (16u * i);
-    }
-  } else {
-    cats_tiff__w32(dst + 4, 8u);
-    cats_tiff__w16(dst + 8, (uint16_t)entries);
-    bitval = cats_tiff_short_array_v1744(dst, &arr, g->ch, c->image.bits);
-    fmtval = cats_tiff_short_array_v1744(dst, &arr, g->ch, c->image.sample_format);
-  }
-  if (ns > 1u) {
-    offsets = arr;
-    counts = arr + os * (size_t)ns;
-    offval = offsets;
-    countval = counts;
-  }
-  for (i = 0; i < ns; i++) {
-    uint32_t x, y, rows, j, vw;
-    unsigned plane;
-    size_t n = 0, start;
-    cats_tiff_block_v1745(g, i, &x, &y, &plane, &rows);
-    vw = g->w - x < g->bw ? g->w - x : g->bw;
-    while (pos & (align - 1u))dst[pos++] = 0;
-    start = pos;
-    for (j = 0; j < rows; j++) {
-      const uint8_t*s = NULL;
-      memset(line, 0, g->block_row);
-      if (y + j < g->h) {
-        s = src + (size_t)(y + j) * stride + (size_t)x * g->ch * g->b;
-        if (planar == 1u)memcpy(line, s, (size_t)vw * g->ch * g->b);
-        else for (uint32_t k = 0; k < vw; k++)memcpy(line + (size_t)k * g->b, s + ((size_t)k * g->ch + plane) * g->b, g->b);
-      }
-      cats_tiff_forward_v1744(line, stage + (size_t)j * g->block_row, (size_t)g->bw * g->pc, g->pc, g->b, pred);
-    }
-    if (comp == 1u) {
-      n = g->block_row * rows;
-      memcpy(dst + pos, stage, n);
-    } else if (comp == 32773u) {
-      for (j = 0; j < rows; j++) {
-        size_t z = 0;
-        if (cats_tiff__packbits_row_v955(stage + (size_t)j * g->block_row, g->block_row, dst + pos + n, cap - pos - n, &z))goto cleanup;
-        n += z;
-      }
-    } else if (comp == 5u) {
-      size_t z = 0;
-      if (cats_tiff__lzw_encode_v956(stage, g->block_row, g->block_row, rows, NULL, 0, &z) || z > cap - pos || cats_tiff__lzw_encode_v956(stage, g->block_row, g->block_row, rows, dst + pos, z, &n) || z != n)goto cleanup;
-    } else if (!cats_exr_z__deflate_fixed(stage, g->block_row * rows, dst + pos, cap - pos, hash, 32768u, &n))goto cleanup;
-    if (!n || n > cap - pos)goto cleanup;
-    pos += n;
-    if (ns == 1u) {
-      offval = start;
-      countval = n;
-    } else {
-      cats_tiff_write_offset_v1746(dst + offsets + os * (size_t)i, big, start);
-      cats_tiff_write_offset_v1746(dst + counts + os * (size_t)i, big, n);
-    }
-  }
-#define CATS_TIFF_ADD1745(T,Y,N,V) do{cats_tiff_entry_v1746(dst+hs+cs+es*idx,big,(T),(Y),(N),(V));idx++;}while(0)
-  CATS_TIFF_ADD1745(256u, 4u, 1u, g->w);
-  CATS_TIFF_ADD1745(257u, 4u, 1u, g->h);
-  CATS_TIFF_ADD1745(258u, 3u, g->ch, bitval);
-  CATS_TIFF_ADD1745(259u, 3u, 1u, comp);
-  CATS_TIFF_ADD1745(262u, 3u, 1u, g->ch <= 2u ? 1u : 2u);
-  if (!g->tiled)CATS_TIFF_ADD1745(273u, big ? 16u : 4u, ns, offval);
-  CATS_TIFF_ADD1745(277u, 3u, 1u, g->ch);
-  if (!g->tiled) {
-    CATS_TIFF_ADD1745(278u, 4u, 1u, g->bh);
-    CATS_TIFF_ADD1745(279u, big ? 16u : 4u, ns, countval);
-  }
-  CATS_TIFF_ADD1745(284u, 3u, 1u, planar);
-  if (pred != 1u)CATS_TIFF_ADD1745(317u, 3u, 1u, pred);
-  if (g->tiled) {
-    CATS_TIFF_ADD1745(322u, 4u, 1u, g->bw);
-    CATS_TIFF_ADD1745(323u, 4u, 1u, g->bh);
-    CATS_TIFF_ADD1745(324u, big ? 16u : 4u, ns, offval);
-    CATS_TIFF_ADD1745(325u, big ? 16u : 4u, ns, countval);
-  }
-  if (extra)CATS_TIFF_ADD1745(338u, 3u, 1u, 2u);
-  CATS_TIFF_ADD1745(339u, 3u, g->ch, fmtval);
-#undef CATS_TIFF_ADD1745
-  if (idx != entries)goto cleanup;
-  {
-    uint8_t*p = (uint8_t*)realloc(dst, pos);
-    if (p)dst = p;
-  }
-  memset(info, 0, sizeof(*info));
-  info->image.width = g->w;
-  info->image.height = g->h;
-  info->image.channels = g->ch;
-  info->image.bits = c->image.bits;
-  info->image.sample_format = c->image.sample_format;
-  info->image.compression = comp;
-  info->image.predictor = pred;
-  info->image.rows_per_strip = g->tiled ? 0u : g->bh;
-  info->image.strips = g->tiled ? 0u : ns;
-  info->image.raw_bytes = g->raw;
-  info->image.encoded_bytes = pos;
-  info->storage = g->tiled;
-  info->planar = planar;
-  info->tile_width = g->tiled ? g->bw : 0u;
-  info->tile_height = g->tiled ? g->bh : 0u;
-  info->blocks = ns;
-  info->stored_raw_bytes = g->stored;
-  *out = dst;
-  *bytes = pos;
-  dst = NULL;
-  rc = 0;
-cleanup: free(dst);
-  free(stage);
-  free(line);
-  free(hash);
-  return rc;
-}
-static inline int cats_tiff_encode_storage_fmt_v1746(const uint8_t*src, size_t src_bytes, size_t stride, const cats_tiff_storage_config_v1745*c, unsigned big, uint8_t**out, size_t*bytes, cats_tiff_storage_info_v1745*report)
-{
-  static const unsigned comps[4] = {1u, 32773u, 5u, 8u};
-  cats_tiff_storage_info_v1745 best_info, tmp;
-  uint8_t*best = NULL;
-  size_t row, raw, best_n = 0;
-  unsigned a, b, s, p, tries = 0;
-  int rc;
-  if (!src || !c || !out || !bytes || cats_tiff_shape_v1745(c->image.width, c->image.height, c->image.channels, c->image.bits, c->image.sample_format, &row, &raw) || stride < row || (size_t)(c->image.height - 1u) > (SIZE_MAX - row) / stride || src_bytes < (size_t)(c->image.height-1u) * stride+row||c->storage>2u||c->planar>2u||c->image.predictor>3u||(c->image.compression&&c->image.compression!=1u&&c->image.compression!=32773u&&c->image.compression != 5u && c->image.compression != 8u))return -1;
-  if (c->storage && (!c->tile_width || !c->tile_height || (c->tile_width & 15u) || (c->tile_height & 15u) || c->tile_width > 65520u || c->tile_height > 65520u))return -1;
-  for (s = 0; s < 2u; s++)for (p = 1; p <= 2u; p++) {
-      cats_tiff_geometry_v1745 g;
-      if ((c->storage != 2u && c->storage != s) || (c->planar && c->planar != p) || (!c->planar && p == 2u && c->image.channels == 1u))continue;
-      if (cats_tiff_geometry_make_v1745(&g, c->image.width, c->image.height, c->image.channels, c->image.bits, c->image.sample_format, s, p, s ? c->tile_width : 0u, s ? c->tile_height : c->image.rows_per_strip)) {
-        if (c->storage == 2u && s)continue;
-        free(best);
-        return -1;
-      }
-      for (a = 0; a < 4u; a++)for (b = 0; b < 2u; b++) {
-          unsigned comp = comps[a], pred = b ? (c->image.sample_format == 3u ? 3u : 2u) : 1u;
-          uint8_t*f = NULL;
-          size_t n = 0;
-          if ((c->image.compression && c->image.compression != comp) || (c->image.predictor && c->image.predictor != pred) || !cats_tiff_policy_v1744(c->image.sample_format, comp, pred))continue;
-          rc = cats_tiff_encode_storage_one_fmt_v1746(src, stride, c, &g, p, comp, pred, big, &f, &n, &tmp);
-          if (rc) {
-            free(best);
-            return rc;
-          }
-          tries++;
-          if (!best || n < best_n) {
-            free(best);
-            best = f;
-            best_n = n;
-            best_info = tmp;
-          } else free(f);
-        }
-    }
-  if (!best)return -1;
-  if (c->image.max_bytes && best_n > c->image.max_bytes) {
-    free(best);
-    return -3;
-  }
-  best_info.image.candidates = tries;
-  *out = best;
-  *bytes = best_n;
-  if (report) * report = best_info;
-  return 0;
-}
-static inline int cats_tiff_encode_storage_one_v1745(const uint8_t*src, size_t stride, const cats_tiff_storage_config_v1745*c, const cats_tiff_geometry_v1745*g, unsigned planar, unsigned comp, unsigned pred, uint8_t**out, size_t*bytes, cats_tiff_storage_info_v1745*info)
-{
-  return cats_tiff_encode_storage_one_fmt_v1746(src, stride, c, g, planar, comp, pred, 0u, out, bytes, info);
-}
-static inline int cats_tiff_encode_storage_v1745(const uint8_t*src, size_t src_bytes, size_t stride, const cats_tiff_storage_config_v1745*c, uint8_t**out, size_t*bytes, cats_tiff_storage_info_v1745*report)
-{
-  return cats_tiff_encode_storage_fmt_v1746(src, src_bytes, stride, c, 0u, out, bytes, report);
-}
+
+
 /* Bounded 64-bit directory reader, with SHORT/LONG/LONG8 numeric fields. */
 typedef struct cats_tiff_tag_v1746 {
   uint16_t type;
@@ -1959,250 +1421,19 @@ cleanup: free(dst);
   free(scratch);
   return rc;
 }
-static inline int cats_tiff_decode_ifd_v1746(const uint8_t *src, size_t len, size_t ifd, unsigned big,
-                                             int be, size_t max_raw, uint8_t **out, size_t *bytes,
-                                             cats_tiff_storage_info_v1745 *report)
-{
-  return cats_tiff__decode_ifd_photo(src, len, ifd, big, be, max_raw, 0, NULL, out, bytes, report);
-}
-static inline int cats_tiff_decode_storage_v1745(const uint8_t*src, size_t len, size_t max_raw, uint8_t**out, size_t*bytes, cats_tiff_storage_info_v1745*report)
-{
-  unsigned big;
-  int be;
-  uint64_t first;
-  if (len > UINT32_MAX || len > SIZE_MAX / 8u || cats_tiff_header_v1746(src, len, &big, &be, &first) || big || first > len)return -1;
-  return cats_tiff_decode_ifd_v1746(src, len, (size_t)first, big, be, max_raw, out, bytes, report);
-}
+
 /* v1746: main-IFD multi-image TIFF / BigTIFF. Pages may have independent
  * dimensions, sample formats, compression and layouts. All output offsets
  * are absolute, including arrays of tile/strip offsets. No SDK dependency. */
 #define CATS_TIFF_MAX_PAGES_V1746 65536u
-typedef struct cats_tiff_page_input_v1746 {
-  const uint8_t *pixels;
-  size_t bytes, stride;
-  cats_tiff_storage_config_v1745 config;
-} cats_tiff_page_input_v1746;
-typedef struct cats_tiff_document_info_v1746 {
-  uint32_t pages;
-  unsigned bigtiff, big_endian;
-  size_t encoded_bytes;
-} cats_tiff_document_info_v1746;
-/* Scan the complete main chain with a fixed upper bound. A cyclic chain
- * cannot terminate and is rejected; reject obvious self-links immediately. */
-static inline int cats_tiff_walk_v1746(const uint8_t*s, size_t len, uint32_t index, uint64_t*selected, cats_tiff_document_info_v1746*info)
-{
-  unsigned big;
-  int be;
-  uint64_t off, count, next, chosen = 0;
-  uint32_t pages = 0;
-  if (cats_tiff_header_v1746(s, len, &big, &be, &off) || (!big && len > UINT32_MAX))return -1;
-  while (off) {
-    if (pages >= CATS_TIFF_MAX_PAGES_V1746 || cats_tiff_dir_v1746(s, len, off, big, be, &count, &next) || !count || next == off)return -1;
-    if (pages == index)chosen = off;
-    pages++;
-    off = next;
-  }
-  if (selected && !chosen)return -1;
-  if (selected) * selected = chosen;
-  if (info) {
-    memset(info, 0, sizeof(*info));
-    info->pages = pages;
-    info->bigtiff = big;
-    info->big_endian = (unsigned)be;
-    info->encoded_bytes = len;
-  }
-  return 0;
-}
-static inline int cats_tiff_document_info_read_v1746(const uint8_t*s, size_t len, cats_tiff_document_info_v1746*info)
-{
-  if (!info)return -1;
-  return cats_tiff_walk_v1746(s, len, 0u, NULL, info);
-}
-static inline int cats_tiff_decode_page_v1746(const uint8_t*s, size_t len, uint32_t page, size_t max_raw, uint8_t**out, size_t*bytes, cats_tiff_storage_info_v1745*report)
-{
-  cats_tiff_document_info_v1746 info;
-  uint64_t selected;
-  if (!out || !bytes || cats_tiff_walk_v1746(s, len, page, &selected, &info))return -1;
-  return cats_tiff_decode_ifd_v1746(s, len, (size_t)selected, info.bigtiff, (int)info.big_endian, max_raw, out, bytes, report);
-}
-/* Relocate an internally encoded standalone LE page, already copied into
- * its final location. No recompression, no 32-bit narrowing in BigTIFF.
- * 'page' points to the IFD, not the standalone TIFF header. */
-static inline int cats_tiff_rebase_page_v1746(uint8_t*page, size_t span, uint64_t base, unsigned big, uint64_t*link)
-{
-  size_t hs = big ? 16u : 8u, cs = big ? 8u : 2u, es = big ? 20u : 12u, os = big ? 8u : 4u;
-  uint64_t delta = base - hs;
-  uint64_t count = big ? cats_tiff_r64_v1746(page, 0) : cats_tiff__r16(page, 0), i;
-  if (count > 1024u || span < cs + os || count > (span - cs - os) / es)return -1;
-  for (i = 0; i < count; i++) {
-    uint8_t*e = page + cs + (size_t)i * es,*v = e + (big ? 12u : 8u),*array = v;
-    unsigned tag = cats_tiff__r16(e, 0), type = cats_tiff__r16(e + 2, 0), sz = type == 3u ? 2u : type == 4u ? 4u : type == 16u && big ? 8u : 0u;
-    uint64_t n = big ? cats_tiff_r64_v1746(e + 4, 0) : cats_tiff__r32(e + 4, 0), j;
-    if (!sz || !n || n > SIZE_MAX / sz)return -1;
-    if (n > os / sz) {
-      uint64_t p = big ? cats_tiff_r64_v1746(v, 0) : cats_tiff__r32(v, 0);
-      if (p < hs || p - hs > span || n * sz > span - (size_t)(p - hs))return -1;
-      array = page + (size_t)(p - hs);
-      cats_tiff_write_offset_v1746(v, big, p + delta);
-    }
-    if (tag == 273u || tag == 324u) {
-      if (sz != os)return -1;
-      for (j = 0; j < n; j++) {
-        uint8_t*q = array + (size_t)j * sz;
-        uint64_t p = big ? cats_tiff_r64_v1746(q, 0) : cats_tiff__r32(q, 0);
-        if (p < hs || p - hs >= span)return -1;
-        cats_tiff_write_offset_v1746(q, big, p + delta);
-      }
-    }
-  }
-  *link = base + cs + (size_t)count * es;
-  return 0;
-}
-/* Seekable sink API: one page at a time, true 64-bit absolute positions.
- * Sink returns 0 on success. A failed I/O poisons the writer; the caller
- * owns the sink and must discard/repair an incomplete file. Validation and
- * cap failures before I/O leave the writer and sink unchanged. */
-typedef int (*cats_tiff_write_at_v1746)(void*, uint64_t, const uint8_t*, size_t);
-typedef struct cats_tiff_document_writer_v1746 {
-  cats_tiff_write_at_v1746 write_at;
-  void *ctx;
-  uint64_t bytes, link, max_bytes;
-  uint32_t pages;
-  unsigned bigtiff, failed;
-} cats_tiff_document_writer_v1746;
-static inline int cats_tiff_document_writer_init_v1746(cats_tiff_document_writer_v1746*w, unsigned big, uint64_t max_bytes, cats_tiff_write_at_v1746 write_at, void*ctx)
-{
-  if (!w || big > 1u || !write_at)return -1;
-  memset(w, 0, sizeof(*w));
-  w->bigtiff = big;
-  w->max_bytes = max_bytes;
-  w->write_at = write_at;
-  w->ctx = ctx;
-  return 0;
-}
-static inline int cats_tiff_document_writer_push_v1746(cats_tiff_document_writer_v1746*w, const cats_tiff_page_input_v1746*page, cats_tiff_storage_info_v1745*report)
-{
-  uint8_t*p = NULL, buf[8] = {0};
-  size_t n = 0, hs, align;
-  uint64_t base, end, link = 0;
-  cats_tiff_storage_info_v1745 st;
-  int rc;
-  if (!w || !page || !w->write_at || w->failed || w->bigtiff > 1u || w->pages >= CATS_TIFF_MAX_PAGES_V1746)return -1;
-  hs = w->bigtiff ? 16u : 8u;
-  align = w->bigtiff ? 8u : 2u;
-  rc = cats_tiff_encode_storage_fmt_v1746(page->pixels, page->bytes, page->stride, &page->config, w->bigtiff, &p, &n, &st);
-  if (rc)return rc;
-  if (!w->pages) {
-    end = n;
-    link = hs + (w->bigtiff ? 8u : 2u) + (w->bigtiff ? 20u : 12u) * (w->bigtiff ? cats_tiff_r64_v1746(p + hs, 0) : cats_tiff__r16(p + hs, 0));
-    base = 0;
-  } else {
-    if (w->bytes > UINT64_MAX - (align - 1u)) {
-      rc = -3;
-      goto done;
-    }
-    base = (w->bytes + align - 1u) & ~(uint64_t)(align - 1u);
-    if (n < hs || n - hs > UINT64_MAX - base) {
-      rc = -3;
-      goto done;
-    }
-    end = base + n - hs;
-  }
-  if ((!w->bigtiff && end > UINT32_MAX) || (w->max_bytes && end > w->max_bytes)) {
-    rc = -3;
-    goto done;
-  }
-  if (w->pages && cats_tiff_rebase_page_v1746(p + hs, n - hs, base, w->bigtiff, &link)) {
-    rc = -1;
-    goto done;
-  }
-  if (!w->pages) {
-    if (w->write_at(w->ctx, 0, p, n))goto io_fail;
-  } else {
-    if (base > w->bytes && w->write_at(w->ctx, w->bytes, buf, (size_t)(base - w->bytes)))goto io_fail;
-    if (w->write_at(w->ctx, base, p + hs, n - hs))goto io_fail;
-    cats_tiff_write_offset_v1746(buf, w->bigtiff, base);
-    if (w->write_at(w->ctx, w->link, buf, w->bigtiff ? 8u : 4u))goto io_fail;
-  }
-  w->bytes = end;
-  w->link = link;
-  w->pages++;
-  if (report) * report = st;
-  rc = 0;
-  goto done;
-io_fail: w->failed = 1;
-  rc = -4;
-done: free(p);
-  return rc;
-}
-/* Whole-document memory API uses the same writer and a bounded sink. */
-typedef struct cats_tiff_memory_sink_v1746 {
-  uint8_t*p;
-  size_t cap, max;
-  int alloc_failed;
-} cats_tiff_memory_sink_v1746;
-static inline int cats_tiff_memory_write_v1746(void*ctx, uint64_t off, const uint8_t*p, size_t n)
-{
-  cats_tiff_memory_sink_v1746*m = (cats_tiff_memory_sink_v1746*)ctx;
-  size_t end, cap;
-  uint8_t*q;
-  if (off > SIZE_MAX || n > SIZE_MAX - (size_t)off)return -1;
-  end = (size_t)off + n;
-  if (m->max && end > m->max)return -1;
-  if (end > m->cap) {
-    cap = end;
-    if (m->cap <= SIZE_MAX - m->cap / 2u && m->cap + m->cap / 2u > cap)cap = m->cap + m->cap / 2u;
-    if (m->max && cap > m->max)cap = end;
-    q = (uint8_t*)realloc(m->p, cap);
-    if (!q) {
-      m->alloc_failed = 1;
-      return -1;
-    }
-    m->p = q;
-    m->cap = cap;
-  }
-  memcpy(m->p + (size_t)off, p, n);
-  return 0;
-}
-static inline int cats_tiff_encode_document_v1746(const cats_tiff_page_input_v1746*pages, uint32_t count, unsigned big, size_t max_bytes, uint8_t**out, size_t*bytes, cats_tiff_document_info_v1746*report)
-{
-  cats_tiff_memory_sink_v1746 m;
-  cats_tiff_document_writer_v1746 w;
-  uint32_t i;
-  int rc;
-  if (!pages || !count || count > CATS_TIFF_MAX_PAGES_V1746 || big > 1u || !out || !bytes)return -1;
-  memset(&m, 0, sizeof(m));
-  m.max = max_bytes ? max_bytes : SIZE_MAX;
-  if (!big && m.max > UINT32_MAX)m.max = UINT32_MAX;
-  if (cats_tiff_document_writer_init_v1746(&w, big, m.max, cats_tiff_memory_write_v1746, &m))return -1;
-  for (i = 0; i < count; i++) {
-    rc = cats_tiff_document_writer_push_v1746(&w, pages + i, NULL);
-    if (rc) {
-      free(m.p);
-      return m.alloc_failed ? -2 : rc;
-    }
-  }
-  if (m.cap > (size_t)w.bytes) {
-    uint8_t*q = (uint8_t*)realloc(m.p, (size_t)w.bytes);
-    if (q)m.p = q;
-  }
-  if (report) {
-    memset(report, 0, sizeof(*report));
-    report->pages = count;
-    report->bigtiff = big;
-    report->encoded_bytes = (size_t)w.bytes;
-  }
-  *out = m.p;
-  *bytes = (size_t)w.bytes;
-  return 0;
-}
+
+
 #endif /* CATS_TIFF_STORAGE_V1745 */
 
 #ifdef __cplusplus
 }
 #endif
 #endif
-
 
 #endif /* CATS_TIFF_SINGLE_DISTRIBUTION_V961 */
 

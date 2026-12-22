@@ -35,18 +35,6 @@
 extern "C" {
 #endif
 
-/* Interleaved signed 64 bit PCM, full scale. */
-typedef struct cats_audio64 {
-  size_t frames;
-  unsigned channels, sample_rate, bits;   /* bits = 64 */
-  int64_t *pcm;
-} cats_audio64;
-/* Interleaved double PCM, nominal range +-1.0. */
-typedef struct cats_audio_f64 {
-  size_t frames;
-  unsigned channels, sample_rate;
-  double *pcm;
-} cats_audio_f64;
 
 static inline unsigned cats_pcm__bits(unsigned bits) { return bits < 1 ? 16u : bits > 32 ? 32u : bits; }
 

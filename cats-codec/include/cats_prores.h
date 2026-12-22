@@ -1612,10 +1612,7 @@ static inline void cats_prores__mov_header_ex_v1769(cats_prores__writer *b, cats
   }
   cats_prores__close(b, moov);
 }
-static inline void cats_prores__mov_header(cats_prores__writer *b, cats_prores_info first, unsigned profile, unsigned timescale, unsigned delta, uint32_t duration, size_t frames, const uint32_t *sizes, const uint32_t *offs)
-{
-  cats_prores__mov_header_ex_v1769(b, first, profile, timescale, delta, duration, frames, sizes, offs, 0, NULL);
-}
+
 /* Conventional (nonfragmented) MOV with variable sample durations. A NULL
  * duration array preserves nominal cadence. V0 MOV boxes/32-bit offsets
  * deliberately limit total duration and output size to UINT32_MAX. */
@@ -1875,922 +1872,10 @@ static inline int cats_prores_decode_mov(const uint8_t*p, size_t n, unsigned dep
   free(raw);
   return r;
 }
-/* v1511: original MPL-2.0 whole-stream measured rate planner. Each candidate
- * calls the existing native frame encoder with a distinct starting Q.
- * Frame caps/profile budgeting may raise the actual slice Q. No SDK. */
-typedef struct {
-  size_t bytes;
-  unsigned requested_q, min_q, max_q;
-  double coefficient_sse;
-} cats_prores_rate_frame_v1511;
-typedef struct {
-  size_t bytes, raw_bytes, minimum_bytes, container_bytes, frames, candidates;
-  double coefficient_sse, weighted_sse;
-} cats_prores_rate_stats_v1511;
-/* Internal candidate selection: minimize weighted coefficient SSE + lambda*bytes.
- * Ties prefer smaller streams and earlier candidates. */
-static inline size_t cats_prores__rate_choose_v1511(const cats_prores_rate_frame_v1511 *a, size_t frames, unsigned nq, const double *weights, double lambda, unsigned *choice, double *dist)
-{
-  size_t total = 0;
-  double error = 0;
-  for (size_t i = 0; i < frames; i++) {
-    const cats_prores_rate_frame_v1511 *row = a + i * nq;
-    unsigned best = 0;
-    double score = 0, w = weights ? weights[i] : 1.0;
-    int found = 0;
-    for (unsigned j = 0; j < nq; j++)if (row[j].bytes) {
-        double s = w * row[j].coefficient_sse + lambda * (double)row[j].bytes;
-        if (!found || s < score || (s == score && row[j].bytes < row[best].bytes)) {
-          best = j;
-          score = s;
-          found = 1;
-        }
-      }
-    if (!found || row[best].bytes > SIZE_MAX - total)return SIZE_MAX;
-    choice[i] = best;
-    total += row[best].bytes;
-    error += w * row[best].coefficient_sse;
-  }
-  *dist = error;
-  return total;
-}
-/* Exact cap including native MOV headers when mov=1. q_last is the highest
- * starting Q (included even when not on the step grid). Optional positive
- * weights (one per frame, <= 1e6), trace (one entry per frame), stats.
- * 0 cap = unrestricted except inherited 32-bit container/syntax bounds.
- * 0 success, -1 input, -2 allocation, -3 no feasible measured candidate.
- * Output, trace and stats untouched on error. Caller frees returned data.
- * Minimum is exact over the measured independent frame candidates, not all
- * legal ProRes encodings. RD selection is heuristic, not global optimality. */
-static inline int cats_prores_encode_rate_v1511(const uint16_t *src, size_t samples, size_t frames, const cats_prores_options *o, unsigned q_last, unsigned q_step, const double *weights, unsigned mov, size_t cap, uint8_t **out, size_t *bytes, cats_prores_rate_frame_v1511 *trace, cats_prores_rate_stats_v1511 *stats)
-{
-  size_t fs = cats_prores_ex_frame_samples(o);
-  unsigned qs[224], nq = 0;
-  if (!fs || !src || !out || !bytes || !frames || frames > SIZE_MAX / fs || samples != frames * fs || samples > SIZE_MAX / sizeof(uint16_t) || mov > 1 || (mov && !o->base.frame_rate_code) || q_last < o->base.quant_index || q_last > 224 || !q_step || q_step > 224)return -1;
-  if (mov && (frames > UINT32_MAX / 8u || frames > UINT32_MAX / ((o->base.frame_rate_code == 1 || o->base.frame_rate_code == 4 || o->base.frame_rate_code == 7 || o->base.frame_rate_code == 10) ? 1001u : 1u)))return -1;
-  for (unsigned q = o->base.quant_index;;) {
-    qs[nq++] = q;
-    if (q == q_last)break;
-    q = q_step > q_last - q ? q_last : q + q_step;
-  }
-  if (frames > SIZE_MAX / nq / sizeof(cats_prores_rate_frame_v1511) || frames > SIZE_MAX / sizeof(unsigned))return -1;
-  for (size_t i = 0; i < frames; i++)if (weights && (!isfinite(weights[i]) || weights[i] <= 0 || weights[i] > 1e6))return -1;
-  cats_prores_rate_frame_v1511 *a = (cats_prores_rate_frame_v1511*)calloc(frames * nq, sizeof(*a));
-  unsigned *best = (unsigned*)malloc(frames * sizeof(*best)),*tmp = (unsigned*)malloc(frames * sizeof(*tmp));
-  cats_prores__writer raw = {NULL, 0, 0, 0};
-  cats_prores_rate_stats_v1511 st = {0, 0, 0, 0, frames, 0, 0, 0};
-  uint8_t *p = NULL,*wrapped = NULL;
-  size_t n = 0, z = 0, minimum = 0, limit = 0, current = 0;
-  double bestdist = 0, maxdist = 0;
-  int rc = -2, overhead_known = !mov;
-  if (!a || !best || !tmp)goto done;
-  for (size_t i = 0; i < frames; i++) {
-    cats_prores_rate_frame_v1511 *row = a + i * nq;
-    unsigned least = 0;
-    int found = 0;
-    for (unsigned j = 0; j < nq; j++) {
-      cats_prores_options opt = *o;
-      cats_prores_ex_stats t;
-      opt.base.quant_index = qs[j];
-      rc = cats_prores_encode_frame_ex(src + i * fs, fs, &opt, &p, &n, &t);
-      st.candidates++;
-      if (rc == -3)continue;
-      if (rc)goto done;
-      if (!overhead_known) {
-        rc = cats_prores_wrap_mov(p, n, o->profile, o->base.frame_rate_code, &wrapped, &z);
-        if (rc)goto done;
-        if (z < n || frames - 1 > (SIZE_MAX - (z - n)) / 8u) {
-          rc = -3;
-          goto done;
-        }
-        /* The existing MOV writer always emits one stsz and stco entry per frame. */
-        st.container_bytes = z - n + 8u * (frames - 1);
-        overhead_known = 1;
-        free(wrapped);
-        wrapped = NULL;
-      }
-      row[j].bytes = n;
-      row[j].requested_q = qs[j];
-      row[j].min_q = t.min_quant_index;
-      row[j].max_q = t.max_quant_index;
-      row[j].coefficient_sse = t.coefficient_sse;
-      free(p);
-      p = NULL;
-      if (!isfinite(row[j].coefficient_sse) || row[j].coefficient_sse < 0) {
-        rc = -1;
-        goto done;
-      }
-      if (!found || n < row[least].bytes || (n == row[least].bytes && row[j].coefficient_sse < row[least].coefficient_sse)) {
-        least = j;
-        found = 1;
-      }
-      if (row[j].coefficient_sse * (weights ? weights[i] : 1.0) > maxdist)maxdist = row[j].coefficient_sse * (weights ? weights[i] : 1.0);
-    }
-    if (!found || row[least].bytes > SIZE_MAX - minimum) {
-      rc = -3;
-      goto done;
-    }
-    minimum += row[least].bytes;
-    best[i] = least;
-    bestdist += row[least].coefficient_sse * (weights ? weights[i] : 1.0);
-  }
-  limit = cap && cap < UINT32_MAX ? cap : UINT32_MAX;
-  if (limit > SIZE_MAX / 8u)limit = SIZE_MAX / 8u; /* inherited bit-count writer bound */
-  if (st.container_bytes > limit || minimum > limit - st.container_bytes) {
-    rc = -3;
-    goto done;
-  }
-  limit -= st.container_bytes;
-  st.minimum_bytes = minimum + st.container_bytes;
-  current = minimum;
-  {
-    double d = 0;
-    size_t total = cats_prores__rate_choose_v1511(a, frames, nq, weights, 0, tmp, &d);
-    if (total <= limit) {
-      memcpy(best, tmp, frames * sizeof(*best));
-      current = total;
-      bestdist = d;
-    } else {
-      double lo = 0, hi = maxdist + 1.0;
-      for (unsigned k = 0; k < 48; k++) {
-        double mid = lo + (hi - lo) * 0.5;
-        total = cats_prores__rate_choose_v1511(a, frames, nq, weights, mid, tmp, &d);
-        if (total > limit)lo = mid;
-        else {
-          hi = mid;
-          if (d < bestdist || (d == bestdist && total < current)) {
-            memcpy(best, tmp, frames * sizeof(*best));
-            current = total;
-            bestdist = d;
-          }
-        }
-      }
-    }
-  }
-  /* Retain the best feasible common starting Q as an additional baseline. */
-  for (unsigned j = 0; j < nq; j++) {
-    size_t total = 0;
-    double d = 0;
-    int feasible = 1;
-    for (size_t i = 0; i < frames; i++) {
-      const cats_prores_rate_frame_v1511 *v = a + i * nq + j;
-      if (!v->bytes || v->bytes > limit - total) {
-        feasible = 0;
-        break;
-      }
-      total += v->bytes;
-      d += v->coefficient_sse * (weights ? weights[i] : 1.0);
-    }
-    if (feasible && (d < bestdist || (d == bestdist && total < current))) {
-      for (size_t i = 0; i < frames; i++)best[i] = j;
-      bestdist = d;
-      current = total;
-    }
-  }
-  /* Spend remaining slack on frame-local improving candidates, preserving cap. */
-  for (size_t i = 0; i < frames; i++) {
-    const cats_prores_rate_frame_v1511 *row = a + i * nq;
-    unsigned old = best[i], pick = old;
-    size_t avail = limit - current + row[old].bytes;
-    for (unsigned j = 0; j < nq; j++)if (row[j].bytes && row[j].bytes <= avail && (row[j].coefficient_sse < row[pick].coefficient_sse || (row[j].coefficient_sse == row[pick].coefficient_sse && row[j].bytes < row[pick].bytes)))pick = j;
-    current = current - row[old].bytes + row[pick].bytes;
-    best[i] = pick;
-  }
-  for (size_t i = 0; i < frames; i++) {
-    cats_prores_rate_frame_v1511 *v = a + i * nq + best[i];
-    cats_prores_options opt = *o;
-    cats_prores_ex_stats t;
-    opt.base.quant_index = v->requested_q;
-    rc = cats_prores_encode_frame_ex(src + i * fs, fs, &opt, &p, &n, &t);
-    if (rc)goto done;
-    if (n != v->bytes || t.coefficient_sse != v->coefficient_sse || t.min_quant_index != v->min_q || t.max_quant_index != v->max_q) {
-      rc = -3;
-      goto done;
-    }
-    cats_prores__append(&raw, p, n);
-    free(p);
-    p = NULL;
-    if (raw.failed) {
-      rc = -2;
-      goto done;
-    }
-    st.coefficient_sse += v->coefficient_sse;
-    st.weighted_sse += v->coefficient_sse * (weights ? weights[i] : 1.0);
-  }
-  st.raw_bytes = raw.bits / 8;
-  if (st.raw_bytes != current) {
-    rc = -3;
-    goto done;
-  }
-  if (mov) {
-    rc = cats_prores_wrap_mov(raw.p, st.raw_bytes, o->profile, o->base.frame_rate_code, &wrapped, &z);
-    if (rc)goto done;
-    if (z < st.raw_bytes || z - st.raw_bytes != st.container_bytes) {
-      rc = -3;
-      goto done;
-    }
-  } else {
-    wrapped = raw.p;
-    raw.p = NULL;
-    z = st.raw_bytes;
-  }
-  if ((cap && z > cap) || z > UINT32_MAX) {
-    rc = -3;
-    goto done;
-  }
-  st.bytes = z;
-  *out = wrapped;
-  wrapped = NULL;
-  *bytes = z;
-  if (trace)for (size_t i = 0; i < frames; i++)trace[i] = a[i * nq + best[i]];
-  if (stats) * stats = st;
-  rc = 0;
-done: free(p);
-  free(wrapped);
-  free(raw.p);
-  free(a);
-  free(best);
-  free(tmp);
-  return rc;
-}
-/* v1702: bounded-memory ProRes fixed-Q / measured ABR with fragmented MOV.
- * All candidate payloads are generated by the native RDD36 encoder. The
- * optional wire cap counts one moof/mdat pair (not the one-time init).
- * A soft rate miss is reported, not a fatal error. Caller frees each packet.
- * No dynamic state allocation: matrices are copied at initialization. */
-typedef struct {
-  uint32_t target_bps, balance_limit_bytes;
-  unsigned q_min, q_max;
-  size_t max_frame_bytes, max_wire_bytes;
-} cats_prores_stream_control_v1702;
-typedef struct {
-  cats_prores_options options;
-  cats_prores_stream_control_v1702 control;
-  size_t frame_samples;
-  unsigned fragmented, timescale, delta, last_q, has_luma, has_chroma;
-  uint8_t luma[64], chroma[64];
-  uint64_t frames, phase, total_payload, total_grant, total_wire;
-  int64_t balance;
-} cats_prores_stream_v1702;
-typedef struct {
-  size_t bytes, init_bytes, payload_bytes, wire_bytes, selected_frame_cap;
-  uint64_t frame_index, decode_time, grant_bytes, budget_bytes;
-  int64_t balance_bytes;
-  unsigned requested_q, trials, over_budget, soft_refined;
-  cats_prores_ex_stats coding;
-} cats_prores_stream_packet_v1702;
+
+
 #define CATS_PRORES_FRAGMENT_OVERHEAD_V1702 108u
-static inline int cats_prores__valid_control_v1702(const cats_prores_stream_control_v1702 *c, unsigned fragmented)
-{
-  return c && c->q_min >= 1 && c->q_max <= 224 && c->q_min <= c->q_max &&
-         (!c->max_wire_bytes || c->max_wire_bytes > (fragmented ? CATS_PRORES_FRAGMENT_OVERHEAD_V1702 : 0u));
-}
-static inline int64_t cats_prores__clip_balance_v1702(int64_t b, const cats_prores_stream_control_v1702 *c)
-{
-  int64_t lim = c->balance_limit_bytes ? c->balance_limit_bytes : (c->target_bps / 8u ? c->target_bps / 8u : 1u);
-  return b > lim ? lim : b < -lim ? -lim : b;
-}
-static inline int cats_prores_stream_init_v1702(cats_prores_stream_v1702 *s, const cats_prores_options *o, const cats_prores_stream_control_v1702 *c, unsigned fragmented)
-{
-  static const unsigned scale[12] = {0, 24000, 24, 25, 30000, 30, 50, 60000, 60, 100, 120000, 120}, tick[12] = {0, 1001, 1, 1, 1001, 1, 1, 1001, 1, 1, 1001, 1};
-  size_t fs = cats_prores_ex_frame_samples(o);
-  if (!s || !fs || !o->base.frame_rate_code || fragmented > 1 || !cats_prores__valid_control_v1702(c, fragmented) || o->base.quant_index < c->q_min || o->base.quant_index > c->q_max)return -1;
-  cats_prores_stream_v1702 t;
-  memset(&t, 0, sizeof(t));
-  t.options = *o;
-  t.control = *c;
-  t.frame_samples = fs;
-  t.fragmented = fragmented;
-  t.timescale = scale[o->base.frame_rate_code];
-  t.delta = tick[o->base.frame_rate_code];
-  t.last_q = o->base.quant_index;
-  if (o->luma_matrix) {
-    memcpy(t.luma, o->luma_matrix, 64);
-    t.has_luma = 1;
-  }
-  if (o->chroma_matrix) {
-    memcpy(t.chroma, o->chroma_matrix, 64);
-    t.has_chroma = 1;
-  }
-  t.options.luma_matrix = NULL;
-  t.options.chroma_matrix = NULL;
-  *s = t;
-  return 0;
-}
-static inline int cats_prores_stream_set_control_v1702(cats_prores_stream_v1702 *s, const cats_prores_stream_control_v1702 *c)
-{
-  if (!s || !s->frame_samples || !cats_prores__valid_control_v1702(c, s->fragmented))return -1;
-  if (!s->control.target_bps || !c->target_bps) {
-    s->phase = 0;
-    s->balance = 0;
-  }
-  s->control = *c;
-  s->balance = cats_prores__clip_balance_v1702(s->balance, c);
-  if (s->last_q < c->q_min)s->last_q = c->q_min;
-  if (s->last_q > c->q_max)s->last_q = c->q_max;
-  return 0;
-}
-static inline void cats_prores__fragment_v1702(cats_prores__writer *b, const uint8_t *p, size_t n, uint32_t seq, uint64_t dts, unsigned delta)
-{
-  size_t moof = cats_prores__box(b, 0x6d6f6f66), a = cats_prores__box(b, 0x6d666864);
-  cats_prores__bits(b, 32, 0);
-  cats_prores__bits(b, 32, seq);
-  cats_prores__close(b, a);
-  size_t traf = cats_prores__box(b, 0x74726166);
-  a = cats_prores__box(b, 0x74666864);
-  cats_prores__bits(b, 32, 0x00020000);
-  cats_prores__bits(b, 32, 1);
-  cats_prores__close(b, a);
-  a = cats_prores__box(b, 0x74666474);
-  cats_prores__bits(b, 32, 0x01000000);
-  cats_prores__bits(b, 32, (uint32_t)(dts >> 32));
-  cats_prores__bits(b, 32, (uint32_t)dts);
-  cats_prores__close(b, a);
-  a = cats_prores__box(b, 0x7472756e);
-  cats_prores__bits(b, 32, 0x00000701);
-  cats_prores__bits(b, 32, 1);
-  cats_prores__bits(b, 32, CATS_PRORES_FRAGMENT_OVERHEAD_V1702);
-  cats_prores__bits(b, 32, delta);
-  cats_prores__bits(b, 32, (uint32_t)n);
-  cats_prores__bits(b, 32, 0x02000000);
-  cats_prores__close(b, a);
-  cats_prores__close(b, traf);
-  cats_prores__close(b, moof);
-  if (b->bits / 8 - moof + 8u != CATS_PRORES_FRAGMENT_OVERHEAD_V1702) {
-    b->failed = 1;
-    return;
-  }
-  a = cats_prores__box(b, 0x6d646174);
-  cats_prores__append(b, p, n);
-  cats_prores__close(b, a);
-}
-/* 0 success, -1 invalid, -2 internal/allocation/overflow, -3 no tested
- * hard-valid candidate. On failure state, packet and metadata unchanged.
- * Rate budget charges elementary bytes, independent of transport. */
-static inline int cats_prores__stream_push_timed_v1769(cats_prores_stream_v1702 *s, const uint16_t *src, size_t samples, uint64_t dts, uint32_t duration, unsigned color, uint8_t **out, cats_prores_stream_packet_v1702 *meta)
-{
-  if (!s || !s->frame_samples || !src || samples != s->frame_samples || !out || !meta || s->frames >= UINT32_MAX || !s->timescale || s->timescale > 1000000000u || !s->delta || !duration || dts > INT64_MAX - (uint64_t)duration)return -1;
-  const cats_prores_stream_control_v1702 *c = &s->control;
-  if (!cats_prores__valid_control_v1702(c, s->fragmented))return -1;
-  cats_prores_options o = s->options;
-  o.luma_matrix = s->has_luma ? s->luma : NULL;
-  o.chroma_matrix = s->has_chroma ? s->chroma : NULL;
-  size_t extra = s->fragmented ? CATS_PRORES_FRAGMENT_OVERHEAD_V1702 : 0;
-  if (c->max_frame_bytes && (!o.base.max_frame_bytes || c->max_frame_bytes < o.base.max_frame_bytes))o.base.max_frame_bytes = c->max_frame_bytes;
-  if (c->max_wire_bytes && (!o.base.max_frame_bytes || c->max_wire_bytes - extra < o.base.max_frame_bytes))o.base.max_frame_bytes = c->max_wire_bytes - extra;
-  uint64_t denom = 8u * (uint64_t)s->timescale, num = (uint64_t)c->target_bps * duration + s->phase;
-  uint64_t grant = c->target_bps ? num / denom : 0, phase = c->target_bps ? num % denom : 0;
-  int64_t signed_budget = (int64_t)grant + s->balance;
-  uint64_t budget = c->target_bps ? (signed_budget > 0 ? (uint64_t)signed_budget : 0) : UINT64_MAX;
-  unsigned q = s->last_q, lo = c->q_min, hi = c->q_max, bestq = 0, trials = 0;
-  if (q < lo)q = lo;
-  if (q > hi)q = hi;
-  if (!c->target_bps) {
-    q = s->options.base.quant_index;
-    if (q < lo)q = lo;
-    if (q > hi)q = hi;
-  }
-  uint8_t seen[225] = {0};
-  uint8_t *best = NULL,*p = NULL;
-  size_t bn = 0, n = 0, selected_cap = o.base.max_frame_bytes;
-  unsigned soft_refined = 0;
-  cats_prores_ex_stats bs, ts;
-  int rc = -3;
-  for (unsigned step = 0; step < (c->target_bps ? 9u : 1u); step++) {
-    if (step == 1)q = c->q_min;
-    else if (step == 2)q = c->q_max;
-    else if (step >= 3) {
-      if (lo > hi)break;
-      q = lo + (hi - lo) / 2;
-    }
-    if (seen[q]) {
-      if (step >= 3)break;
-      continue;
-    }
-    seen[q] = 1;
-    trials++;
-    o.base.quant_index = q;
-    int e = cats_prores_encode_frame_ex(src, samples, &o, &p, &n, &ts);
-    if (e && e != -3) {
-      rc = e;
-      goto done;
-    }
-    int valid = !e && ts.max_quant_index <= c->q_max && n <= UINT32_MAX-extra&&(!c->max_frame_bytes||n<=c->max_frame_bytes) && (!c->max_wire_bytes || n + extra <= c->max_wire_bytes);
-    int fit = valid && n <= budget;
-    if (valid) {
-      int take = !best;
-      if (best) {
-        int oldfit = bn <= budget;
-        if (fit != oldfit)take = fit;
-        else if (fit)take = ts.coefficient_sse < bs.coefficient_sse || (ts.coefficient_sse == bs.coefficient_sse && (n < bn || (n == bn && q < bestq)));
-        else take = n < bn || (n == bn && (ts.coefficient_sse < bs.coefficient_sse || (ts.coefficient_sse == bs.coefficient_sse && q < bestq)));
-      }
-      if (take) {
-        free(best);
-        best = p;
-        p = NULL;
-        bn = n;
-        bs = ts;
-        bestq = q;
-      }
-    }
-    free(p);
-    p = NULL;
-    if (fit) {
-      if (q <= hi)hi = q - 1;
-    } else if (q >= lo)lo = q + 1;
-  }
-  if (!best)goto done;
-  /* Optional native per-slice RD allocation within the current soft budget.
-   * Keep the measured feasible baseline unless the extra encode improves
-   * coefficient error, or ties at smaller size. No quality regression versus
-   * the selected baseline by this coefficient-domain metric. */
-  if (c->target_bps && o.adaptive && bn <= budget && budget <= SIZE_MAX&&bs.max_quant_index>c->q_min &&
-      (!o.base.max_frame_bytes || budget < o.base.max_frame_bytes)) {
-    o.base.max_frame_bytes = (size_t)budget;
-    o.base.quant_index = c->q_min;
-    trials++;
-    int e = cats_prores_encode_frame_ex(src, samples, &o, &p, &n, &ts);
-    if (e && e != -3) {
-      rc = e;
-      goto done;
-    }
-    if (!e && ts.max_quant_index <= c->q_max && n <= budget && n <= UINT32_MAX - extra &&
-        (!c->max_frame_bytes || n <= c->max_frame_bytes) && (!c->max_wire_bytes || n + extra <= c->max_wire_bytes) &&
-        (ts.coefficient_sse < bs.coefficient_sse || (ts.coefficient_sse == bs.coefficient_sse && n < bn))) {
-      free(best);
-      best = p;
-      p = NULL;
-      bn = n;
-      bs = ts;
-      bestq = c->q_min;
-      selected_cap = o.base.max_frame_bytes;
-      soft_refined = 1;
-    }
-    free(p);
-    p = NULL;
-  }
-  if (s->total_payload > UINT64_MAX - bn || s->total_grant > UINT64_MAX - grant || s->total_wire > UINT64_MAX - bn - extra) {
-    rc = -2;
-    goto done;
-  }
-  cats_prores_stream_packet_v1702 m;
-  memset(&m, 0, sizeof(m));
-  m.frame_index = s->frames;
-  m.decode_time = dts;
-  m.payload_bytes = bn;
-  m.wire_bytes = bn + extra;
-  m.grant_bytes = grant;
-  m.budget_bytes = c->target_bps ? budget : 0;
-  m.over_budget = c->target_bps && bn > budget;
-  m.balance_bytes = c->target_bps ? cats_prores__clip_balance_v1702(signed_budget - (int64_t)bn, c) : 0;
-  m.requested_q = bestq;
-  m.trials = trials;
-  m.coding = bs;
-  m.selected_frame_cap = selected_cap;
-  m.soft_refined = soft_refined;
-  if (s->fragmented) {
-    cats_prores__writer w = {NULL, 0, 0, 0};
-    if (!s->frames) {
-      cats_prores_info info;
-      if (cats_prores_probe(best, bn, &info)) {
-        rc = -2;
-        goto done;
-      }
-      size_t a = cats_prores__box(&w, 0x66747970);
-      cats_prores__bits(&w, 32, 0x71742020);
-      cats_prores__bits(&w, 32, 0);
-      cats_prores__bits(&w, 32, 0x71742020);
-      cats_prores__close(&w, a);
-      cats_prores__mov_header_ex_v1769(&w, info, o.profile, s->timescale, s->delta, 0, 0, NULL, NULL, color, NULL);
-      m.init_bytes = w.bits / 8;
-    }
-    cats_prores__fragment_v1702(&w, best, bn, (uint32_t)(s->frames + 1), m.decode_time, duration);
-    if (w.failed || w.bits / 8 - m.init_bytes != m.wire_bytes) {
-      free(w.p);
-      rc = -2;
-      goto done;
-    }
-    free(best);
-    best = w.p;
-    m.bytes = w.bits / 8;
-  } else m.bytes = bn;
-  if (s->total_wire > UINT64_MAX - m.bytes) {
-    rc = -2;
-    goto done;
-  }
-  s->frames++;
-  s->phase = phase;
-  s->balance = m.balance_bytes;
-  s->last_q = bestq;
-  s->total_payload += bn;
-  s->total_grant += grant;
-  s->total_wire += m.bytes;
-  *meta = m;
-  *out = best;
-  best = NULL;
-  rc = 0;
-done: free(p);
-  free(best);
-  return rc;
-}
-static inline int cats_prores_stream_push_v1702(cats_prores_stream_v1702 *s, const uint16_t *src, size_t samples, uint8_t **out, cats_prores_stream_packet_v1702 *meta)
-{
-  if (!s || s->frames >= UINT32_MAX)return -1;
-  return cats_prores__stream_push_timed_v1769(s, src, samples, s->frames * (uint64_t)s->delta, s->delta, 0, out, meta);
-}
-/* Zero-copy sample extraction for the single-track, single-sample moof/mdat
- * layout written above. Pass the packet after its optional init segment.
- * This is intentionally not a general fragmented ISO BMFF demultiplexer. */
-typedef struct {
-  const uint8_t *data;
-  size_t bytes;
-  uint64_t decode_time;
-  uint32_t duration, sequence;
-} cats_prores_fragment_sample_v1702;
-static inline int cats_prores_fragment_read_v1702(const uint8_t *p, size_t n, cats_prores_fragment_sample_v1702 *out)
-{
-  if (!p || !out || n < CATS_PRORES_FRAGMENT_OVERHEAD_V1702)return -1;
-  size_t pos = 0, moof_bytes;
-  cats_prores__atom moof, mdat, mfhd, traf, tfhd, tfdt, trun;
-  if (cats_prores__next(p, n, &pos, &moof) != 1 || moof.tag != 0x6d6f6f66)return -1;
-  moof_bytes = pos;
-  if (cats_prores__next(p, n, &pos, &mdat) != 1 || mdat.tag != 0x6d646174 || pos != n || mdat.p != p + moof_bytes + 8u)return -1;
-  size_t a = 0, b = 0;
-  if (cats_prores__next(moof.p, moof.n, &a, &mfhd) != 1 || mfhd.tag != 0x6d666864 || mfhd.n != 8 || cats_prores__be32(mfhd.p) || !cats_prores__be32(mfhd.p + 4) ||
-      cats_prores__next(moof.p, moof.n, &a, &traf) != 1 || traf.tag != 0x74726166 || a != moof.n)return -1;
-  if (cats_prores__next(traf.p, traf.n, &b, &tfhd) != 1 || tfhd.tag != 0x74666864 || tfhd.n != 8 || cats_prores__be32(tfhd.p) != 0x00020000 || cats_prores__be32(tfhd.p + 4) != 1 ||
-      cats_prores__next(traf.p, traf.n, &b, &tfdt) != 1 || tfdt.tag != 0x74666474 || tfdt.n != 12 || cats_prores__be32(tfdt.p) != 0x01000000 ||
-      cats_prores__next(traf.p, traf.n, &b, &trun) != 1 || trun.tag != 0x7472756e || trun.n != 24 || b != traf.n)return -1;
-  if (cats_prores__be32(trun.p) != 0x00000701 || cats_prores__be32(trun.p + 4) != 1 || cats_prores__be32(trun.p + 8) != moof_bytes + 8u ||
-      !cats_prores__be32(trun.p + 12) || cats_prores__be32(trun.p + 16) != mdat.n || cats_prores__be32(trun.p + 20) != 0x02000000 ||
-      mdat.n < 8 || cats_prores__be32(mdat.p) != mdat.n)return -1;
-  cats_prores_info info;
-  if (cats_prores_probe(mdat.p, mdat.n, &info))return -1;
-  cats_prores_fragment_sample_v1702 m = {mdat.p, mdat.n, cats_prores__be64(tfdt.p + 4), cats_prores__be32(trun.p + 12), cats_prores__be32(mfhd.p + 4)};
-  *out = m;
-  return 0;
-}
-/* v1738: measured visible-sample refinement and adaptive slice geometry.
- * Baseline uses a private state copy; only the winner is committed. */
-typedef struct {
-  unsigned trials;       /* 1..32 additional encoder calls */
-  unsigned use_budget;   /* 0: no larger than baseline; 1: available soft budget */
-  unsigned slice_mask;   /* bits 0..3: permitted additional slice_log2 values */
-} cats_prores_pixel_config_v1738;
-typedef struct {
-  uint64_t baseline_sse, selected_sse;
-  size_t baseline_bytes;
-  unsigned score_depth, baseline_slice_log2, selected_slice_log2, attempts, decoded_candidates;
-} cats_prores_pixel_stats_v1738;
-/* Visible color samples at a shared integer precision; no replicated padding.
- * Alpha must match exactly. Native floating IDCT may round differently from
- * another decoder. */
-static inline int cats_prores__pixel_score_v1738(const uint16_t *src, size_t samples, const cats_prores_options *o, const uint8_t *p, size_t n, uint64_t *score)
-{
-  unsigned dep = o->profile < 4 ? 10u : 12u, common = dep > o->depth ? dep : o->depth;
-  size_t al = o->alpha_bits ? (size_t)o->base.width * o->base.height : 0, ns = 0;
-  uint16_t *rec = NULL;
-  uint64_t e = 0;
-  cats_prores_info info;
-  int rc = cats_prores_decode_frame(p, n, dep, o->alpha_bits, samples * 2u, &rec, &ns, &info);
-  if (rc)return -2;
-  if (ns != samples || info.width != o->base.width || info.height != o->base.height || info.chroma != o->base.chroma || info.alpha_bits != o->alpha_bits || info.interlace != o->interlace) {
-    free(rec);
-    return -2;
-  }
-  for (size_t i = 0; i < samples - al; i++) {
-    int64_t d = ((int64_t)src[i] << (common - o->depth)) - ((int64_t)rec[i] << (common - dep));
-    e += (uint64_t)(d * d);
-  }
-  if (al && memcmp(src + samples - al, rec + samples - al, al * sizeof(uint16_t))) {
-    free(rec);
-    return -2;
-  }
-  free(rec);
-  *score = e;
-  return 0;
-}
-/* Same state as v1702. Baseline failure is returned without extra search.
- * Replay with selected_slice_log2, requested_q and selected_frame_cap.
- * All caller outputs and state remain untouched on failure. */
-static inline int cats_prores__stream_push_pixels_timed_v1769(cats_prores_stream_v1702 *s, const uint16_t *src, size_t samples, const cats_prores_pixel_config_v1738 *cfg, uint64_t dts, uint32_t duration, unsigned color, uint8_t **out, cats_prores_stream_packet_v1702 *meta, cats_prores_pixel_stats_v1738 *stats)
-{
-  if (!s || !src || !out || !meta || !cfg || !cfg->trials || cfg->trials > 32 || cfg->use_budget > 1 || !cfg->slice_mask || cfg->slice_mask > 15)return -1;
-  cats_prores_stream_v1702 next = *s;
-  cats_prores_stream_packet_v1702 m;
-  cats_prores_pixel_stats_v1738 st;
-  memset(&st, 0, sizeof(st));
-  uint8_t *base = NULL,*best = NULL,*p = NULL, seen[4][225];
-  size_t n = 0, bn = 0, extra = s->fragmented ? CATS_PRORES_FRAGMENT_OVERHEAD_V1702 : 0;
-  int rc = cats_prores__stream_push_timed_v1769(&next, src, samples, dts, duration, color, &base, &m);
-  if (rc)return rc;
-  cats_prores_options o = s->options;
-  o.luma_matrix = s->has_luma ? s->luma : NULL;
-  o.chroma_matrix = s->has_chroma ? s->chroma : NULL;
-  const cats_prores_stream_control_v1702 *c = &s->control;
-  size_t limit = m.payload_bytes;
-  unsigned seed = m.requested_q;
-  int qlist[9] = {(int)seed, (int)seed - 1, (int)seed + 1, (int)seed - 4, (int)seed + 4, (int)seed - 12, (int)seed + 12, (int)c->q_min, (int)c->q_max};
-  if (cfg->use_budget && c->target_bps && m.budget_bytes > limit)limit = m.budget_bytes > SIZE_MAX ? SIZE_MAX : (size_t)m.budget_bytes;
-  if (o.base.max_frame_bytes && limit > o.base.max_frame_bytes)limit = o.base.max_frame_bytes;
-  if (c->max_frame_bytes && limit > c->max_frame_bytes)limit = c->max_frame_bytes;
-  if (c->max_wire_bytes && limit > c->max_wire_bytes - extra)limit = c->max_wire_bytes - extra;
-  if (limit > UINT32_MAX - extra)limit = UINT32_MAX - extra;
-  if (limit > SIZE_MAX / 8u-extra)limit = SIZE_MAX / 8u-extra;
-  bn = m.payload_bytes;
-  st.baseline_bytes = bn;
-  st.baseline_slice_log2 = st.selected_slice_log2 = o.base.slice_log2;
-  st.score_depth = o.depth > (o.profile < 4 ? 10u : 12u) ? o.depth : (o.profile < 4 ? 10u : 12u);
-  rc = cats_prores__pixel_score_v1738(src, samples, &o, base + m.init_bytes + extra, bn, &st.baseline_sse);
-  if (rc)goto done;
-  st.selected_sse = st.baseline_sse;
-  /* Geometry first, then nearby and boundary starting quantizers.
-   * Fixed-Q control only probes the baseline requested Q. */
-  memset(seen, 0, sizeof(seen));
-  for (unsigned qi = 0; qi < (c->target_bps ? 9u : 1u) && st.attempts < cfg->trials; qi++) {
-    unsigned q = qlist[qi] < (int)c->q_min ? c->q_min : qlist[qi] > (int)c->q_max ? c->q_max : (unsigned)qlist[qi];
-    for (unsigned j = 0; j < 4 && st.attempts < cfg->trials; j++) {
-      unsigned sl = (st.baseline_slice_log2 + j) & 3u;
-      if (!(cfg->slice_mask & (1u << sl)) || seen[sl][q])continue;
-      seen[sl][q] = 1;
-      o.base.slice_log2 = sl;
-      o.base.quant_index = q;
-      o.base.max_frame_bytes = limit;
-      if (!cats_prores_ex_frame_samples(&o))continue;
-      cats_prores_ex_stats ts;
-      uint64_t err = 0;
-      st.attempts++;
-      int e = cats_prores_encode_frame_ex(src, samples, &o, &p, &n, &ts);
-      if (e == -3)continue;
-      if (e) {
-        rc = e;
-        goto done;
-      }
-      if (ts.max_quant_index <= c->q_max && n <= limit) {
-        rc = cats_prores__pixel_score_v1738(src, samples, &o, p, n, &err);
-        if (rc)goto done;
-        st.decoded_candidates++;
-        if (err < st.selected_sse || (err == st.selected_sse && n < bn)) {
-          free(best);
-          best = p;
-          p = NULL;
-          bn = n;
-          st.selected_sse = err;
-          st.selected_slice_log2 = sl;
-          m.coding = ts;
-          m.requested_q = q;
-          m.selected_frame_cap = limit;
-          m.soft_refined = 0;
-        }
-      }
-      free(p);
-      p = NULL;
-    }
-  }
-  m.trials += st.attempts;
-  if (best) {
-    if (s->fragmented) {
-      cats_prores__writer w = {NULL, 0, 0, 0};
-      if (m.init_bytes)cats_prores__append(&w, base, m.init_bytes);
-      cats_prores__fragment_v1702(&w, best, bn, (uint32_t)(s->frames + 1), m.decode_time, duration);
-      if (w.failed || w.bits / 8 - m.init_bytes != bn + extra) {
-        free(w.p);
-        rc = -2;
-        goto done;
-      }
-      free(base);
-      base = w.p;
-      m.bytes = w.bits / 8;
-    } else {
-      free(base);
-      base = best;
-      best = NULL;
-      m.bytes = bn;
-    }
-    if (s->total_payload > UINT64_MAX - bn || s->total_wire > UINT64_MAX - m.bytes) {
-      rc = -2;
-      goto done;
-    }
-    m.payload_bytes = bn;
-    m.wire_bytes = bn + extra;
-    m.over_budget = c->target_bps && bn > m.budget_bytes;
-    m.balance_bytes = c->target_bps ? cats_prores__clip_balance_v1702((int64_t)m.grant_bytes + s->balance - (int64_t)bn, c) : 0;
-    next.balance = m.balance_bytes;
-    next.last_q = m.requested_q;
-    next.total_payload = s->total_payload + bn;
-    next.total_wire = s->total_wire + m.bytes;
-  }
-  *s = next;
-  *out = base;
-  base = NULL;
-  *meta = m;
-  if (stats) * stats = st;
-  rc = 0;
-done: free(base);
-  free(best);
-  free(p);
-  return rc;
-}
-static inline int cats_prores_stream_push_pixels_v1738(cats_prores_stream_v1702 *s, const uint16_t *src, size_t samples, const cats_prores_pixel_config_v1738 *cfg, uint8_t **out, cats_prores_stream_packet_v1702 *meta, cats_prores_pixel_stats_v1738 *stats)
-{
-  if (!s || s->frames >= UINT32_MAX)return -1;
-  return cats_prores__stream_push_pixels_timed_v1769(s, src, samples, cfg, s->frames * (uint64_t)s->delta, s->delta, 0, out, meta, stats);
-}
-/* Variable-duration ProRes encoder. Frame rate code remains nominal;
- * each duration is in the chosen exact nominal-compatible MOV timebase.
- * A non-NULL matrix override replaces both matrix selections for this
- * picture only (NULL members mean default/inherit). */
-typedef struct {
-  cats_prores_stream_v1702 core;
-  uint64_t ticks;
-  unsigned color;
-} cats_prores_timed_stream_v1769;
-typedef struct {
-  const uint8_t *luma,*chroma;
-} cats_prores_frame_matrices_v1769;
-static inline int cats_prores_timed_stream_init_v1769(cats_prores_timed_stream_v1769 *s, const cats_prores_options *o, const cats_prores_stream_control_v1702 *c, unsigned fragmented, unsigned timescale, unsigned color)
-{
-  cats_prores_timed_stream_v1769 t;
-  memset(&t, 0, sizeof(t));
-  if (!s || color > 1 || cats_prores_stream_init_v1702(&t.core, o, c, fragmented))return -1;
-  if (timescale) {
-    uint64_t n = (uint64_t)timescale * t.core.delta;
-    if (timescale > 1000000000u || n % t.core.timescale || !n || n / t.core.timescale > UINT32_MAX)return -1;
-    t.core.delta = (unsigned)(n / t.core.timescale);
-    t.core.timescale = timescale;
-  }
-  t.color = color;
-  *s = t;
-  return 0;
-}
-static inline int cats_prores_timed_stream_set_control_v1769(cats_prores_timed_stream_v1769 *s, const cats_prores_stream_control_v1702 *c)
-{
-  return s ? cats_prores_stream_set_control_v1702(&s->core, c) : -1;
-}
-/* Commit only successful state. Optional pixel refinement and per-picture
- * custom matrices can be combined. The caller owns the returned packet. */
-static inline int cats_prores_timed_stream_push_v1769(cats_prores_timed_stream_v1769 *s, const uint16_t *src, size_t samples, uint32_t duration, const cats_prores_frame_matrices_v1769 *matrices, const cats_prores_pixel_config_v1738 *refine, uint8_t **out, cats_prores_stream_packet_v1702 *meta, cats_prores_pixel_stats_v1738 *stats)
-{
-  if (!s || !out || !meta || (!refine && stats) || !duration || s->ticks > INT64_MAX - (uint64_t)duration)return -1;
-  cats_prores_stream_v1702 t = s->core;
-  if (matrices) {
-    t.has_luma = matrices->luma != NULL;
-    t.has_chroma = matrices->chroma != NULL;
-    for (unsigned i = 0; i < 64; i++) {
-      if ((t.has_luma && (!matrices->luma[i] || matrices->luma[i] > 63)) || (t.has_chroma && (!matrices->chroma[i] || matrices->chroma[i] > 63)))return -1;
-    }
-    if (t.has_luma)memcpy(t.luma, matrices->luma, 64);
-    if (t.has_chroma)memcpy(t.chroma, matrices->chroma, 64);
-  }
-  int rc = refine ? cats_prores__stream_push_pixels_timed_v1769(&t, src, samples, refine, s->ticks, duration, s->color, out, meta, stats) : cats_prores__stream_push_timed_v1769(&t, src, samples, s->ticks, duration, s->color, out, meta);
-  if (rc)return rc;
-  /* Preserve configured matrices for subsequent pictures. */
-  t.has_luma = s->core.has_luma;
-  t.has_chroma = s->core.has_chroma;
-  memcpy(t.luma, s->core.luma, 64);
-  memcpy(t.chroma, s->core.chroma, 64);
-  s->core = t;
-  s->ticks += duration;
-  return 0;
-}
-/* v1778: measured RDD36 matrix portfolio. Candidate matrices are CATS
- * heuristics, not proprietary encoder tables. Each trial starts from exactly
- * the same stream state and includes the actual matrix signalling bytes. */
-typedef struct {
-  unsigned policy; /* 0 legacy, 1 baseline payload cap, 2 available soft budget */
-  unsigned mask;   /* bits 0..5 enable presets 1..6 */
-} cats_prores_matrix_options_v1778;
-typedef struct {
-  unsigned baseline_valid, selected, attempts, valid_candidates, decoded_candidates;
-  unsigned score_depth, rescued;
-  size_t baseline_bytes, selected_bytes, limit_bytes;
-  uint64_t baseline_sse, selected_sse;
-} cats_prores_matrix_report_v1778;
-/* Matrix IDs: 1 implicit, 2 profile-weighted, 3 low-frequency weighted,
- * 4 high-frequency weighted, 5 chroma-only weighted, 6 luma-only weighted.
- * Returned pointers borrow the caller's 64-byte arrays. */
-static inline int cats_prores_matrix_preset_v1778(unsigned profile, unsigned id, uint8_t luma[64], uint8_t chroma[64], cats_prores_frame_matrices_v1769 *m)
-{
-  if (profile > 5 || id < 1 || id > 6 || !luma || !chroma || !m || luma == chroma)return -1;
-  m->luma = id == 1 || id == 5 ? NULL : luma;
-  m->chroma = id == 1 || id == 6 ? NULL : chroma;
-  if (id == 2)return cats_prores_profile_matrices(profile, luma, chroma);
-  for (unsigned i = 0; i < 64; i++) {
-    unsigned f = i / 8 + i % 8;
-    luma[i] = (uint8_t)(id == 4 ? 9 - f / 2 : 2 + f / 2 + f * f / 64);
-    chroma[i] = (uint8_t)(id == 4 ? 10 - f / 2 : id == 5 ? 4 + f + f * f / 32 : 3 + f / 2 + f * f / 64);
-  }
-  return 0;
-}
-/* Opt-in extension of v1769. Matrices are per-picture only. Neither stream
- * state nor output/report is published until a whole candidate succeeds.
- * Policy 1 requires a baseline. Policy 2 may rescue a failed hard-cap
- * baseline, then prefers a soft-budget fit, otherwise the smallest miss.
- * With a baseline, neither policy accepts a higher measured pixel SSE;
- * policy 2 may use up to max(baseline payload, available soft budget).
- * All comparisons exclude only the lossless alpha plane (verified exact).
- * Refinement, if requested, is applied independently to each candidate. */
-static inline int cats_prores_timed_stream_push_matrix_v1778(cats_prores_timed_stream_v1769 *s, const uint16_t *src, size_t samples, uint32_t duration, const cats_prores_frame_matrices_v1769 *matrices, const cats_prores_pixel_config_v1738 *refine, const cats_prores_matrix_options_v1778 *options, uint8_t **out, cats_prores_stream_packet_v1702 *meta, cats_prores_pixel_stats_v1738 *stats, cats_prores_matrix_report_v1778 *report)
-{
-  if (!s || !src || !out || !meta || !options || options->policy > 2 || options->mask > 63 || (!refine && stats) || !s->core.frame_samples || samples != s->core.frame_samples || !duration)return -1;
-  cats_prores_matrix_report_v1778 r;
-  memset(&r, 0, sizeof(r));
-  if (!options->policy) {
-    int e = cats_prores_timed_stream_push_v1769(s, src, samples, duration, matrices, refine, out, meta, stats);
-    if (!e && report) * report = r;
-    return e;
-  }
-  cats_prores_timed_stream_v1769 best_state = *s, t = *s;
-  cats_prores_stream_packet_v1702 best_meta, m;
-  cats_prores_pixel_stats_v1738 best_ps, ps;
-  uint8_t *best = NULL,*p = NULL;
-  size_t extra = s->core.fragmented ? CATS_PRORES_FRAGMENT_OVERHEAD_V1702 : 0, limit = 0;
-  int rc = cats_prores_timed_stream_push_v1769(&t, src, samples, duration, matrices, refine, &p, &m, refine ? &ps : NULL);
-  if (rc && !(rc == -3 && options->policy == 2))return rc;
-  cats_prores_options o = s->core.options;
-  unsigned dep = o.profile < 4 ? 10u : 12u;
-  r.score_depth = dep > o.depth ? dep : o.depth;
-  if (!rc) {
-    r.baseline_valid = 1;
-    r.baseline_bytes = m.payload_bytes;
-    limit = m.payload_bytes;
-    rc = cats_prores__pixel_score_v1738(src, samples, &o, p + m.init_bytes + extra, m.payload_bytes, &r.baseline_sse);
-    if (rc)goto done;
-    r.selected_sse = r.baseline_sse;
-    r.selected_bytes = m.payload_bytes;
-    if (options->policy == 2 && s->core.control.target_bps && m.budget_bytes > limit)limit = m.budget_bytes > SIZE_MAX ? SIZE_MAX : (size_t)m.budget_bytes;
-    best = p;
-    p = NULL;
-    best_state = t;
-    best_meta = m;
-    if (refine)best_ps = ps;
-  }
-  r.limit_bytes = limit;
-  for (unsigned id = 1; id <= 6; id++) {
-    if (!(options->mask & (1u << (id - 1))))continue;
-    uint8_t lm[64], cm[64];
-    cats_prores_frame_matrices_v1769 mat;
-    if (cats_prores_matrix_preset_v1778(o.profile, id, lm, cm, &mat)) {
-      rc = -1;
-      goto done;
-    }
-    t = *s;
-    if (limit && (!t.core.control.max_frame_bytes || limit < t.core.control.max_frame_bytes))t.core.control.max_frame_bytes = limit;
-    r.attempts++;
-    int e = cats_prores_timed_stream_push_v1769(&t, src, samples, duration, &mat, refine, &p, &m, refine ? &ps : NULL);
-    if (e == -3)continue;
-    if (e) {
-      rc = e;
-      goto done;
-    }
-    r.valid_candidates++;
-    if (limit && m.payload_bytes > limit) {
-      free(p);
-      p = NULL;
-      continue;
-    }
-    uint64_t err;
-    rc = cats_prores__pixel_score_v1738(src, samples, &o, p + m.init_bytes + extra, m.payload_bytes, &err);
-    if (rc)goto done;
-    r.decoded_candidates++;
-    int take = !best;
-    if (best) {
-      if (!r.baseline_valid && s->core.control.target_bps && m.over_budget != best_meta.over_budget)take = !m.over_budget;
-      else if (!r.baseline_valid && s->core.control.target_bps && m.over_budget && m.payload_bytes != best_meta.payload_bytes)take = m.payload_bytes < best_meta.payload_bytes;
-      else take = err < r.selected_sse || (err == r.selected_sse && m.payload_bytes < r.selected_bytes);
-    }
-    if (take) {
-      free(best);
-      best = p;
-      p = NULL;
-      best_state = t;
-      best_meta = m;
-      if (refine)best_ps = ps;
-      r.selected = id;
-      r.selected_sse = err;
-      r.selected_bytes = m.payload_bytes;
-    }
-    free(p);
-    p = NULL;
-  }
-  if (!best) {
-    rc = -3;
-    goto done;
-  }
-  r.rescued = !r.baseline_valid;
-  best_state.core.control = s->core.control;
-  *s = best_state;
-  *out = best;
-  best = NULL;
-  *meta = best_meta;
-  if (stats) * stats = best_ps;
-  if (report) * report = r;
-  rc = 0;
-done: free(best);
-  free(p);
-  return rc;
-}
+
 
 #ifdef __cplusplus
 }
@@ -3047,26 +2132,214 @@ static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t
   }
 }
 #endif
+/* ---- RGBA8 frames <-> planar YUV in uint16_t, limited range (identical in each header; defined once) ---- */
+#ifndef CATS_COMMON_YUV16_V1
+#define CATS_COMMON_YUV16_V1
+/* matrix: 5/6 = BT.601, 9 = BT.2020, anything else BT.709 (H.273 numbers) */
+static inline void cats__yuv_coeffs(unsigned matrix, double *kr, double *kb)
+{
+  *kr = matrix == 5 || matrix == 6 ? 0.299 : matrix == 9 ? 0.2627 : 0.2126;
+  *kb = matrix == 5 || matrix == 6 ? 0.114 : matrix == 9 ? 0.0593 : 0.0722;
+}
+/* All frames of v as Y, Cb, Cr planes with chroma subsampled by hs x vs (1 or 2). NULL: no memory or too large. */
+static inline uint16_t *cats__video_to_yuv16(const cats_video *v, unsigned hs, unsigned vs, unsigned depth, unsigned matrix, size_t *samples)
+{
+  size_t w = v->width, h = v->height, cw = (w + hs - 1) / hs, ch = (h + vs - 1) / vs, one = w * h + 2 * cw * ch;
+  if (!one || v->frames > (SIZE_MAX / 8) / one) return NULL;
+  uint16_t *out = (uint16_t *)malloc(one * v->frames * sizeof *out);
+  double kr, kb;
+  float unit = (float)(1u << (depth - 8));
+  if (!out) return NULL;
+  cats__yuv_coeffs(matrix, &kr, &kb);
+  const float yr = (float)(kr * 219 / 255) * unit, yb = (float)(kb * 219 / 255) * unit, yg = (float)((1 - kr - kb) * 219 / 255) * unit;
+  const float cu = (float)(112 / 255.0 / (1 - kb)) * unit, cv = (float)(112 / 255.0 / (1 - kr)) * unit;
+  const float fr = (float)kr, fb = (float)kb, fg = (float)(1 - kr - kb), y0 = 16 * unit + 0.5f, c0 = 128 * unit + 0.5f;
+  for (size_t f = 0; f < v->frames; f++) {
+    const uint8_t *src = v->rgba + f * w * h * 4;
+    uint16_t *py = out + f * one, *pu = py + w * h, *pv = pu + cw * ch;
+    for (size_t i = 0; i < w * h; i++) {
+      const uint8_t *p = src + i * 4;
+      py[i] = (uint16_t)(y0 + yr * p[0] + yg * p[1] + yb * p[2]);
+    }
+    for (size_t y = 0; y < ch; y++) {
+      for (size_t x = 0; x < cw; x++) {
+        unsigned r = 0, g = 0, b = 0, n = 0;
+        for (size_t sy = y * vs; sy < y * vs + vs && sy < h; sy++) {
+          for (size_t sx = x * hs; sx < x * hs + hs && sx < w; sx++, n++) {
+            const uint8_t *p = src + (sy * w + sx) * 4;
+            r += p[0];
+            g += p[1];
+            b += p[2];
+          }
+        }
+        float k = 1.0f / (float)n, luma = (fr * (float)r + fg * (float)g + fb * (float)b) * k;
+        pu[y * cw + x] = (uint16_t)(c0 + cu * ((float)b * k - luma));
+        pv[y * cw + x] = (uint16_t)(c0 + cv * ((float)r * k - luma));
+      }
+    }
+  }
+  *samples = one * v->frames;
+  return out;
+}
+/* One planar frame to RGBA8. alpha: optional plane of adepth bits. */
+static inline void cats__yuv16_to_rgba(const uint16_t *yuv, unsigned w, unsigned h, unsigned hs, unsigned vs, unsigned depth, unsigned matrix, int full,
+                                       const uint16_t *alpha, unsigned adepth, uint8_t *rgba)
+{
+  size_t cw = ((size_t)w + hs - 1) / hs, ch = ((size_t)h + vs - 1) / vs;
+  const uint16_t *pu = yuv + (size_t)w * h, *pv = pu + cw * ch;
+  double kr, kb, unit = (double)(1u << (depth - 8)), top = (double)((1u << depth) - 1);
+  cats__yuv_coeffs(matrix, &kr, &kb);
+  const float ys = (float)(full ? 255 / top : 255 / (219 * unit)), cs = (float)(full ? 255 / top : 255 / (224 * unit));
+  const float y0 = full ? 0 : (float)(16 * unit), c0 = (float)(128 * unit);
+  const float rv = (float)(2 * (1 - kr)) * cs, bu = (float)(2 * (1 - kb)) * cs;
+  const float gu = (float)(kb / (1 - kr - kb)) * bu, gv = (float)(kr / (1 - kr - kb)) * rv;
+  for (size_t y = 0; y < h; y++) {
+    for (size_t x = 0; x < w; x++) {
+      size_t c = y / vs * cw + x / hs, i = y * w + x;
+      float l = ((float)yuv[i] - y0) * ys + 0.5f, u = (float)pu[c] - c0, v = (float)pv[c] - c0, q[3];
+      q[0] = l + rv * v;
+      q[1] = l - gu * u - gv * v;
+      q[2] = l + bu * u;
+      for (unsigned k = 0; k < 3; k++) rgba[i * 4 + k] = (uint8_t)(q[k] < 0 ? 0 : q[k] > 255 ? 255 : q[k]);
+      rgba[i * 4 + 3] = alpha ? (uint8_t)((alpha[i] * 255u + (1u << (adepth - 1))) / ((1u << adepth) - 1)) : 255;
+    }
+  }
+}
+static inline int cats__video_alloc(cats_video *v, unsigned w, unsigned h, size_t frames, uint32_t num, uint32_t den)
+{
+  size_t one = (size_t)w * h * 4;
+  if (!one || !frames || one / 4 / w != h || frames > ((size_t)1 << 32) / one) return CATS_ERR_DECODE;
+  v->rgba = (uint8_t *)malloc(one * frames);
+  if (!v->rgba) return CATS_ERR_NOMEM;
+  v->width = w;
+  v->height = h;
+  v->frames = frames;
+  v->fps_num = num && den ? num : 25;
+  v->fps_den = num && den ? den : 1;
+  return CATS_OK;
+}
+static inline int cats__video_ok(const cats_video *in, uint8_t **out, size_t *out_n)
+{
+  return in && in->rgba && in->width && in->height && in->frames && out && out_n;
+}
+static inline void cats__video_fps(const cats_video *in, unsigned *num, unsigned *den)
+{
+  int ok = in->fps_num && in->fps_den;
+  *num = ok ? in->fps_num : 25;
+  *den = ok ? in->fps_den : 1;
+}
+/* options->quality 1..100 (0 or no options: def) to a quantiser between worst (1) and best (100) */
+static inline unsigned cats__quant(const cats_options *opt, int def, unsigned best, unsigned worst)
+{
+  int q = opt && opt->quality > 0 ? opt->quality : def;
+  if (q > 100) q = 100;
+  return best + (unsigned)((worst - best) * (unsigned)(100 - q) + 49) / 99;
+}
+#endif /* CATS_COMMON_YUV16_V1 */
+/* Frame rate of the first video track of a QuickTime/MP4 file: its media timescale over the first sample's duration. */
+#ifndef CATS_COMMON_MOV_FPS_V1
+#define CATS_COMMON_MOV_FPS_V1
+static inline void cats__mov_fps(const uint8_t *p, size_t n, uint32_t *num, uint32_t *den)
+{
+#define CATS__BE32(q) ((uint32_t)(q)[0] << 24 | (uint32_t)(q)[1] << 16 | (uint32_t)(q)[2] << 8 | (q)[3])
+  uint32_t scale = 0;
+  size_t at = 0, end = n;
+  while (end - at >= 8) {
+    uint64_t size = CATS__BE32(p + at);
+    const uint8_t *t = p + at + 4;
+    size_t head = 8;
+    if (size == 1 && end - at >= 16) {
+      size = (uint64_t)CATS__BE32(p + at + 8) << 32 | CATS__BE32(p + at + 12);
+      head = 16;
+    } else if (!size) size = end - at;
+    if (size < head || size > end - at) return;
+    if (!memcmp(t, "moov", 4) || !memcmp(t, "trak", 4) || !memcmp(t, "mdia", 4) || !memcmp(t, "minf", 4) || !memcmp(t, "stbl", 4)) {
+      at += head; /* containers: walk their children in place */
+      continue;
+    }
+    if (!memcmp(t, "mdhd", 4) && size >= 32) scale = CATS__BE32(p + at + (p[at + 8] ? 28 : 20));
+    if (!memcmp(t, "stts", 4) && size >= 24 && scale) {
+      uint32_t d = CATS__BE32(p + at + 20), a = scale, b = d;
+      if (!d) return;
+      while (b) {
+        uint32_t r = a % b;
+        a = b;
+        b = r;
+      }
+      *num = scale / a;
+      *den = d / a;
+      return;
+    }
+    at += (size_t)size;
+  }
+#undef CATS__BE32
+}
+#endif /* CATS_COMMON_MOV_FPS_V1 */
 #ifndef CATS_PRORES_API_V1
 #define CATS_PRORES_API_V1
 
 static inline int cats_prores_video_decode(const uint8_t *src, size_t n, cats_video *out)
 {
-  (void)src;
-  (void)n;
-  if (out) {
-    memset(out, 0, sizeof *out);
+  static const unsigned rn[9] = {0, 24000, 24, 25, 30000, 30, 50, 60000, 60}, rd[9] = {1, 1001, 1, 1, 1001, 1, 1, 1001, 1};
+  cats_prores_info info;
+  uint16_t *yuv = NULL;
+  size_t samples = 0;
+  uint32_t num = 0, den = 0;
+  int mov, rc;
+  if (!src || !out) return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  if (n < 8) return CATS_ERR_FORMAT;
+  mov = !memcmp(src + 4, "ftyp", 4) || !memcmp(src + 4, "moov", 4) || !memcmp(src + 4, "mdat", 4) || !memcmp(src + 4, "wide", 4) || !memcmp(src + 4, "free", 4);
+  if (!mov && memcmp(src + 4, "icpf", 4)) return CATS_ERR_FORMAT;
+  memset(&info, 0, sizeof info);
+  rc = mov ? cats_prores_decode_mov(src, n, 10, 8, (size_t)1 << 32, &yuv, &samples, &info)
+           : cats_prores_decode_stream(src, n, 10, 8, (size_t)1 << 32, &yuv, &samples, &info);
+  if (rc) return mov ? CATS_ERR_FORMAT : CATS_ERR_DECODE;
+  if (mov) cats__mov_fps(src, n, &num, &den);
+  if ((!num || !den) && info.frame_rate_code < 9) {
+    num = rn[info.frame_rate_code];
+    den = rd[info.frame_rate_code];
   }
-  return CATS_ERR_UNSUPPORTED;
+  rc = info.frames ? cats__video_alloc(out, info.width, info.height, info.frames, num, den) : CATS_ERR_DECODE;
+  if (!rc) {
+    size_t px = (size_t)info.width * info.height, one = samples / info.frames;
+    unsigned hs = info.chroma == 444 ? 1 : 2;
+    size_t color = px + 2 * ((size_t)info.width + hs - 1) / hs * info.height;
+    for (size_t f = 0; f < info.frames; f++)
+      cats__yuv16_to_rgba(yuv + f * one, info.width, info.height, hs, 1, 10, info.matrix, 0,
+                          info.alpha_bits && one >= color + px ? yuv + f * one + color : NULL, 8, out->rgba + f * px * 4);
+  }
+  free(yuv);
+  return rc;
 }
 
+/* QuickTime with ProRes 422 HQ (10-bit 4:2:2, BT.709); quality 100 = finest quantiser. */
 static inline int cats_prores_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
-  (void)in;
-  (void)opt;
-  (void)out;
-  (void)out_n;
-  return CATS_ERR_UNSUPPORTED;
+  static const unsigned rn[9] = {0, 24000, 24, 25, 30000, 30, 50, 60000, 60}, rd[9] = {1, 1001, 1, 1, 1001, 1, 1, 1001, 1};
+  cats_prores_options o;
+  cats_prores_ex_stats st;
+  size_t samples;
+  unsigned num, den;
+  if (!cats__video_ok(in, out, out_n)) return CATS_ERR_ARG;
+  memset(&o, 0, sizeof o);
+  cats__video_fps(in, &num, &den);
+  for (unsigned i = 1; i < 9; i++)
+    if ((uint64_t)num * rd[i] == (uint64_t)rn[i] * den) o.base.frame_rate_code = i;
+  if (!o.base.frame_rate_code) return CATS_ERR_UNSUPPORTED; /* the format only knows these rates */
+  o.base.width = in->width;
+  o.base.height = in->height;
+  o.base.chroma = 422;
+  o.base.quant_index = cats__quant(opt, 90, 1, 24);
+  o.base.slice_log2 = 3;
+  o.depth = 10;
+  o.profile = 3;
+  o.primaries = o.transfer = o.matrix = 1;
+  uint16_t *yuv = cats__video_to_yuv16(in, 2, 1, 10, 1, &samples);
+  if (!yuv) return CATS_ERR_NOMEM;
+  int rc = cats_prores_encode_mov_ex(yuv, samples, in->frames, &o, out, out_n, &st);
+  free(yuv);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 #endif /* CATS_PRORES_API_V1 */
 

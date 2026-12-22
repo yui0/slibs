@@ -92,20 +92,31 @@ enum { KIND_IMAGE, KIND_AUDIO, KIND_VIDEO };
 #define IMG(n, e) {#n, e, cats_##n##_image_decode, cats_##n##_image_encode, NULL, NULL}
 #define AUD(n, e) {#n, e, NULL, NULL, cats_##n##_audio_decode, cats_##n##_audio_encode}
 #define VID(n, e) {#n, e, NULL, NULL, NULL, NULL, cats_##n##_video_decode, cats_##n##_video_encode}
+/* codecs that live in the shared library */
+#define SHA(n, e) {#n, e, NULL, NULL, cats_shared_##n##_decode, cats_shared_##n##_encode}
+#define SHV(n, name, e) {name, e, NULL, NULL, NULL, NULL, cats_shared_##n##_decode, cats_shared_##n##_encode}
 static const Codec CODECS[] = {
   IMG(png, "png"), IMG(jpeg, "jpg,jpeg"), IMG(gif, "gif"), IMG(bmp, "bmp"),
   IMG(tga, "tga"), {"dng", "dng", cats_shared_dng_decode, cats_shared_dng_encode}, IMG(tiff, "tif,tiff"), IMG(pnm, "ppm,pnm,pgm"), IMG(qoi, "qoi"),
   {"heic", "heic,heif", cats_shared_heic_decode, cats_shared_heic_encode, NULL, NULL},
-  {"hevc", "hevc,h265", cats_shared_hevc_decode, cats_shared_hevc_encode, NULL, NULL},
-  IMG(webp, "webp"), IMG(jxl, "jxl"), IMG(dds, "dds"), IMG(jpeg2000, "jp2"),
+  {"avif", "avif", cats_shared_avif_decode, cats_shared_avif_encode, NULL, NULL},
+  {"jpegls", "jls", cats_shared_jpegls_decode, cats_shared_jpegls_encode, NULL, NULL},
+  IMG(webp, "webp"), IMG(jxl, "jxl"), IMG(dds, "dds"), {"dpx", "dpx", cats_shared_dpx_decode, cats_shared_dpx_encode, NULL, NULL}, {"exr", "exr", cats_shared_exr_decode, cats_shared_exr_encode, NULL, NULL}, {"hdr", "hdr", cats_shared_hdr_decode, cats_shared_hdr_encode, NULL, NULL}, IMG(jpeg2000, "jp2"),
   {"j2k", "j2k,j2c,jpc", cats_jpeg2000_image_decode, cats_j2k_image_encode, NULL, NULL},
   AUD(wav, "wav"), AUD(flac, "flac"), AUD(caf, "caf"), AUD(qoa, "qoa"),
   AUD(tta, "tta"), AUD(wavpack, "wv"), AUD(mpeg_audio, "mp3"), AUD(vorbis, "ogg,oga"),
   AUD(aac, "aac"), AUD(alac, "m4a"), AUD(ac3, "ac3"), AUD(eac3, "eac3,ec3"), AUD(wma, "wma"), AUD(dsd, "dsf,dff"),
+  SHA(aiff, "aiff,aif,aifc"), SHA(opus, "opus"), SHA(dts, "dts"), SHA(gsm, "gsm"), SHA(speex, "spx"), SHA(ape, "ape"), SHA(ima_adpcm, ""),
+  {"gif_anim", "", NULL, NULL, NULL, NULL, cats_gif_video_decode, cats_gif_video_encode},
+  {"apng", "apng", NULL, NULL, NULL, NULL, cats_apng_video_decode, cats_apng_video_encode},
   VID(y4m, "y4m"), VID(huffyuv, "avi"), VID(utvideo, ""), VID(vpx, "ivf"),
+  {"vp9", "webm", NULL, NULL, NULL, NULL, NULL, cats_vp9_video_encode},
   {"h264", "h264,264", NULL, NULL, NULL, NULL, cats_shared_h264_decode, cats_h264_video_encode},
   VID(qtrle, "mov"),
   {"h264_mp4", "mp4", NULL, NULL, NULL, NULL, NULL, cats_h264_mp4_video_encode},
+  SHV(hevc_video, "hevc", "hevc,h265"), SHV(hevc_mp4, "hevc_mp4", ""), SHV(av1_video, "av1", ""),
+  SHV(ffv1, "ffv1", "mkv"), SHV(theora, "theora", "ogv"), SHV(prores, "prores", ""), SHV(dnx, "dnxhd", ""), SHV(apv, "apv", "apv"),
+  SHV(mpeg1, "mpeg1", "m1v"), SHV(mpeg2, "mpeg2", "m2v"), SHV(mpeg4, "mpeg4", "m4v"), SHV(wmv, "wmv", "wmv"), SHV(flv, "flv", "flv"),
 };
 #define NCODEC ((int)(sizeof CODECS / sizeof CODECS[0]))
 
@@ -597,7 +608,8 @@ static const Codec *decode_any(const uint8_t *b, size_t n, const char *name, cat
 static void usage(void)
 {
   puts(VERSION "\nusage: cats-ffmpeg [options] -i input output\n"
-               "  -i file        input (png jpeg jp2 j2k gif bmp tga tiff pnm qoi heic hevc | wav flac caf qoa dsf dff tta wv mp3 ogg aac m4a ac3 eac3 | y4m avi h264 mp4 mov)\n"
+               "  -i file        input (png apng jpeg jls jp2 j2k jxl gif bmp tga tiff pnm qoi heic avif webp dds dpx exr hdr | wav aiff flac caf qoa dsf dff tta wv ape mp3 ogg opus spx aac m4a ac3 eac3 dts gsm |\n"
+               "                 y4m avi h264 hevc mp4 mov mkv webm ogv ivf apv)\n"
                "  -f fmt         output format (default: from extension)\n"
                "  -y             overwrite output\n"
                "  -ar hz         audio sample rate    -ac n   audio channels\n"
@@ -606,9 +618,9 @@ static void usage(void)
                "  -filters       list supported filters\n"
                "  -frames:v n    keep the first n video frames (image output needs 1)\n"
                "  -ss sec / -t sec   audio and video trim\n"
-               "  -q n | -q:v n  quality (jpeg 1-100, vorbis 0-10)\n"
-               "  -c:a codec    audio encoder (e.g. libmp3lame, aac, alac)\n"
-               "  -c:v codec    video encoder (e.g. h264, qtrle)\n"
+               "  -q n | -q:v n  quality (jpeg 1-100, jxl 1-99 lossy, vorbis 0-10)\n"
+               "  -c:a codec    audio encoder (e.g. libmp3lame, aac, alac, opus)\n"
+               "  -c:v codec    video encoder (e.g. h264, hevc, av1, prores, dnxhd, ffv1, qtrle)\n"
                "  -b:a rate     audio bitrate (128k, 128000, or 128)\n"
                "  -map 0 -c copy copy MP4 tracks without transcoding\n"
                "  -formats       list supported formats\n"
@@ -1811,14 +1823,23 @@ int main(int argc, char **argv)
         vi.fps_den = den;
       }
       if (okind == KIND_IMAGE) {
-        if (vi.frames != 1) {
+        if (vi.frames > 1 && oc->ienc == cats_gif_image_encode) {
+          oc = by_name("gif_anim");
+        } else if (vi.frames > 1 && (dc->vdec == cats_gif_video_decode || dc->vdec == cats_apng_video_decode)) {
+          vi.frames = 1; /* still from an animated image */
+        }
+        if (vi.frames != 1 && oc->ienc) {
           return die("image output needs a single frame (use -frames:v 1)", NULL);
         }
-        im.width = vi.width;
-        im.height = vi.height;
-        im.rgba = vi.rgba;
-        vi.rgba = NULL;
-        rc = oc->ienc(&im, &opt, &ob, &on);
+        if (oc->venc) {
+          rc = oc->venc(&vi, &opt, &ob, &on);
+        } else {
+          im.width = vi.width;
+          im.height = vi.height;
+          im.rgba = vi.rgba;
+          vi.rgba = NULL;
+          rc = oc->ienc(&im, &opt, &ob, &on);
+        }
       } else {
         rc = oc->venc(&vi, &opt, &ob, &on);
       }

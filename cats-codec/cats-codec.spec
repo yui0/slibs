@@ -12,7 +12,7 @@
 %bcond_with ffmpeg_replace
 # --with ffplay: also build cats-ffplay (needs SDL2 development files).
 %bcond_with ffplay
-# --without lmplayer: build lmplayer (luna-ui GUI player, GLFW/OpenGL, slibs/alsa.h audio).
+# --without lmplayer: build lmplayer (luna-ui GUI player, GLFW/OpenGL, ALSA audio).
 # luna-ui and slibs/alsa.h are vendored under third_party/.
 %bcond_without lmplayer
 %global luna_ui_dir third_party/luna-ui
@@ -491,6 +491,20 @@ install -pm0644 libs/openjph-config-version.cmake %{buildroot}%{_libdir}/cmake/o
 
 %changelog
 * Sun Dec 13 2026 Yuichiro Nakada <berry@berry-lab.net> - 20261213-b1
+- Bit-exact audio: WAV and CAF encoders keep 24/32-bit samples (they wrote 16 bits), TTA/ALAC/WavPack keep the level of in-between depths, lossy encoders use input below 16 bits.
+- HEVC and VP9 decoders about four and two times faster with identical output (vector transforms, interpolation, SAO and loop filter, 64-bit CABAC window).
+- Decoders faster again with identical output: HEVC 1.6 times, VP9 1.5 times, H.264 1.3 times (8-bit pictures are stored as bytes, reused frame buffers, SSSE3 filters chosen at run time, register-resident entropy decoding).
+- HEVC decoder: refuse reference pictures whose size or depth differs from the current picture.
+- MPEG-4 Part 2 decoder: data partitioning, interlaced B-VOPs, inverse transform identical to FFmpeg.
+- HE-AAC decoder: damaged streams could write past the envelope resolution flags.
+- HE-AAC decoder: SBR analysis phase and envelope scale follow the standard (the high band was 3 dB too quiet, the output half a sample late).
+- MPEG-4 Part 2 decoder: quarter-sample B-VOPs. H.264 decoder: colour matrix and range of the VUI.
+- Remove code that no public function reached (about 160,000 lines).
+- lmplayer: bit-perfect ALSA output at the source rate (lmaudio.h), sinc resampler and dither when conversion is needed, 24-bit or float decoding of lossy formats.
+- Headers no longer carry unused copies of other codecs (270,000 lines less). Outdated copies in cats_av1.h, cats_jxl.h, cats_theora.h, cats_wav.h and cats_bmp.h (Opus, IMA4, AV1, PNG, JPEG) now match the fixed originals, and the headers can be included in any order.
+- Faster with identical output: WavPack, DSD, QOA, ALAC and JPEG XL encoders, DSD decoder.
+- DSD: streaming decoder with exact seek, DoP output in lmplayer (D key, LMPLAYER_DOP).
+- Add cats_mdct.h (shared FFT MDCT); faster AAC, AC-3, ALAC, WavPack, JPEG XL, Vorbis, WMA, MP3, H.264 and JPEG 2000, less memory when decoding.
 - Add cats_theoradec.h (bit-exact Theora I decoder) and cats_theoraenc.h (keyframe and motion compensated encoder).
 - Add an independent libvisual-0.4 compatible library (all 633 public visual_* entry points: VisBin/VisMorph/VisInput/VisTransform/VisUI/VisParam/VisConfig/containers/video ops, dlopen plugin registry for actor/input/morph/transform, built-in cats_* plugins) replacing libvisual.
 - Replace the distribution package libtheora (libtheoradec.so.1, libtheoraenc.so.1, libtheora.so.0 and their -devel files) inside this single package.

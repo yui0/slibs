@@ -38,52 +38,17 @@
 #define CATS_CAF_SINGLE_DISTRIBUTION_V961
 #include <stddef.h>
 #include <stdint.h>
-/* entry: cats_caf.h */
-/* SPDX-License-Identifier: MPL-2.0
- * Core Audio Format (CAF) native LPCM/IMA4/G.711 reader/writer.
- * CAF is a container; included sample codecs are native and independent of
- * CoreAudio, libavcodec, libsndfile, FFmpeg. No heap allocation.
- * Define CATS_CAF_IMPLEMENTATION in exactly one translation unit.
- */
-#ifndef CATS_CAF_H
-#define CATS_CAF_H
-#ifdef CATS_CAF_IMPLEMENTATION
-# ifndef CATS_NATIVE_CAF_IMPLEMENTATION
-#  define CATS_NATIVE_CAF_IMPLEMENTATION
-# endif
-#endif
-
-/* ---- inlined from cats_native_caf.h ---- */
-/* SPDX-License-Identifier: MPL-2.0 */
-/* cats_native_caf.h - Apple Core Audio Format CAF parser and PCM/IMA4 decoder.
- * Independent C99 implementation. No dynamic allocations or file I/O.
- * Uses cats_native_ima_qt.h for the Apple 'ima4' codec.
- * Supports constant packet-size, interleaved packed lpcm or IMA4.
- * Not a generic ALAC/AAC/MP3 decoder. Variable packet sizes and packet tables
- * are not decoded; unknown chunks are safely skipped.
- */
-#ifndef CATS_NATIVE_CAF_H
-#define CATS_NATIVE_CAF_H
 #include <stddef.h>
 #include <stdint.h>
-
-/* ---- inlined from cats_native_ima_qt.h ---- */
-/* SPDX-License-Identifier: MPL-2.0 */
-/* cats_native_ima_qt.h - QuickTime IMA4 (Apple IMA ADPCM), C99 single header.
- * 34 bytes per channel per packet, 64 PCM frames per packet.
- * Stereo packet: 34 bytes left followed by 34 bytes right.
- * Header contains 9-bit signed predictor (bits 15..7) and 7-bit step index.
- * Not compatible with Microsoft WAVE IMA ADPCM block layout.
- * No allocations, I/O, or external dependencies.
- */
-#ifndef CATS_NATIVE_IMA_QT_H
-#define CATS_NATIVE_IMA_QT_H
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#ifndef CATS_NATIVE_IMA_QT_H_P1
+#define CATS_NATIVE_IMA_QT_H_P1
 #define CATS_NATIVE_IMA_QT_OK 0
 #define CATS_NATIVE_IMA_QT_INVALID (-1)
 #define CATS_NATIVE_IMA_QT_CAPACITY (-2)
@@ -96,10 +61,12 @@ typedef struct {
   unsigned step_index;
   int initialized;
 } cats_native_ima_qt_state;
+
 static inline void cats_native_ima_qt_init(cats_native_ima_qt_state *s)
 {
   if (s)memset(s, 0, sizeof *s);
 }
+
 static inline const int *cats_native_ima_qt_steps(void)
 {
   static const int v[89] = {
@@ -111,6 +78,7 @@ static inline const int *cats_native_ima_qt_steps(void)
   };
   return v;
 }
+
 /* v1413: standard saturated QuickTime IMA4 predictor, legacy API retained. */
 static inline int16_t cats_native_ima_qt_nibble(cats_native_ima_qt_state *s, unsigned code)
 {
@@ -133,6 +101,7 @@ static inline int16_t cats_native_ima_qt_nibble(cats_native_ima_qt_state *s, uns
   }
   return (int16_t)(uint16_t)s->predictor;
 }
+
 /* Decode one complete 34*channels packet. pcm_capacity counts int16 elements.
  * Decoder state must be preserved between packets; it is not changed on error.
  * No output is modified when the function returns an error. */
@@ -170,6 +139,7 @@ static inline int cats_native_ima_qt_decode(const uint8_t *src, size_t bytes, un
   memcpy(state, tmp, channels * sizeof tmp[0]);
   return CATS_NATIVE_IMA_QT_OK;
 }
+
 /* Encode 64 interleaved frames. A locally greedy 16-way search selects the
  * nibble with smallest reconstructed error; state persists between packets.
  * Output is a valid QuickTime IMA4 packet, not necessarily byte-identical
@@ -231,30 +201,19 @@ static inline int cats_native_ima_qt_encode(const int16_t *pcm, size_t frames, u
   memcpy(state, tmp, channels * sizeof tmp[0]);
   return CATS_NATIVE_IMA_QT_OK;
 }
+#endif /* CATS_NATIVE_IMA_QT_H_P1 */
+
 #ifdef __cplusplus
 }
 #endif
-#endif
-
-
-/* ---- end cats_native_ima_qt.h ---- */
-
-
-/* ---- inlined from cats_native_g711.h ---- */
-/* SPDX-License-Identifier: MPL-2.0 */
-/* cats_native_g711.h - ITU-T G.711 A-law and mu-law, C99 header only.
- * No heap allocation, no external libraries, no tables copied from other decoders.
- * The input/output are 8-bit companded samples and signed 16-bit PCM.
- * Encoder follows conventional 13-bit/14-bit companding, not bit-exact to
- * every vendor's zero/endpoint tie-breaking encoder.
- */
-#ifndef CATS_NATIVE_G711_H
-#define CATS_NATIVE_G711_H
 #include <stdint.h>
 #include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#ifndef CATS_NATIVE_G711_H_P1
+#define CATS_NATIVE_G711_H_P1
 static inline int16_t cats_native_g711_ulaw_decode(uint8_t u)
 {
   unsigned t;
@@ -264,6 +223,7 @@ static inline int16_t cats_native_g711_ulaw_decode(uint8_t u)
   sample = (int)t - 0x84;
   return (int16_t)((u & 0x80u) ? -sample : sample);
 }
+
 static inline int16_t cats_native_g711_alaw_decode(uint8_t a)
 {
   unsigned e, m, t;
@@ -279,6 +239,11 @@ static inline int16_t cats_native_g711_alaw_decode(uint8_t a)
   v = (int)t;
   return (int16_t)((a & 0x80u) ? v : -v);
 }
+#endif /* CATS_NATIVE_G711_H_P1 */
+
+#ifndef CATS_NATIVE_G711_H_P2
+#define CATS_NATIVE_G711_H_P2
+
 static inline uint8_t cats_native_g711_ulaw_encode(int16_t pcm)
 {
   int v = pcm, mask, seg = 0;
@@ -293,6 +258,7 @@ static inline uint8_t cats_native_g711_ulaw_encode(int16_t pcm)
   uv = ((unsigned)seg << 4)|((unsigned)v>>(seg + 3) & 15u);
   return (uint8_t)(uv ^ (unsigned)mask);
 }
+
 static inline uint8_t cats_native_g711_alaw_encode(int16_t pcm)
 {
   int v = pcm, seg = 0, mask;
@@ -310,47 +276,46 @@ static inline uint8_t cats_native_g711_alaw_encode(int16_t pcm)
   }
   return (uint8_t)(av ^ (unsigned)mask);
 }
-static inline int cats_native_g711_decode(const uint8_t *src, size_t n, int16_t *dst, int alaw)
-{
-  size_t i;
-  if (!src || !dst)return -1;
-  for (i = 0; i < n; i++)dst[i] = alaw ? cats_native_g711_alaw_decode(src[i]) : cats_native_g711_ulaw_decode(src[i]);
-  return 0;
-}
-static inline int cats_native_g711_encode(const int16_t *src, size_t n, uint8_t *dst, int alaw)
-{
-  size_t i;
-  if (!src || !dst)return -1;
-  for (i = 0; i < n; i++)dst[i] = alaw ? cats_native_g711_alaw_encode(src[i]) : cats_native_g711_ulaw_encode(src[i]);
-  return 0;
-}
+#endif /* CATS_NATIVE_G711_H_P2 */
+
 #ifdef __cplusplus
 }
 #endif
-#endif
-
 
 /* ---- end cats_native_g711.h ---- */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#ifndef CATS_NATIVE_CAF_H_P1
+#define CATS_NATIVE_CAF_H_P1
 #define CATS_NATIVE_CAF_OK 0
 #define CATS_NATIVE_CAF_INVALID (-1)
 #define CATS_NATIVE_CAF_TRUNCATED (-2)
 #define CATS_NATIVE_CAF_UNSUPPORTED (-3)
 #define CATS_NATIVE_CAF_CAPACITY (-4)
+#endif /* CATS_NATIVE_CAF_H_P1 */
+
+#ifndef CATS_NATIVE_CAF_H_P2
+#define CATS_NATIVE_CAF_H_P2
 #define CATS_NATIVE_CAF_FORMAT_LPCM 1u
 #define CATS_NATIVE_CAF_FORMAT_IMA4 2u
 #define CATS_NATIVE_CAF_FORMAT_ULAW 3u
 #define CATS_NATIVE_CAF_FORMAT_ALAW 4u
+#endif /* CATS_NATIVE_CAF_H_P2 */
+
+#ifndef CATS_NATIVE_CAF_H_P3
+#define CATS_NATIVE_CAF_H_P3
 typedef struct {
   unsigned sample_rate, channels, bits, format, format_flags;
   unsigned bytes_per_packet, frames_per_packet;
   const uint8_t *audio;
   size_t audio_bytes;
 } cats_native_caf_info;
+
 static inline int cats_native_caf_open(const uint8_t *file, size_t bytes, cats_native_caf_info *out);
+
 /* Decode all lpcm/ima4 samples as interleaved signed 16-bit PCM.
  * *frames=0 on error, pcm_capacity in int16 elements.
  * Supported LPCM: interleaved integer 8/16/24/32 bit (signed, or unsigned 8),
@@ -358,40 +323,49 @@ static inline int cats_native_caf_open(const uint8_t *file, size_t bytes, cats_n
  * IMA4 packet is 34 bytes/channel and 64 frames/channel.
  */
 static inline int cats_native_caf_decode_s16(const cats_native_caf_info *in, int16_t *pcm, size_t pcm_capacity, size_t *frames);
+
 /* Pack interleaved s16 PCM into CAF LPCM, or lossy IMA4 into CAF.
  * IMA4 requires frames multiple of 64. Both are constant-packet streams.
  * Output capacity is measured in bytes; *written=0 on failure. */
 static inline int cats_native_caf_encode_s16(const int16_t *pcm, size_t frames, unsigned channels, unsigned rate,
     uint8_t *dst, size_t capacity, size_t *written);
+
 static inline int cats_native_caf_encode_g711(const int16_t *pcm, size_t frames, unsigned channels, unsigned rate,
     unsigned format, uint8_t *dst, size_t capacity, size_t *written);
+
 static inline int cats_native_caf_encode_ima4(const int16_t *pcm, size_t frames, unsigned channels, unsigned rate,
     uint8_t *dst, size_t capacity, size_t *written);
+#endif /* CATS_NATIVE_CAF_H_P3 */
+
 #ifdef __cplusplus
 }
 #endif
-#endif
 #ifdef CATS_NATIVE_CAF_IMPLEMENTATION
-#ifndef CATS_NATIVE_CAF_IMPLEMENTED
-#define CATS_NATIVE_CAF_IMPLEMENTED
 #include <string.h>
 #include <math.h>
+
+#ifndef CATS_NATIVE_CAF_IMPLEMENTED_P1
+#define CATS_NATIVE_CAF_IMPLEMENTED_P1
 static uint32_t cats_native_caf__be32(const uint8_t *p)
 {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
+
 static uint64_t cats_native_caf__be64(const uint8_t *p)
 {
   return ((uint64_t)cats_native_caf__be32(p) << 32) | cats_native_caf__be32(p + 4);
 }
+
 static uint32_t cats_native_caf__u32(const uint8_t *p, int le)
 {
   return le ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)) : cats_native_caf__be32(p);
 }
+
 static uint64_t cats_native_caf__u64(const uint8_t *p, int le)
 {
   return le ? ((uint64_t)cats_native_caf__u32(p, 1) | ((uint64_t)cats_native_caf__u32(p + 4, 1) << 32)) : cats_native_caf__be64(p);
 }
+
 static int16_t cats_native_caf__clip(double x)
 {
   if (!(x == x))return 0;
@@ -399,6 +373,7 @@ static int16_t cats_native_caf__clip(double x)
   if (x <= -32768.0)return -32768;
   return (int16_t)(x < 0 ? x - 0.5 : x + 0.5);
 }
+
 static void cats_native_caf__wr32(uint8_t *p, uint32_t n)
 {
   p[0] = (uint8_t)(n >> 24);
@@ -406,11 +381,13 @@ static void cats_native_caf__wr32(uint8_t *p, uint32_t n)
   p[2] = (uint8_t)(n >> 8);
   p[3] = (uint8_t)n;
 }
+
 static void cats_native_caf__wr64(uint8_t *p, uint64_t n)
 {
   cats_native_caf__wr32(p, (uint32_t)(n >> 32));
   cats_native_caf__wr32(p + 4, (uint32_t)n);
 }
+
 static int cats_native_caf__header(uint8_t *dst, size_t capacity, size_t audio_bytes, unsigned channels,
                                    unsigned rate, unsigned format, unsigned bpp, unsigned bytes_per_packet, unsigned frames_per_packet)
 {
@@ -436,6 +413,7 @@ static int cats_native_caf__header(uint8_t *dst, size_t capacity, size_t audio_b
   cats_native_caf__wr64(dst + 56, 4u+(uint64_t)audio_bytes);
   return 0;
 }
+
 static inline int cats_native_caf_encode_s16(const int16_t *pcm, size_t frames, unsigned channels, unsigned rate,
     uint8_t *dst, size_t cap, size_t *written)
 {
@@ -453,8 +431,10 @@ static inline int cats_native_caf_encode_s16(const int16_t *pcm, size_t frames, 
   *written = 68 + bytes;
   return 0;
 }
+
 static inline int cats_native_caf_encode_g711(const int16_t *pcm, size_t frames, unsigned channels, unsigned rate,
     unsigned format, uint8_t *dst, size_t capacity, size_t *written);
+
 static inline int cats_native_caf_encode_ima4(const int16_t *pcm, size_t frames, unsigned channels, unsigned rate,
     uint8_t *dst, size_t cap, size_t *written)
 {
@@ -473,6 +453,7 @@ static inline int cats_native_caf_encode_ima4(const int16_t *pcm, size_t frames,
   *written = 68 + bytes;
   return 0;
 }
+
 static inline int cats_native_caf_encode_g711(const int16_t *pcm, size_t frames, unsigned channels, unsigned rate,
     unsigned format, uint8_t *dst, size_t capacity, size_t *written)
 {
@@ -490,6 +471,7 @@ static inline int cats_native_caf_encode_g711(const int16_t *pcm, size_t frames,
   *written = 68u+n;
   return CATS_NATIVE_CAF_OK;
 }
+
 static inline int cats_native_caf_open(const uint8_t *file, size_t bytes, cats_native_caf_info *out)
 {
   size_t at = 8;
@@ -551,6 +533,7 @@ static inline int cats_native_caf_open(const uint8_t *file, size_t bytes, cats_n
   if (!seen_desc || !seen_data)return CATS_NATIVE_CAF_INVALID;
   return out->audio_bytes % out->bytes_per_packet ? CATS_NATIVE_CAF_TRUNCATED : CATS_NATIVE_CAF_OK;
 }
+
 static inline int cats_native_caf_decode_s16(const cats_native_caf_info *in, int16_t *pcm, size_t cap, size_t *frames)
 {
   size_t n, i;
@@ -615,23 +598,36 @@ static inline int cats_native_caf_decode_s16(const cats_native_caf_info *in, int
   *frames = n;
   return 0;
 }
+#endif /* CATS_NATIVE_CAF_IMPLEMENTED_P1 */
 #endif
-#endif
-
 
 /* ---- end cats_native_caf.h ---- */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#ifndef CATS_CAF_H_P1
+#define CATS_CAF_H_P1
 typedef cats_native_caf_info cats_caf_info;
+#endif /* CATS_CAF_H_P1 */
+
+#ifndef CATS_CAF_H_P2
+#define CATS_CAF_H_P2
+
 enum { CATS_CAF_LPCM = CATS_NATIVE_CAF_FORMAT_LPCM, CATS_CAF_IMA4 = CATS_NATIVE_CAF_FORMAT_IMA4,
        CATS_CAF_ULAW = CATS_NATIVE_CAF_FORMAT_ULAW, CATS_CAF_ALAW = CATS_NATIVE_CAF_FORMAT_ALAW
      };
+#endif /* CATS_CAF_H_P2 */
+
+#ifndef CATS_CAF_H_P3
+#define CATS_CAF_H_P3
+
 static inline int cats_caf_probe(const uint8_t *file, size_t len, cats_caf_info *info)
 {
   return cats_native_caf_open(file, len, info);
 }
+
 /* Decode one entire CAF file to interleaved s16. cap in int16 elements. */
 static inline int cats_caf_decode(const uint8_t *file, size_t len, int16_t *pcm,
                                   size_t cap, size_t *frames, cats_caf_info *info)
@@ -646,17 +642,20 @@ static inline int cats_caf_decode(const uint8_t *file, size_t len, int16_t *pcm,
   if (!err && info) * info = tmp;
   return err;
 }
+
 /* Encode lossless 16-bit PCM to a complete CAF. */
 static inline int cats_caf_encode(const int16_t *pcm, size_t frames, unsigned channels,
                                   unsigned rate, uint8_t *dst, size_t cap, size_t *written)
 {
   return cats_native_caf_encode_s16(pcm, frames, channels, rate, dst, cap, written);
 }
+
 static inline int cats_caf_encode_ima4(const int16_t *pcm, size_t frames,
                                        unsigned channels, unsigned rate, uint8_t *dst, size_t cap, size_t *written)
 {
   return cats_native_caf_encode_ima4(pcm, frames, channels, rate, dst, cap, written);
 }
+
 static inline int cats_caf_encode_g711(const int16_t *pcm, size_t frames,
                                        unsigned channels, unsigned rate, unsigned alaw,
                                        uint8_t *dst, size_t cap, size_t *written)
@@ -665,11 +664,11 @@ static inline int cats_caf_encode_g711(const int16_t *pcm, size_t frames,
                                      alaw ? CATS_NATIVE_CAF_FORMAT_ALAW : CATS_NATIVE_CAF_FORMAT_ULAW,
                                      dst, cap, written);
 }
+#endif /* CATS_CAF_H_P3 */
+
 #ifdef __cplusplus
 }
 #endif
-#endif
-
 
 /* v1755: precision PCM CAF writer/reader. SPDX-License-Identifier: MPL-2.0.
  * Raw API: interleaved little-endian, ceil(bits/8) bytes per sample,
@@ -1202,7 +1201,7 @@ static inline int cats_caf__decode_all(const uint8_t *src, size_t n, cats_audio 
     return cats_caf__audio_lpcm(v.data, (size_t)v.frames, v.config.channels, (unsigned)v.config.rate,
         v.config.bits, v.config.storage_bytes, !v.config.big_endian, v.config.is_float, out);
   }
-  if (ci.format == CATS_CAF_LPCM && ci.bits > 8)
+  if (ci.format == CATS_CAF_LPCM)
     return cats_caf__audio_lpcm(ci.audio, ci.audio_bytes / ci.bytes_per_packet, ci.channels,
         ci.sample_rate, ci.bits, ci.bits / 8, ci.format_flags & 2u, ci.format_flags & 1u, out);
   cap = (ci.audio_bytes / (ci.bytes_per_packet ? ci.bytes_per_packet : 1) + 1) *
@@ -1256,31 +1255,80 @@ static inline int cats_caf_audio_decode(const uint8_t *src, size_t n, cats_audio
   return CATS_OK;
 }
 
+/* ---- bit-exact widening shared by the lossless encoders (identical in each header; defined once) ---- */
+#ifndef CATS_COMMON_FIT_V1
+#define CATS_COMMON_FIT_V1
+/* PCM left-justified to a container of `bits` >= a->bits. Returns a->pcm itself when nothing has to move,
+ * else a malloc'd copy to free with cats__audio_unfit(). NULL: out of memory or a->bits > bits. */
+static inline const int32_t *cats__audio_fit(const cats_audio *a, unsigned bits)
+{
+  size_t i, n = a->frames * a->channels;
+  int32_t *o;
+  if (a->bits == bits) {
+    return a->pcm;
+  }
+  if (!a->bits || a->bits > bits) {
+    return NULL;
+  }
+  o = (int32_t *)malloc(n * sizeof *o + 4);
+  if (o) {
+    for (i = 0; i < n; i++) {
+      o[i] = (int32_t)((uint32_t)a->pcm[i] << (bits - a->bits));
+    }
+  }
+  return o;
+}
+static inline void cats__audio_unfit(const cats_audio *a, const int32_t *pcm)
+{
+  if (pcm != a->pcm) {
+    free((void *)pcm);
+  }
+}
+#endif /* CATS_COMMON_FIT_V1 */
+/* Bit exact: big-endian LPCM, 1..8 / 9..16 / 17..24 / 25..32 significant bits left-justified in 8 / 16 / 24 / 32. */
 static inline int cats_caf_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
-  int16_t *s16;
-  uint8_t *dst;
-  size_t cap, wr = 0;
+  cats_caf_pcm_config_v1755 c;
+  const int32_t *pcm;
+  uint8_t *dst, *p;
+  size_t samples, i, head = 0;
+  unsigned width, k;
   (void)opt;
-  if (!in || !in->pcm || !out || !out_n || !in->channels) {
+  if (!in || !in->pcm || !out || !out_n || !in->channels || in->bits > 32) {
     return CATS_ERR_ARG;
   }
-  s16 = cats__audio_s16(in);
-  cap = in->frames * in->channels * 2 + 4096;
-  dst = (uint8_t *)malloc(cap);
-  if (!s16 || !dst) {
-    free(s16);
+  width = in->bits ? (in->bits + 7) / 8 : 2;
+  if (!in->sample_rate || in->channels > 32 || in->frames > (SIZE_MAX - 128) / width / in->channels) {
+    return CATS_ERR_ENCODE;
+  }
+  samples = in->frames * in->channels;
+  memset(&c, 0, sizeof c);
+  c.rate = in->sample_rate;
+  c.channels = in->channels;
+  c.bits = width * 8;
+  c.big_endian = 1;
+  pcm = in->bits ? cats__audio_fit(in, width * 8) : in->pcm;
+  dst = (uint8_t *)malloc(samples * width + 128);
+  if (!pcm || !dst) {
+    cats__audio_unfit(in, pcm);
     free(dst);
     return CATS_ERR_NOMEM;
   }
-  if (cats_caf_encode(s16, in->frames, in->channels, in->sample_rate, dst, cap, &wr)) {
-    free(s16);
+  if (cats_caf_pcm_header_v1755(&c, in->frames, dst, 128, &head)) {
+    cats__audio_unfit(in, pcm);
     free(dst);
     return CATS_ERR_ENCODE;
   }
-  free(s16);
+  p = dst + head;
+  for (i = 0; i < samples; i++, p += width) {
+    uint32_t v = (uint32_t)pcm[i];
+    for (k = width; k--; v >>= 8) {
+      p[k] = (uint8_t)v;
+    }
+  }
+  cats__audio_unfit(in, pcm);
   *out = dst;
-  *out_n = wr;
+  *out_n = (size_t)(p - dst);
   return CATS_OK;
 }
 #endif /* CATS_CAF_API_V1 */

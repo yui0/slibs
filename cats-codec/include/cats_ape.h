@@ -872,6 +872,15 @@ static inline int cats_ape_audio_decode(const uint8_t *src, size_t n, cats_audio
 	out->bits = bits;
 	return CATS_OK;
 }
+/* There is no encoder: use FLAC, WavPack or TTA. */
+static inline int cats_ape_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+	(void)in;
+	(void)opt;
+	(void)out;
+	(void)out_n;
+	return CATS_ERR_UNSUPPORTED;
+}
 
 /* Streaming: APE frames are independent, so one frame (<= blocks_per_frame) is decoded on demand.
  *   cats_ape_stream *s = cats_ape_stream_open(data, n, &info);   // borrows data; info.frames/channels/sample_rate/bits

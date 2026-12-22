@@ -31,6 +31,7 @@
 #ifndef CATS_VISUAL_H
 #define CATS_VISUAL_H
 #include <stdint.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -445,7 +446,7 @@ static inline const cats_visual_actor *cats_visual_actor_find(const char *name)
     if (!strcmp(name, cats_visual_actors[i].name)) return &cats_visual_actors[i];
   return NULL;
 }
-static inline const char *cats_visual_actor_name(unsigned i) { return i < 4 ? cats_visual_actors[i].name : NULL; }
+
 
 /* Render a whole cats_audio into a YUV4MPEG2 (4:4:4, full-range BT.601) stream. */
 static inline int cats_visual_render_y4m(const cats_audio *au, const char *actor, int w, int h, int fps, uint8_t **out, size_t *out_n)

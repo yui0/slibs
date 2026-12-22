@@ -805,11 +805,5 @@ static void cats_msmp4_rgba(const cats_msmp4 *d, uint8_t *rgba)
   }
 }
 
-/* planar output of the last picture (no copy): plane 0..2, stride in bytes */
-static inline const uint8_t *cats_msmp4_plane(const cats_msmp4 *d, int c, unsigned *stride)
-{
-  if (stride) *stride = c ? d->cs : d->ys;
-  return d->pl[1][c];
-}
 
 #endif

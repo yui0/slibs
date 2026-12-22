@@ -90,7 +90,7 @@ static inline unsigned cats_thbr_bit(cats_thbr *b)
 static inline int cats_thbr_eof(const cats_thbr *b) { return b->pos > b->n * 8 + 64; }
 
 static inline void cats_thdec_info_init(cats_thdec_info *i) { memset(i, 0, sizeof *i); }
-static inline void cats_thdec_info_clear(cats_thdec_info *i) { memset(i, 0, sizeof *i); }
+
 static inline void cats_thdec_comment_init(cats_thdec_comment *c) { memset(c, 0, sizeof *c); }
 static inline void cats_thdec_comment_clear(cats_thdec_comment *c)
 {

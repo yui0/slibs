@@ -270,14 +270,15 @@ static inline int cats_hdr_decode(const uint8_t *b, size_t size, size_t max_pixe
   *h = height;
   return 0;
 }
-#ifndef CATS_NATIVE_RFC1950_CORE_V1744
-#define CATS_NATIVE_RFC1950_CORE_V1744
+#ifndef CATS_NATIVE_RFC1950_CORE_V1744_P1
+#define CATS_NATIVE_RFC1950_CORE_V1744_P1
 /* Embedded native RFC1950/1951 core from cats_png.h (same project, MPL-2.0).
  * Kept here for standalone HDR header; no runtime zlib or PNG header needed. */
 static inline uint32_t cats_exr_z__u32(const uint8_t*p)
 {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
+
 static inline void cats_exr_z__put32(uint8_t*p, uint32_t x)
 {
   p[0] = (uint8_t)(x >> 24);
@@ -285,10 +286,12 @@ static inline void cats_exr_z__put32(uint8_t*p, uint32_t x)
   p[2] = (uint8_t)(x >> 8);
   p[3] = (uint8_t)x;
 }
+
 typedef struct cats_exr_z__bit {
   const uint8_t*p;
   size_t bytes, bit;
 } cats_exr_z__bit;
+
 static inline int cats_exr_z__get(cats_exr_z__bit*b, unsigned n, uint32_t*out)
 {
   uint32_t v = 0;
@@ -299,20 +302,24 @@ static inline int cats_exr_z__get(cats_exr_z__bit*b, unsigned n, uint32_t*out)
   *out = v;
   return 1;
 }
+
 typedef struct cats_exr_z__node {
   int16_t child[2], symbol;
 } cats_exr_z__node;
+
 typedef struct cats_exr_z__huff {
   cats_exr_z__node node[576];
   uint16_t fast[512];
   unsigned used;
 } cats_exr_z__huff;
+
 static inline void cats_exr_z__hinit(cats_exr_z__huff*h)
 {
   h->used = 1;
   h->node[0].child[0] = h->node[0].child[1] = h->node[0].symbol = -1;
   memset(h->fast, 0, sizeof(h->fast));
 }
+
 static inline int cats_exr_z__hbuild(cats_exr_z__huff*h, const uint8_t*lens, unsigned count)
 {
   unsigned sizes[16] = {0}, next[16] = {0}, i, k, c, max = 0;
@@ -360,6 +367,7 @@ static inline int cats_exr_z__hbuild(cats_exr_z__huff*h, const uint8_t*lens, uns
     }
   return 1;
 }
+
 static inline int cats_exr_z__hread(cats_exr_z__bit*b, const cats_exr_z__huff*h, unsigned *v)
 {
   unsigned i;
@@ -387,6 +395,7 @@ static inline int cats_exr_z__hread(cats_exr_z__bit*b, const cats_exr_z__huff*h,
   }
   return 0;
 }
+
 static inline uint32_t cats_exr_z__adler(const uint8_t*p, size_t n)
 {
   uint32_t s1 = 1, s2 = 0;
@@ -403,6 +412,7 @@ static inline uint32_t cats_exr_z__adler(const uint8_t*p, size_t n)
   s2 %= 65521u;
   return s2 << 16 | s1;
 }
+
 static inline int cats_exr_z__inflate(const uint8_t*src, size_t sn, uint8_t*dst, size_t cap)
 {
   static const uint8_t order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
@@ -521,12 +531,14 @@ static inline int cats_exr_z__inflate(const uint8_t*src, size_t sn, uint8_t*dst,
   if (((b.bit + 7u) / 8u) != b.bytes)return (-1);
   return 0;
 }
+
 typedef struct cats_exr_z__bw {
   uint8_t *p;
   size_t n, cap;
   uint64_t bits;
   unsigned pending;
 } cats_exr_z__bw;
+
 static inline int cats_exr_z__bw_write(cats_exr_z__bw*w, unsigned value, unsigned count)
 {
   if (count > 16 || w->pending > 48)return 0;
@@ -540,6 +552,7 @@ static inline int cats_exr_z__bw_write(cats_exr_z__bw*w, unsigned value, unsigne
   }
   return 1;
 }
+
 static inline unsigned cats_exr_z__reverse(unsigned c, unsigned len)
 {
   unsigned r = 0, i;
@@ -549,6 +562,7 @@ static inline unsigned cats_exr_z__reverse(unsigned c, unsigned len)
   }
   return r;
 }
+
 static inline int cats_exr_z__lit(cats_exr_z__bw*w, unsigned s)
 {
   unsigned code, n;
@@ -567,6 +581,7 @@ static inline int cats_exr_z__lit(cats_exr_z__bw*w, unsigned s)
   } else return 0;
   return cats_exr_z__bw_write(w, cats_exr_z__reverse(code, n), n);
 }
+
 static inline int cats_exr_z__match(cats_exr_z__bw*w, unsigned length, unsigned distance)
 {
   static const uint16_t lb[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
@@ -582,10 +597,12 @@ static inline int cats_exr_z__match(cats_exr_z__bw*w, unsigned length, unsigned 
          cats_exr_z__bw_write(w, cats_exr_z__reverse(d, 5u), 5u) &&
          cats_exr_z__bw_write(w, distance - db[d], de[d]);
 }
+
 static inline unsigned cats_exr_z__hash3(const uint8_t*p)
 {
   return ((unsigned)p[0] * 251u+(unsigned)p[1] * 139u+(unsigned)p[2] * 317u) & 32767u;
 }
+
 static inline int cats_exr_z__deflate_fixed(const uint8_t*raw, size_t n, uint8_t*out, size_t cap,
     int32_t *last, size_t hash_count, size_t *used)
 {
@@ -651,8 +668,7 @@ static inline int cats_exr_z__deflate_fixed(const uint8_t*raw, size_t n, uint8_t
   *used = w.n;
   return 1;
 }
-
-#endif /* CATS_NATIVE_RFC1950_CORE_V1744 */
+#endif /* CATS_NATIVE_RFC1950_CORE_V1744_P1 */
 
 /* v1710: lossless DPX and OpenEXR raster formats. All RAW samples are
  * interleaved top-left, little endian. No color/transfer conversion.
@@ -2025,146 +2041,7 @@ static inline int cats_exr__cstring1710(const uint8_t *b, size_t n, size_t *p, c
   *p = (size_t)(end - b) +1;
   return 0;
 }
-static inline int cats_exr_decode_v1710(const uint8_t *b, size_t n, size_t max_pixels, cats_exr_config_v1710 *info, uint8_t **out, size_t *on)
-{
-  if (!b || n < 9 || !info || !out || !on || cats_raster__get32(b, 1) != 20000630)return -1;
-  uint32_t version = cats_raster__get32(b + 4, 1);
-  if (version != 2 && version != 0x402)return -3;
-  cats_exr_config_v1710 c = {0, 0, 0, 0, 0};
-  unsigned seen = 0, mask = 0, order = 0, idx[4] = {0}, linear[4] = {0};
-  int64_t miny = 0;
-  size_t pos = 8;
-  const char *name,*type;
-  for (;;) {
-    if (cats_exr__cstring1710(b, n, &pos, &name))return -1;
-    if (!*name)break;
-    if (cats_exr__cstring1710(b, n, &pos, &type) || n - pos < 4)return -1;
-    uint32_t len = cats_raster__get32(b + pos, 1);
-    pos += 4;
-    if (len > n - pos || pos + len > 1048576u)return -1;
-    const uint8_t *a = b + pos;
-    pos += len;
-    unsigned flag = 0;
-    if (!strcmp(name, "channels")) {
-      flag = 1;
-      if (strcmp(type, "chlist"))return -1;
-      size_t p = 0;
-      const char *ch;
-      for (;;) {
-        if (cats_exr__cstring1710(a, len, &p, &ch))return -1;
-        if (!*ch)break;
-        if (c.channels == 4 || len - p < 16 || ch[1])return -3;
-        unsigned ci = *ch == 'R' ? 0u : *ch == 'G' ? 1u : *ch == 'B' ? 2u : *ch == 'A' ? 3u : *ch == 'Y' ? 4u : 5u;
-        uint32_t pt = cats_raster__get32(a + p, 1);
-        if (ci > 4 || (mask & (1u << ci)) || pt > 2 || (c.channels && pt != c.pixel_type) || cats_raster__get32(a + p + 8, 1) != 1 || cats_raster__get32(a + p + 12, 1) != 1)return -3;
-        if (a[p + 4] > 1)return -3;
-        linear[c.channels] = a[p + 4];
-        mask |= 1u << ci;
-        idx[c.channels++] = ci == 4 ? 0 : ci;
-        c.pixel_type = pt;
-        p += 16;
-      }
-      if (p != len || !(mask == 16u || mask == 7u || mask == 15u))return -3;
-    } else if (!strcmp(name, "compression")) {
-      flag = 2;
-      if (strcmp(type, "compression") || len != 1)return -1;
-      c.compression = a[0];
-      if (c.compression > 7)return -3;
-    } else if (!strcmp(name, "dataWindow")) {
-      flag = 4;
-      if (strcmp(type, "box2i") || len != 16)return -1;
-      int64_t minx = cats_raster__signed32(cats_raster__get32(a, 1));
-      miny = cats_raster__signed32(cats_raster__get32(a + 4, 1));
-      int64_t w = cats_raster__signed32(cats_raster__get32(a + 8, 1)) - minx + 1, h = cats_raster__signed32(cats_raster__get32(a + 12, 1)) - miny + 1;
-      if (w < 1 || h < 1||w>65536 || h > 65536)return -1;
-      c.width = (unsigned)w;
-      c.height = (unsigned)h;
-    } else if (!strcmp(name, "lineOrder")) {
-      flag = 8;
-      if (strcmp(type, "lineOrder") || len != 1 || a[0] > 1)return -3;
-      order = a[0];
-    } else if (!strcmp(name, "displayWindow")) {
-      flag = 16;
-      if (strcmp(type, "box2i") || len != 16)return -1;
-    } else if (!strcmp(name, "pixelAspectRatio")) {
-      flag = 32;
-      if (strcmp(type, "float") || len != 4)return -1;
-    } else if (!strcmp(name, "screenWindowCenter")) {
-      flag = 64;
-      if (strcmp(type, "v2f") || len != 8)return -1;
-    } else if (!strcmp(name, "screenWindowWidth")) {
-      flag = 128;
-      if (strcmp(type, "float") || len != 4)return -1;
-    }
-    if (flag & seen)return -1;
-    seen |= flag;
-  }
-  size_t need = cats_exr_input_bytes_v1710(&c);
-  if (seen != 255 || !need || (max_pixels && (size_t)c.width * c.height > max_pixels))return -1;
-  unsigned lines = cats_exr__lines1714(c.compression), blocks = (c.height + lines - 1) / lines, step = c.pixel_type == 1 ? 2u : 4u;
-  unsigned types[4] = {c.pixel_type, c.pixel_type, c.pixel_type, c.pixel_type};
-  size_t row = (size_t)c.width * c.channels * step, block = row * (c.height < lines ? c.height : lines), table = pos;
-  if ((size_t)blocks * 8 > n - pos)return -1;
-  pos += (size_t)blocks * 8;
-  size_t edge = order ? n : pos;
-  /* Validate all chunk framing before allocating pixels. */
-  for (unsigned k = 0; k < blocks; k++) {
-    uint64_t off = cats_raster__get64(b + table + 8u * k);
-    unsigned y = k * lines, nlines = c.height - y < lines ? c.height - y : lines;
-    size_t bytes = row * nlines;
-    if (off < pos || off > n || n - (size_t)off < 8 || cats_raster__signed32(cats_raster__get32(b + (size_t)off, 1)) != miny + y)return -1;
-    uint32_t z = cats_raster__get32(b + (size_t)off + 4, 1);
-    size_t end = (size_t)off + 8;
-    if (!z || z > bytes || z > n - end || (!c.compression && z != bytes))return -1;
-    end += z;
-    if (order ? end > edge : off < edge)return -1;
-    edge = order ? (size_t)off : end;
-  }
-  uint8_t *p = (uint8_t*)malloc(need),*plain = (uint8_t*)malloc(block),*pred = (uint8_t*)malloc(block);
-  if (!p || !plain || !pred) {
-    free(p);
-    free(plain);
-    free(pred);
-    return -2;
-  }
-  for (unsigned k = 0; k < blocks; k++) {
-    size_t off = (size_t)cats_raster__get64(b + table + 8u * k);
-    unsigned y = k * lines, nlines = c.height - y < lines ? c.height - y : lines;
-    size_t bytes = row * nlines, z = cats_raster__get32(b + off + 4, 1);
-    const uint8_t *src = b + off + 8;
-    if (z < bytes) {
-      int bad = 0;
-      if (c.compression >= 6)bad = cats_exr__b44_dec1715(src, z, c.width, nlines, c.channels, types, linear, plain);
-      else if (c.compression == 4)bad = cats_exr__piz_dec1714(src, z, c.width, nlines, c.channels, types, plain);
-      else {
-        size_t pn = c.compression == 5 && c.pixel_type == 2 ? bytes / 4 * 3 : bytes;
-        bad = c.compression == 1 ? cats_exr__unrle1710(src, z, pred, pn) : cats_exr_z__inflate(src, z, pred, pn);
-        if (!bad) {
-          if (c.compression == 5)cats_exr__pxr_unpack1714(pred, plain, c.width, nlines, c.channels, types);
-          else cats_exr__unpredict1710(pred, plain, bytes);
-        }
-      }
-      if (bad) {
-        free(p);
-        free(plain);
-        free(pred);
-        return -1;
-      }
-      src = plain;
-    }
-    size_t at = 0;
-    for (unsigned j = 0; j < nlines; j++)for (unsigned ch = 0; ch < c.channels; ch++)for (unsigned x = 0; x < c.width; x++) {
-          memcpy(p + ((size_t)(y + j)*c.width * c.channels + (size_t)x * c.channels + idx[ch])*step, src + at, step);
-          at += step;
-        }
-  }
-  free(plain);
-  free(pred);
-  *info = c;
-  *out = p;
-  *on = need;
-  return 0;
-}
+
 
 /* General single-part, flat, unit-sampling, one-level scanline/tiled EXR.
  * Packed RAW pixels contain channels in lexicographic name order, each LE.
@@ -2296,215 +2173,8 @@ static inline int cats_exr__plan1748(const cats_exr_pyramid_config_v1748 *c, cat
   *bytes = total;
   return 0;
 }
-static inline size_t cats_exr_pyramid_bytes_v1748(const cats_exr_pyramid_config_v1748 *c, unsigned *level_count)
-{
-  unsigned n, k;
-  size_t bytes;
-  if (cats_exr__plan1748(c, NULL, &n, &k, &bytes))return 0;
-  if (level_count) * level_count = n;
-  return bytes;
-}
-static inline int cats_exr_pyramid_level_v1748(const cats_exr_pyramid_config_v1748 *c, unsigned index, cats_exr_level_v1748 *info)
-{
-  cats_exr_level_v1748 levels[289];
-  unsigned n, k;
-  size_t bytes;
-  if (!info || cats_exr__plan1748(c, levels, &n, &k, &bytes) || index >= n)return -1;
-  *info = levels[index];
-  return 0;
-}
-static inline int cats_exr_encode_pyramid_v1748(const uint8_t *raw, size_t n, const cats_exr_pyramid_config_v1748 *cfg, size_t max_bytes, uint8_t **out, size_t *on)
-{
-  cats_exr_level_v1748 levels[289];
-  unsigned count, blocks;
-  size_t need;
-  int status = cats_exr__plan1748(cfg, levels, &count, &blocks, &need);
-  if (status)return status;
-  if (n != need || !raw || !out || !on)return -1;
-  const cats_exr_layout_v1714 *c = &cfg->layout;
-  unsigned types[16] = {0}, linear[16] = {0}, x, y, w, h, tile = c->tile_width != 0;
-  size_t pixel = levels[0].bytes / ((size_t)c->width * c->height);
-  for (unsigned i = 0; i < c->channels; i++) {
-    types[i] = c->channel[i].type;
-    linear[i] = c->channel[i].p_linear;
-  }
-  cats_exr__layout_rect1714(c, 0, &x, &y, &w, &h);
-  size_t block = (size_t)w * h * pixel, bound = block + block / 4 + 256;
-  size_t allocation = 2048u+(size_t)(tile ? 28u : 16u) * blocks + need;
-  if (max_bytes && max_bytes < allocation)allocation = max_bytes;
-  /* Header is assembled in a separate fixed bound only if a tiny cap is given. */
-  if (allocation < 2048u)allocation = 2048u;
-  uint8_t *b = (uint8_t*)malloc(allocation),*plain = (uint8_t*)malloc(block),*pred = NULL,*comp = NULL;
-  int32_t *hash = NULL;
-  if (c->compression) {
-    pred = (uint8_t*)malloc(block);
-    comp = (uint8_t*)malloc(bound);
-    if ((c->compression == 2 || c->compression == 3 || c->compression == 5))hash = (int32_t *)malloc(32768u * sizeof(*hash));
-  }
-  if (!b || !plain || (c->compression && (!pred || !comp || ((c->compression == 2 || c->compression == 3 || c->compression == 5) && !hash)))) {
-    free(b);
-    free(plain);
-    free(pred);
-    free(comp);
-    free(hash);
-    return -2;
-  }
-  cats_raster__put32(b, 20000630, 1);
-  cats_raster__put32(b + 4, 2u | (tile ? 512u : 0u), 1);
-  uint8_t a[800] = {0};
-  size_t pos = 8, at = 0;
-  for (unsigned i = 0; i < c->channels; i++) {
-    size_t l = strlen(c->channel[i].name) +1;
-    memcpy(a + at, c->channel[i].name, l);
-    at += l;
-    cats_raster__put32(a + at, types[i], 1);
-    a[at + 4] = (uint8_t)c->channel[i].p_linear;
-    cats_raster__put32(a + at + 8, 1, 1);
-    cats_raster__put32(a + at + 12, 1, 1);
-    at += 16;
-  }
-  pos += cats_exr__attr1710(b + pos, "channels", "chlist", a, (unsigned)at + 1);
-  a[0] = (uint8_t)c->compression;
-  pos += cats_exr__attr1710(b + pos, "compression", "compression", a, 1);
-  cats_raster__put32(a, (uint32_t)c->x, 1);
-  cats_raster__put32(a + 4, (uint32_t)c->y, 1);
-  cats_raster__put32(a + 8, (uint32_t)((int64_t)c->x + c->width - 1), 1);
-  cats_raster__put32(a + 12, (uint32_t)((int64_t)c->y + c->height - 1), 1);
-  pos += cats_exr__attr1710(b + pos, "dataWindow", "box2i", a, 16);
-  pos += cats_exr__attr1710(b + pos, "displayWindow", "box2i", a, 16);
-  a[0] = 0;
-  pos += cats_exr__attr1710(b + pos, "lineOrder", "lineOrder", a, 1);
-  cats_raster__put32(a, 0x3f800000u, 1);
-  pos += cats_exr__attr1710(b + pos, "pixelAspectRatio", "float", a, 4);
-  memset(a, 0, 8);
-  pos += cats_exr__attr1710(b + pos, "screenWindowCenter", "v2f", a, 8);
-  cats_raster__put32(a, 0x3f800000u, 1);
-  pos += cats_exr__attr1710(b + pos, "screenWindowWidth", "float", a, 4);
-  if (tile) {
-    cats_raster__put32(a, c->tile_width, 1);
-    cats_raster__put32(a + 4, c->tile_height, 1);
-    a[8] = (uint8_t)(cfg->level_mode + 16u * cfg->rounding);
-    pos += cats_exr__attr1710(b + pos, "tiles", "tiledesc", a, 9);
-  }
-  b[pos++] = 0;
-  size_t table = pos;
-  pos += (size_t)blocks * 8;
-  if (pos > allocation || (max_bytes && pos > max_bytes)) {
-    free(b);
-    free(plain);
-    free(pred);
-    free(comp);
-    free(hash);
-    return -3;
-  }
-  for (unsigned l = 0; l < count; l++) {
-    const cats_exr_level_v1748 *v = &levels[l];
-    cats_exr_layout_v1714 q = *c;
-    q.width = v->width;
-    q.height = v->height;
-    for (unsigned k = 0; k < v->chunks; k++) {
-      cats_exr__layout_rect1714(&q, k, &x, &y, &w, &h);
-      size_t bytes = (size_t)w * h * pixel, z = 0;
-      cats_exr__layout_copy1714(&q, x, y, w, h, types, pixel, raw + v->offset, plain, 0);
-      if (c->compression >= 6)z = cats_exr__b44_enc1715(plain, w, h, c->channels, types, linear, c->compression == 7, comp, bytes);
-      else if (c->compression == 4)z = cats_exr__piz_enc1714(plain, w, h, c->channels, types, comp, bytes);
-      else if (c->compression) {
-        size_t pn = bytes;
-        if (c->compression == 5)pn = cats_exr__pxr_pack1714(plain, pred, w, h, c->channels, types);
-        else cats_exr__predict1710(plain, pred, bytes);
-        if (c->compression == 1)z = cats_exr__rle1710(pred, bytes, comp, bound);
-        else if (!cats_exr_z__deflate_fixed(pred, pn, comp, bound, hash, 32768u, &z))z = 0;
-      }
-      const uint8_t *src = plain;
-      size_t used = bytes;
-      if (z && z < bytes) {
-        src = comp;
-        used = z;
-      }
-      size_t chunkhead = tile ? 20u : 8u;
-      if (chunkhead + used > allocation - pos || (max_bytes && chunkhead + used > max_bytes - pos)) {
-        free(b);
-        free(plain);
-        free(pred);
-        free(comp);
-        free(hash);
-        return -3;
-      }
-      cats_raster__put64(b + table + 8u * (v->first_chunk + k), pos);
-      if (tile) {
-        cats_raster__put32(b + pos, x / c->tile_width, 1);
-        cats_raster__put32(b + pos + 4, y / c->tile_height, 1);
-        cats_raster__put32(b + pos + 8, v->lx, 1);
-        cats_raster__put32(b + pos + 12, v->ly, 1);
-        pos += 16;
-      } else {
-        cats_raster__put32(b + pos, (uint32_t)((int64_t)c->y + y), 1);
-        pos += 4;
-      }
-      cats_raster__put32(b + pos, (uint32_t)used, 1);
-      pos += 4;
-      memcpy(b + pos, src, used);
-      pos += used;
-    }
-  }
-  free(plain);
-  free(pred);
-  free(comp);
-  free(hash);
-  if (max_bytes && pos > max_bytes) {
-    free(b);
-    return -3;
-  }
-  *out = b;
-  *on = pos;
-  return 0;
-}
-/* Lossless-only whole-file selection: mask bits 0..4 correspond to
- * NONE/RLE/ZIPS/ZIP/PIZ. Ties choose lower compression enum. */
-static inline int cats_exr_encode_pyramid_auto_v1748(const uint8_t *raw, size_t n, const cats_exr_pyramid_config_v1748 *cfg, unsigned mask, size_t max_bytes, uint8_t **out, size_t *on, unsigned *chosen)
-{
-  if (!cfg || !out || !on || !chosen || !mask || (mask & ~31u))return -1;
-  cats_exr_pyramid_config_v1748 q = *cfg;
-  uint8_t *best = NULL;
-  size_t bn = 0;
-  unsigned bc = 0;
-  int last = -3;
-  for (unsigned m = 0; m <= 4; m++)if (mask & (1u << m)) {
-      q.layout.compression = m;
-      uint8_t *b = NULL;
-      size_t z = 0;
-      size_t cap = best ? bn : max_bytes;
-      int rc = cats_exr_encode_pyramid_v1748(raw, n, &q, cap, &b, &z);
-      if (rc == -2) {
-        free(best);
-        return rc;
-      }
-      if (rc) {
-        last = rc;
-        continue;
-      }
-      if (!best || z < bn) {
-        free(best);
-        best = b;
-        bn = z;
-        bc = m;
-      } else free(b);
-    }
-  if (!best)return last;
-  *out = best;
-  *on = bn;
-  *chosen = bc;
-  return 0;
-}
-static inline int cats_exr_encode_layout_v1714(const uint8_t *raw, size_t n, const cats_exr_layout_v1714 *c, uint8_t **out, size_t *on)
-{
-  if (!c)return -1;
-  cats_exr_pyramid_config_v1748 cfg;
-  cfg.layout = *c;
-  cfg.level_mode = 0;
-  cfg.rounding = 0;
-  return cats_exr_encode_pyramid_v1748(raw, n, &cfg, 0, out, on);
-}
+
+
 typedef struct cats_exr__range1714 {
   size_t a, b;
 } cats_exr__range1714;
@@ -2759,16 +2429,7 @@ static inline int cats_exr__decode_pyramid1748(const uint8_t *b, size_t n, size_
   return rc;
 }
 
-static inline int cats_exr_decode_pyramid_v1748(const uint8_t *b, size_t n, size_t max_raw, cats_exr_pyramid_config_v1748 *info, uint8_t **out, size_t *on)
-{
-  return cats_exr__decode_pyramid1748(b, n, 0, max_raw, -1, -1, 0, info, out, on);
-}
-/* Validate all chunk headers/ranges but decompress only the selected level. */
-static inline int cats_exr_decode_pyramid_level_v1748(const uint8_t *b, size_t n, unsigned lx, unsigned ly, size_t max_raw, cats_exr_pyramid_config_v1748 *info, uint8_t **out, size_t *on)
-{
-  if (lx > 16 || ly > 16)return -1;
-  return cats_exr__decode_pyramid1748(b, n, 0, max_raw, (int)lx, (int)ly, 0, info, out, on);
-}
+
 static inline int cats_exr_decode_layout_v1714(const uint8_t *b, size_t n, size_t max_pixels, cats_exr_layout_v1714 *info, uint8_t **out, size_t *on)
 {
   if (!info)return -1;
@@ -2792,18 +2453,7 @@ typedef struct cats_exr_multipart_info_v1749 {
   unsigned level_count, chunk_count;
   size_t raw_bytes;
 } cats_exr_multipart_info_v1749;
-typedef struct cats_exr_multipart_encoded_v1749 {
-  const char *name;
-  const uint8_t *file;
-  size_t bytes;
-} cats_exr_multipart_encoded_v1749;
-typedef struct cats_exr_multipart_input_v1749 {
-  const char *name;
-  cats_exr_pyramid_config_v1748 config;
-  const uint8_t *raw;
-  size_t bytes;
-  unsigned lossless_mask;
-} cats_exr_multipart_input_v1749;
+
 typedef struct cats_exr__part1749 {
   cats_exr_multipart_info_v1749 info;
   size_t start, header_end, table, display;
@@ -2913,214 +2563,8 @@ static inline int cats_exr__shared1749(const cats_exr__part1749 *p, unsigned n, 
   if ((int64_t)window[2] - window[0] + 1 > INT32_MAX || (int64_t)window[3] - window[1] + 1 > INT32_MAX)return -3;
   return 0;
 }
-/* Pack supported standalone EXR files without changing their compressed
- * chunks. Input part metadata (other than displayWindow) is preserved.
- * Common displayWindow is their union; common aspect/shared attrs must agree.
- * Name/type/version/chunkCount are created here, not taken from sources. */
-static inline int cats_exr_pack_multipart_v1749(const cats_exr_multipart_encoded_v1749 *parts, unsigned count, size_t max_bytes, uint8_t **out, size_t *on)
-{
-  if (!parts || !out || !on || count < 2 || count > CATS_EXR_MULTIPART_MAX_V1749)return -1;
-  cats_exr__part1749 *p = (cats_exr__part1749*)calloc(count, sizeof(*p));
-  if (!p)return -2;
-  size_t total = 9, headers = 9, raw = 0;
-  unsigned chunks = 0, flags = 0;
-  int rc = 0;
-  int32_t window[4];
-  uint8_t *result = NULL;
-  for (unsigned i = 0; i < count && !rc; i++) {
-    const uint8_t *b = parts[i].file;
-    size_t n = parts[i].bytes;
-    const char *name = parts[i].name;
-    if (!b || n < 9 || !name || cats_exr__part_name1749(name, strlen(name)) || cats_raster__get32(b, 1) != 20000630) {
-      rc = -1;
-      break;
-    }
-    uint32_t v = cats_raster__get32(b + 4, 1);
-    if ((v & ~1536u) != 2) {
-      rc = -3;
-      break;
-    }
-    flags |= v & 1024u;
-    rc = cats_exr__part_header1749(b, n, 8, 0, (v & 512u) != 0, p + i);
-    if (rc)break;
-    memcpy(p[i].info.name, name, strlen(name) +1);
-    p[i].table = p[i].header_end;
-    unsigned k = p[i].info.chunk_count;
-    size_t add = p[i].header_end - 8 + 128 + strlen(name);
-    if (add > 1048576u-headers || k > 1048576u-chunks || p[i].info.raw_bytes > 256u * 1024u * 1024u-raw) {
-      rc = -3;
-      break;
-    }
-    headers += add;
-    chunks += k;
-    raw += p[i].info.raw_bytes;
-    cats_exr__range1714 *ranges = (cats_exr__range1714*)malloc((size_t)k * sizeof(*ranges));
-    if (!ranges) {
-      rc = -2;
-      break;
-    }
-    if ((size_t)k * 8 > n - p[i].table)rc = -1;
-    else rc = cats_exr__validate_chunks1749(b, n, &p[i].info.config, p[i].order, p[i].table, p[i].table + (size_t)k * 8, -1, ranges);
-    if (!rc) {
-      qsort(ranges, k, sizeof(*ranges), cats_exr__range_cmp1714);
-      for (unsigned j = 1; j < k; j++)if (ranges[j].a < ranges[j - 1].b) {
-          rc = -1;
-          break;
-        }
-    }
-    if (!rc) { /* Exact header additions: name,type,version,chunkCount. */
-      size_t extra = (5 + 7 + 4 + strlen(name)) + (5 + 7 + 4 + (p[i].tile ? 10u : 13u)) + (8 + 4 + 4 + 4) + (11 + 4 + 4 + 4);
-      size_t head = p[i].header_end - 8 + extra;
-      if (head > CATS_EXR_MULTIPART_FILE_MAX_V1749 - total || (size_t)k * 12 > CATS_EXR_MULTIPART_FILE_MAX_V1749 - total - head)rc = -3;
-      else {
-        total += head + (size_t)k * 12;
-        for (unsigned j = 0; j < k; j++) {
-          size_t z = ranges[j].b - ranges[j].a;
-          if (z > CATS_EXR_MULTIPART_FILE_MAX_V1749 - total) {
-            rc = -3;
-            break;
-          }
-          total += z;
-        }
-      }
-    }
-    free(ranges);
-  }
-  if (!rc)rc = cats_exr__shared1749(p, count, 0, window);
-  if (!rc && max_bytes && total > max_bytes)rc = -3;
-  if (!rc) {
-    result = (uint8_t*)malloc(total);
-    if (!result)rc = -2;
-  }
-  if (!rc) {
-    cats_raster__put32(result, 20000630, 1);
-    cats_raster__put32(result + 4, 0x1002u | flags, 1);
-    size_t pos = 8;
-    for (unsigned i = 0; i < count; i++) {
-      const uint8_t *b = parts[i].file;
-      size_t h = p[i].header_end - 9;
-      memcpy(result + pos, b + 8, h);
-      for (unsigned j = 0; j < 4; j++)cats_raster__put32(result + pos + p[i].display - 8 + 4 * j, (uint32_t)window[j], 1);
-      pos += h;
-      const char *name = p[i].info.name,*kind = p[i].tile ? "tiledimage" : "scanlineimage";
-      uint8_t a[4];
-      pos += cats_exr__attr1710(result + pos, "name", "string", (const uint8_t*)name, (unsigned)strlen(name));
-      pos += cats_exr__attr1710(result + pos, "type", "string", (const uint8_t*)kind, (unsigned)strlen(kind));
-      cats_raster__put32(a, 1, 1);
-      pos += cats_exr__attr1710(result + pos, "version", "int", a, 4);
-      cats_raster__put32(a, p[i].info.chunk_count, 1);
-      pos += cats_exr__attr1710(result + pos, "chunkCount", "int", a, 4);
-      result[pos++] = 0;
-    }
-    result[pos++] = 0;
-    size_t table = pos;
-    pos += (size_t)chunks * 8;
-    for (unsigned i = 0; i < count; i++) {
-      const uint8_t *b = parts[i].file;
-      unsigned head = p[i].tile ? 20u : 8u, k = p[i].info.chunk_count;
-      /* Preserve physical scanline order when lineOrder is DECREASING_Y. */
-      for (unsigned j = 0; j < k; j++) {
-        unsigned q = !p[i].tile && p[i].order ? k - 1 - j : j;
-        size_t off = (size_t)cats_raster__get64(b + p[i].table + 8u * q), z = head + cats_raster__get32(b + off + head - 4, 1);
-        cats_raster__put64(result + table + 8u * q, pos);
-        cats_raster__put32(result + pos, i, 1);
-        memcpy(result + pos + 4, b + off, z);
-        pos += 4 + z;
-      }
-      table += (size_t)k * 8;
-    }
-    if (pos != total) {
-      free(result);
-      result = NULL;
-      rc = -1;
-    }
-  }
-  free(p);
-  if (rc)return rc;
-  *out = result;
-  *on = total;
-  return 0;
-}
-/* Select by actual multipart contribution: a single-file size plus four
- * bytes per chunk (the part number). For scanline compression the chunk
- * count can change, unlike tiled compression. The other added attributes
- * have the same sizes for every candidate. Tie: lower compression enum. */
-static inline int cats_exr__encode_part1749(const cats_exr_multipart_input_v1749 *part, size_t max_bytes, uint8_t **out, size_t *on)
-{
-  if (!part->lossless_mask)return cats_exr_encode_pyramid_v1748(part->raw, part->bytes, &part->config, max_bytes, out, on);
-  if (part->lossless_mask & ~31u)return -1;
-  cats_exr_pyramid_config_v1748 cfg = part->config;
-  uint8_t *best = NULL;
-  size_t bn = 0, score = SIZE_MAX;
-  int last = -3;
-  for (unsigned c = 0; c < 5; c++)if (part->lossless_mask & (1u << c)) {
-      cfg.layout.compression = c;
-      size_t need = 0, n = 0;
-      unsigned k = 0, l = 0;
-      uint8_t *b = NULL;
-      int rc = cats_exr__plan1748(&cfg, NULL, &l, &k, &need);
-      if (rc) {
-        last = rc;
-        continue;
-      }
-      size_t cap = best && score < max_bytes ? score : max_bytes;
-      if (best && !max_bytes)cap = score;
-      rc = cats_exr_encode_pyramid_v1748(part->raw, part->bytes, &cfg, cap, &b, &n);
-      if (rc == -2) {
-        free(best);
-        return rc;
-      }
-      if (rc) {
-        last = rc;
-        continue;
-      }
-      size_t cost = n + (size_t)4 * k;
-      if (cost < score) {
-        free(best);
-        best = b;
-        bn = n;
-        score = cost;
-      } else free(b);
-    }
-  if (!best)return last;
-  *out = best;
-  *on = bn;
-  return 0;
-}
-/* Raw encoder: each part has its own compression and explicit pyramid data.
- * A nonzero lossless_mask compares all enabled lossless multipart sizes. */
-static inline int cats_exr_encode_multipart_v1749(const cats_exr_multipart_input_v1749 *parts, unsigned count, size_t max_bytes, uint8_t **out, size_t *on)
-{
-  if (!parts || !out || !on || count < 2 || count > CATS_EXR_MULTIPART_MAX_V1749)return -1;
-  cats_exr_multipart_encoded_v1749 enc[64];
-  uint8_t *owned[64] = {0};
-  memset(enc, 0, sizeof(enc));
-  size_t raw = 0;
-  unsigned chunks = 0;
-  int rc = 0;
-  for (unsigned i = 0; i < count && !rc; i++) {
-    size_t z = 0;
-    unsigned k = 0, l = 0;
-    rc = cats_exr__plan1748(&parts[i].config, NULL, &l, &k, &z);
-    if (rc)break;
-    if (!parts[i].raw || z != parts[i].bytes || !parts[i].name || cats_exr__part_name1749(parts[i].name, strlen(parts[i].name))) {
-      rc = -1;
-      break;
-    }
-    if (z > 256u * 1024u * 1024u-raw || k > 1048576u-chunks) {
-      rc = -3;
-      break;
-    }
-    raw += z;
-    chunks += k;
-    enc[i].name = parts[i].name;
-    rc = cats_exr__encode_part1749(parts + i, max_bytes, &owned[i], &enc[i].bytes);
-    enc[i].file = owned[i];
-  }
-  if (!rc)rc = cats_exr_pack_multipart_v1749(enc, count, max_bytes, out, on);
-  for (unsigned i = 0; i < count; i++)free(owned[i]);
-  return rc;
-}
+
+
 /* Parse all headers and global directory ranges before exposing a part.
  * Selected decode uses the same chunk core directly (no standalone rewrite). */
 static inline int cats_exr__multipart_parse1749(const uint8_t *b, size_t n, cats_exr__part1749 p[64], unsigned *count)
@@ -3170,21 +2614,7 @@ static inline int cats_exr__multipart_parse1749(const uint8_t *b, size_t n, cats
   *count = k;
   return 0;
 }
-static inline int cats_exr_multipart_read_info_v1749(const uint8_t *b, size_t n, cats_exr_multipart_info_v1749 *info, unsigned capacity, unsigned *count)
-{
-  if (!count || (!info && capacity))return -1;
-  cats_exr__part1749 *p = (cats_exr__part1749*)calloc(64, sizeof(*p));
-  if (!p)return -2;
-  unsigned k = 0;
-  int rc = cats_exr__multipart_parse1749(b, n, p, &k);
-  if (!rc && info && capacity < k)rc = -3;
-  if (!rc) {
-    if (info)for (unsigned i = 0; i < k; i++)info[i] = p[i].info;
-    *count = k;
-  }
-  free(p);
-  return rc;
-}
+
 static inline int cats_exr__multipart_decode1749(const uint8_t *b, size_t n, unsigned part, int lx, int ly, size_t max_raw, cats_exr_multipart_info_v1749 *info, uint8_t **out, size_t *on)
 {
   if (!out || !on || part >= 64)return -1;
@@ -3202,11 +2632,7 @@ static inline int cats_exr_decode_multipart_part_v1749(const uint8_t *b, size_t 
 {
   return cats_exr__multipart_decode1749(b, n, part, -1, -1, max_raw, info, out, on);
 }
-static inline int cats_exr_decode_multipart_level_v1749(const uint8_t *b, size_t n, unsigned part, unsigned lx, unsigned ly, size_t max_raw, cats_exr_multipart_info_v1749 *info, uint8_t **out, size_t *on)
-{
-  if (lx > 16 || ly > 16)return -1;
-  return cats_exr__multipart_decode1749(b, n, part, (int)lx, (int)ly, max_raw, info, out, on);
-}
+
 
 /* v1750: single-part, one-level Deep OpenEXR (scanline or tiled).
  * Counts are native uint32_t, in row-major pixel order. Samples are packed
@@ -3217,467 +2643,7 @@ static inline int cats_exr_decode_multipart_level_v1749(const uint8_t *b, size_t
  * <=1,048,576 chunks; file <=320 MiB. Outputs unchanged on failure. */
 #define CATS_EXR_DEEP_RAW_MAX_V1750 (256u*1024u*1024u)
 #define CATS_EXR_DEEP_CHUNK_MAX_V1750 (64u*1024u*1024u)
-typedef struct cats_exr_deep_info_v1750 {
-  cats_exr_layout_v1714 layout;
-  unsigned chunk_count, max_samples_per_pixel;
-  size_t sample_bytes;
-  char name[256];
-} cats_exr_deep_info_v1750;
-static inline size_t cats_exr__deep_pixel1750(const cats_exr_layout_v1714 *c)
-{
-  if (!c || c->compression > 2 || !cats_exr_layout_bytes_v1714(c))return 0;
-  size_t p = 0;
-  for (unsigned i = 0; i < c->channels; i++)p += c->channel[i].type == 1 ? 2u : 4u;
-  return p;
-}
-static inline int cats_exr__deep_index1750(const uint32_t *counts, size_t n, size_t pixel, size_t limit, uint32_t *idx, size_t *bytes, unsigned *max_count)
-{
-  if (!counts || !pixel || n > CATS_EXR_DEEP_RAW_MAX_V1750 / 4u || n * 4u > limit)return -3;
-  size_t max_total = (limit - n * 4u) / pixel, total = 0;
-  unsigned largest = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (idx)idx[i] = (uint32_t)total;
-    uint32_t v = counts[i];
-    if (v > max_total - total)return -3;
-    total += v;
-    if (v > largest)largest = v;
-  }
-  if (idx)idx[n] = (uint32_t)total;
-  *bytes = total * pixel;
-  *max_count = largest;
-  return 0;
-}
-static inline int cats_exr_deep_sample_bytes_v1750(const cats_exr_layout_v1714 *c, const uint32_t *counts, size_t n, size_t *bytes)
-{
-  size_t pixel = cats_exr__deep_pixel1750(c);
-  unsigned m;
-  if (!pixel || !bytes || !counts || n != (size_t)c->width * c->height)return -1;
-  return cats_exr__deep_index1750(counts, n, pixel, CATS_EXR_DEEP_RAW_MAX_V1750, NULL, bytes, &m);
-}
-static inline size_t cats_exr__deep_chunk_samples1750(const cats_exr_layout_v1714 *c, const uint32_t *idx, unsigned x, unsigned y, unsigned w, unsigned h)
-{
-  size_t t = 0;
-  for (unsigned j = 0; j < h; j++) {
-    size_t p = (size_t)(y + j) * c->width + x;
-    t += idx[p + w] - idx[p];
-  }
-  return t;
-}
-static inline void cats_exr__deep_copy1750(const cats_exr_layout_v1714 *c, const uint32_t *idx, size_t pixel, unsigned x, unsigned y, unsigned w, unsigned h, uint8_t *tuples, uint8_t *plain, int inverse)
-{
-  size_t pos = 0;
-  for (unsigned j = 0; j < h; j++) {
-    size_t start = (size_t)(y + j) * c->width + x, channel = 0;
-    for (unsigned k = 0; k < c->channels; k++) {
-      size_t step = c->channel[k].type == 1 ? 2u : 4u;
-      for (uint32_t s = idx[start]; s < idx[start + w]; s++) {
-        size_t off = (size_t)s * pixel + channel;
-        if (inverse)memcpy(tuples + off, plain + pos, step);
-        else memcpy(plain + pos, tuples + off, step);
-        pos += step;
-      }
-      channel += step;
-    }
-  }
-}
-/* Pack each independent deep sub-block; raw fallback if not strictly smaller. */
-static inline size_t cats_exr__deep_pack1750(unsigned comp, const uint8_t *plain, size_t n, uint8_t *pred, uint8_t *packed, int32_t *hash)
-{
-  if (!comp || !n)return 0;
-  cats_exr__predict1710(plain, pred, n);
-  size_t z = 0;
-  if (comp == 1)z = cats_exr__rle1710(pred, n, packed, n);
-  else if (!cats_exr_z__deflate_fixed(pred, n, packed, n, hash, 32768u, &z))z = 0;
-  return z < n ? z : 0;
-}
-static inline int cats_exr__deep_unpack1750(unsigned comp, const uint8_t *packed, size_t z, uint8_t *plain, size_t n, uint8_t *pred)
-{
-  if (z == n) {
-    if (n)memcpy(plain, packed, n);
-    return 0;
-  }
-  if (!comp || !z || z > n)return -1;
-  int rc = comp == 1 ? cats_exr__unrle1710(packed, z, pred, n) : cats_exr_z__inflate(packed, z, pred, n);
-  if (!rc)cats_exr__unpredict1710(pred, plain, n);
-  return rc ? -1 : 0;
-}
-static inline int cats_exr__deep_name1750(const char *s)
-{
-  if (!s)return 0;
-  size_t n = strlen(s);
-  if (!n || n > 255)return 0;
-  for (size_t i = 0; i < n; i++)if ((unsigned char)s[i] < 32 || (unsigned char)s[i] > 126)return 0;
-  return 1;
-}
-static inline int cats_exr_encode_deep_v1750(const cats_exr_layout_v1714 *c, const char *name, const uint32_t *counts, size_t count_n, const uint8_t *samples, size_t sample_n, size_t max_bytes, uint8_t **out, size_t *on)
-{
-  size_t pixel = cats_exr__deep_pixel1750(c), need = 0;
-  if (!pixel || !cats_exr__deep_name1750(name) || !out || !on || !counts || count_n != (size_t)c->width * c->height || (!samples && sample_n))return -1;
-  unsigned max_count = 0;
-  int rc = cats_exr__deep_index1750(counts, count_n, pixel, CATS_EXR_DEEP_RAW_MAX_V1750, NULL, &need, &max_count);
-  if (rc)return rc;
-  if (need != sample_n)return -1;
-  unsigned blocks = cats_exr__layout_chunks1714(c), tile = c->tile_width != 0, head = tile ? 40u : 28u, x, y, w, h;
-  size_t allocation = 2048u+(size_t)(head + 8u) * blocks + count_n * 4u+sample_n;
-  if (allocation > CATS_EXR_MULTIPART_FILE_MAX_V1749)allocation = CATS_EXR_MULTIPART_FILE_MAX_V1749;
-  if (max_bytes && max_bytes < allocation)allocation = max_bytes;
-  if (allocation < 2048u)allocation = 2048u;
-  uint32_t *idx = (uint32_t*)malloc((count_n + 1) * sizeof(*idx));
-  if (!idx)return -2;
-  rc = cats_exr__deep_index1750(counts, count_n, pixel, CATS_EXR_DEEP_RAW_MAX_V1750, idx, &need, &max_count);
-  if (rc) {
-    free(idx);
-    return rc;
-  }
-  size_t cb = 0, sb = 0;
-  for (unsigned k = 0; k < blocks; k++) {
-    cats_exr__layout_rect1714(c, k, &x, &y, &w, &h);
-    size_t b = (size_t)w * h * 4u, s = cats_exr__deep_chunk_samples1750(c, idx, x, y, w, h) * pixel;
-    if (b > cb)cb = b;
-    if (s > sb)sb = s;
-  }
-  if (cb > CATS_EXR_DEEP_CHUNK_MAX_V1750 || sb > CATS_EXR_DEEP_CHUNK_MAX_V1750) {
-    free(idx);
-    return -3;
-  }
-  size_t work = cb > sb ? cb : sb;
-  uint8_t *b = (uint8_t*)malloc(allocation),*plain = (uint8_t*)malloc(work),*pred = c->compression ? (uint8_t*)malloc(work) : NULL,*packed = c->compression ? (uint8_t*)malloc(work) : NULL;
-  int32_t *hash = c->compression == 2 ? (int32_t*)malloc(32768u * sizeof(*hash)) : NULL;
-  if (!b || !plain || (c->compression && (!pred || !packed || (c->compression == 2 && !hash)))) {
-    rc = -2;
-    goto done;
-  }
-  {
-    uint8_t a[800] = {0};
-    size_t pos = 8, at = 0, table;
-    cats_raster__put32(b, 20000630, 1);
-    cats_raster__put32(b + 4, 0x802, 1);
-    for (unsigned i = 0; i < c->channels; i++) {
-      size_t l = strlen(c->channel[i].name) +1;
-      memcpy(a + at, c->channel[i].name, l);
-      at += l;
-      cats_raster__put32(a + at, c->channel[i].type, 1);
-      a[at + 4] = (uint8_t)c->channel[i].p_linear;
-      cats_raster__put32(a + at + 8, 1, 1);
-      cats_raster__put32(a + at + 12, 1, 1);
-      at += 16;
-    }
-    pos += cats_exr__attr1710(b + pos, "channels", "chlist", a, (unsigned)at + 1);
-    a[0] = (uint8_t)c->compression;
-    pos += cats_exr__attr1710(b + pos, "compression", "compression", a, 1);
-    cats_raster__put32(a, (uint32_t)c->x, 1);
-    cats_raster__put32(a + 4, (uint32_t)c->y, 1);
-    cats_raster__put32(a + 8, (uint32_t)((int64_t)c->x + c->width - 1), 1);
-    cats_raster__put32(a + 12, (uint32_t)((int64_t)c->y + c->height - 1), 1);
-    pos += cats_exr__attr1710(b + pos, "dataWindow", "box2i", a, 16);
-    pos += cats_exr__attr1710(b + pos, "displayWindow", "box2i", a, 16);
-    a[0] = 0;
-    pos += cats_exr__attr1710(b + pos, "lineOrder", "lineOrder", a, 1);
-    cats_raster__put32(a, 0x3f800000u, 1);
-    pos += cats_exr__attr1710(b + pos, "pixelAspectRatio", "float", a, 4);
-    memset(a, 0, 8);
-    pos += cats_exr__attr1710(b + pos, "screenWindowCenter", "v2f", a, 8);
-    cats_raster__put32(a, 0x3f800000u, 1);
-    pos += cats_exr__attr1710(b + pos, "screenWindowWidth", "float", a, 4);
-    if (tile) {
-      cats_raster__put32(a, c->tile_width, 1);
-      cats_raster__put32(a + 4, c->tile_height, 1);
-      a[8] = 0;
-      pos += cats_exr__attr1710(b + pos, "tiles", "tiledesc", a, 9);
-    }
-    pos += cats_exr__attr1710(b + pos, "name", "string", (const uint8_t*)name, (unsigned)strlen(name));
-    const char *kind = tile ? "deeptile" : "deepscanline";
-    pos += cats_exr__attr1710(b + pos, "type", "string", (const uint8_t*)kind, (unsigned)strlen(kind));
-    cats_raster__put32(a, 1, 1);
-    pos += cats_exr__attr1710(b + pos, "version", "int", a, 4);
-    cats_raster__put32(a, blocks, 1);
-    pos += cats_exr__attr1710(b + pos, "chunkCount", "int", a, 4);
-    cats_raster__put32(a, max_count, 1);
-    pos += cats_exr__attr1710(b + pos, "maxSamplesPerPixel", "int", a, 4);
-    b[pos++] = 0;
-    table = pos;
-    pos += (size_t)blocks * 8u;
-    if (pos > allocation || (max_bytes && pos > max_bytes)) {
-      rc = -3;
-      goto done;
-    }
-    for (unsigned k = 0; k < blocks; k++) {
-      cats_exr__layout_rect1714(c, k, &x, &y, &w, &h);
-      size_t cn = (size_t)w * h * 4u, sn = cats_exr__deep_chunk_samples1750(c, idx, x, y, w, h) * pixel;
-      if (head > allocation - pos || (max_bytes && head > max_bytes - pos)) {
-        rc = -3;
-        goto done;
-      }
-      cats_raster__put64(b + table + 8u * k, pos);
-      size_t start = pos;
-      if (tile) {
-        cats_raster__put32(b + pos, x / c->tile_width, 1);
-        cats_raster__put32(b + pos + 4, y / c->tile_height, 1);
-        cats_raster__put64(b + pos + 8, 0);
-        pos += 16;
-      } else {
-        cats_raster__put32(b + pos, (uint32_t)((int64_t)c->y + y), 1);
-        pos += 4;
-      }
-      size_t sizes = pos;
-      pos = start + head;
-      for (unsigned j = 0; j < h; j++) {
-        uint32_t sum = 0;
-        for (unsigned i = 0; i < w; i++) {
-          sum += counts[(size_t)(y + j) * c->width + x + i];
-          cats_raster__put32(plain + 4u * ((size_t)j * w + i), sum, 1);
-        }
-      }
-      size_t z = cats_exr__deep_pack1750(c->compression, plain, cn, pred, packed, hash), use = z ? z : cn;
-      if (use > allocation - pos || (max_bytes && use > max_bytes - pos)) {
-        rc = -3;
-        goto done;
-      }
-      cats_raster__put64(b + sizes, use);
-      memcpy(b + pos, z ? packed : plain, use);
-      pos += use;
-      if (sn)cats_exr__deep_copy1750(c, idx, pixel, x, y, w, h, (uint8_t *)samples, plain, 0);
-      z = cats_exr__deep_pack1750(c->compression, plain, sn, pred, packed, hash);
-      use = z ? z : sn;
-      if (use > allocation - pos || (max_bytes && use > max_bytes - pos)) {
-        rc = -3;
-        goto done;
-      }
-      cats_raster__put64(b + sizes + 8, use);
-      cats_raster__put64(b + sizes + 16, sn);
-      if (use)memcpy(b + pos, z ? packed : plain, use);
-      pos += use;
-    }
-    *out = b;
-    *on = pos;
-    b = NULL;
-    rc = 0;
-  }
-done: free(idx);
-  free(b);
-  free(plain);
-  free(pred);
-  free(packed);
-  free(hash);
-  return rc;
-}
-static inline int cats_exr_encode_deep_auto_v1750(const cats_exr_layout_v1714 *c, const char *name, const uint32_t *counts, size_t count_n, const uint8_t *samples, size_t sample_n, unsigned mask, size_t max_bytes, uint8_t **out, size_t *on, unsigned *chosen)
-{
-  if (!c || !out || !on || !mask || (mask & ~7u))return -1;
-  cats_exr_layout_v1714 q = *c;
-  uint8_t *best = NULL;
-  size_t bn = 0;
-  unsigned bc = 0;
-  int last = -3;
-  for (unsigned i = 0; i < 3; i++)if (mask & (1u << i)) {
-      q.compression = i;
-      uint8_t *p = NULL;
-      size_t n = 0;
-      int rc = cats_exr_encode_deep_v1750(&q, name, counts, count_n, samples, sample_n, max_bytes, &p, &n);
-      if (rc) {
-        if (rc != -3) {
-          free(best);
-          return rc;
-        }
-        last = rc;
-        continue;
-      }
-      if (!best || n < bn) {
-        free(best);
-        best = p;
-        bn = n;
-        bc = i;
-      } else free(p);
-    }
-  if (!best)return last;
-  *out = best;
-  *on = bn;
-  if (chosen) * chosen = bc;
-  return 0;
-}
-/* Read only supported single deep headers. Unknown metadata is skipped. */
-static inline int cats_exr__deep_header1750(const uint8_t *b, size_t n, cats_exr_deep_info_v1750 *info, size_t *table, unsigned *order)
-{
-  if (!b || n < 10 || n > CATS_EXR_MULTIPART_FILE_MAX_V1749 || cats_raster__get32(b, 1) != 20000630 || (cats_raster__get32(b + 4, 1) & ~0x400u) != 0x802u)return -1;
-  size_t pos = 8;
-  unsigned flags = 0, tile = 0, blocks = 0;
-  const char *name,*type;
-  memset(info, 0, sizeof(*info));
-  for (;;) {
-    if (cats_exr__cstring1710(b, n, &pos, &name))return -1;
-    if (!*name)break;
-    if (cats_exr__cstring1710(b, n, &pos, &type) || n - pos < 4)return -1;
-    unsigned len = cats_raster__get32(b + pos, 1);
-    pos += 4;
-    if (len > n - pos || pos + len > 1048576u)return -1;
-    const uint8_t *a = b + pos;
-    pos += len;
-    unsigned flag = 0;
-    if (!strcmp(name, "type")) {
-      flag = 1;
-      if (strcmp(type, "string"))return -1;
-      if (len == 8 && !memcmp(a, "deeptile", 8))tile = 1;
-      else if (len != 12 || memcmp(a, "deepscanline", 12))return -3;
-    } else if (!strcmp(name, "name")) {
-      flag = 2;
-      if (strcmp(type, "string") || !len || len > 255 || memchr(a, 0, len))return -1;
-      memcpy(info->name, a, len);
-      if (!cats_exr__deep_name1750(info->name))return -1;
-    } else if (!strcmp(name, "version")) {
-      flag = 4;
-      if (strcmp(type, "int") || len != 4 || cats_raster__get32(a, 1) != 1)return -3;
-    } else if (!strcmp(name, "chunkCount")) {
-      flag = 8;
-      if (strcmp(type, "int") || len != 4)return -1;
-      blocks = cats_raster__get32(a, 1);
-    } else if (!strcmp(name, "maxSamplesPerPixel")) {
-      flag = 16;
-      if (strcmp(type, "int") || len != 4)return -1;
-    } else if (!strcmp(name, "tiles"))flag = 32;
-    if (flags & flag)return -1;
-    flags |= flag;
-  }
-  if ((flags & 15u) != 15u || tile != ((flags & 32u) != 0))return -1;
-  cats_exr_pyramid_config_v1748 cfg;
-  size_t q = 8;
-  int rc = cats_exr__flat_header1749(b, n, &q, tile, 1, &cfg, order);
-  if (rc)return rc;
-  if (q != pos || cfg.level_mode || cfg.rounding || !cats_exr__deep_pixel1750(&cfg.layout))return -3;
-  if (blocks != cats_exr__layout_chunks1714(&cfg.layout) || (size_t)blocks > (n - pos) / 8u)return -1;
-  info->layout = cfg.layout;
-  info->chunk_count = blocks;
-  *table = pos;
-  return 0;
-}
-static inline int cats_exr_decode_deep_v1750(const uint8_t *b, size_t n, size_t max_raw, cats_exr_deep_info_v1750 *out_info, uint32_t **out_counts, size_t *out_count_n, uint8_t **out_samples, size_t *out_sample_n)
-{
-  if (!out_counts || !out_count_n || !out_samples || !out_sample_n)return -1;
-  cats_exr_deep_info_v1750 info;
-  size_t table = 0;
-  unsigned order = 0;
-  int rc = cats_exr__deep_header1750(b, n, &info, &table, &order);
-  if (rc)return rc;
-  const cats_exr_layout_v1714 *c = &info.layout;
-  size_t pixels = (size_t)c->width * c->height, pixel = cats_exr__deep_pixel1750(c), limit = CATS_EXR_DEEP_RAW_MAX_V1750;
-  if (max_raw && max_raw < limit)limit = max_raw;
-  if (pixels * 4u > limit)return -3;
-  unsigned tile = c->tile_width != 0, coord = tile ? 16u : 4u, head = coord + 24u, x, y, w, h, blocks = info.chunk_count;
-  size_t data_start = table + (size_t)blocks * 8u, cb = 0, sb = 0, total = 0;
-  cats_exr__range1714 *ranges = (cats_exr__range1714*)malloc((size_t)blocks * sizeof(*ranges));
-  if (!ranges)return -2;
-  uint32_t *counts = NULL,*idx = NULL;
-  uint8_t *plain = NULL,*pred = NULL,*samples = NULL;
-  for (unsigned k = 0; k < blocks; k++) {
-    cats_exr__layout_rect1714(c, k, &x, &y, &w, &h);
-    uint64_t off = cats_raster__get64(b + table + 8u * k);
-    if (off < data_start || off > n || n - (size_t)off < head) {
-      rc = -1;
-      goto done;
-    }
-    const uint8_t *p = b + (size_t)off;
-    if (tile ? (cats_raster__get32(p, 1) != x / c->tile_width || cats_raster__get32(p + 4, 1) != y / c->tile_height || cats_raster__get64(p + 8) != 0) : (cats_raster__signed32(cats_raster__get32(p, 1)) != (int64_t)c->y + y)) {
-      rc = -1;
-      goto done;
-    }
-    uint64_t zc = cats_raster__get64(p + coord), zs = cats_raster__get64(p + coord + 8), sn = cats_raster__get64(p + coord + 16);
-    size_t cn = (size_t)w * h * 4u;
-    if (!zc || zc > cn || zs > sn || (sn && !zs) || (!c->compression && (zc != cn || zs != sn)) || zc > n - (size_t)off - head || zs > n - (size_t)off - head - (size_t)zc || sn % pixel) {
-      rc = -1;
-      goto done;
-    }
-    if (cn > CATS_EXR_DEEP_CHUNK_MAX_V1750 || sn > CATS_EXR_DEEP_CHUNK_MAX_V1750 || sn > limit - pixels * 4u-total) {
-      rc = -3;
-      goto done;
-    }
-    total += (size_t)sn;
-    if (cn > cb)cb = cn;
-    if (sn > sb)sb = (size_t)sn;
-    ranges[k].a = (size_t)off;
-    ranges[k].b = (size_t)off + head + (size_t)zc + (size_t)zs;
-    if (!tile && k && ((order == 0 && ranges[k].a <= ranges[k - 1].a) || (order == 1 && ranges[k].a >= ranges[k - 1].a))) {
-      rc = -1;
-      goto done;
-    }
-  }
-  qsort(ranges, blocks, sizeof(*ranges), cats_exr__range_cmp1714);
-  for (unsigned k = 1; k < blocks; k++)if (ranges[k].a < ranges[k - 1].b) {
-      rc = -1;
-      goto done;
-    }
-  {
-    size_t work = cb > sb ? cb : sb;
-    counts = (uint32_t*)malloc(pixels * sizeof(*counts));
-    idx = (uint32_t*)malloc((pixels + 1) * sizeof(*idx));
-    plain = (uint8_t*)malloc(work);
-    pred = c->compression ? (uint8_t*)malloc(work) : NULL;
-    if (!counts || !idx || !plain || (c->compression && !pred)) {
-      rc = -2;
-      goto done;
-    }
-    for (unsigned k = 0; k < blocks; k++) {
-      cats_exr__layout_rect1714(c, k, &x, &y, &w, &h);
-      const uint8_t *p = b + (size_t)cats_raster__get64(b + table + 8u * k);
-      size_t zc = (size_t)cats_raster__get64(p + coord), sn = (size_t)cats_raster__get64(p + coord + 16), sum = 0;
-      rc = cats_exr__deep_unpack1750(c->compression, p + head, zc, plain, (size_t)w * h * 4u, pred);
-      if (rc)goto done;
-      for (unsigned j = 0; j < h; j++) {
-        uint32_t prev = 0;
-        for (unsigned i = 0; i < w; i++) {
-          uint32_t v = cats_raster__get32(plain + 4u * ((size_t)j * w + i), 1);
-          if (v < prev || v > INT32_MAX) {
-            rc = -1;
-            goto done;
-          }
-          counts[(size_t)(y + j)*c->width + x + i] = v - prev;
-          prev = v;
-        }
-        if (prev > sn / pixel - sum) {
-          rc = -1;
-          goto done;
-        }
-        sum += prev;
-      }
-      if (sum != sn / pixel) {
-        rc = -1;
-        goto done;
-      }
-    }
-    rc = cats_exr__deep_index1750(counts, pixels, pixel, limit, idx, &info.sample_bytes, &info.max_samples_per_pixel);
-    if (rc)goto done;
-    if (info.sample_bytes != total) {
-      rc = -1;
-      goto done;
-    }
-    samples = (uint8_t*)malloc(total ? total : 1u);
-    if (!samples) {
-      rc = -2;
-      goto done;
-    }
-    for (unsigned k = 0; k < blocks; k++) {
-      cats_exr__layout_rect1714(c, k, &x, &y, &w, &h);
-      const uint8_t *p = b + (size_t)cats_raster__get64(b + table + 8u * k);
-      size_t zc = (size_t)cats_raster__get64(p + coord), zs = (size_t)cats_raster__get64(p + coord + 8), sn = (size_t)cats_raster__get64(p + coord + 16);
-      rc = cats_exr__deep_unpack1750(c->compression, p + head + zc, zs, plain, sn, pred);
-      if (rc)goto done;
-      if (sn)cats_exr__deep_copy1750(c, idx, pixel, x, y, w, h, samples, plain, 1);
-    }
-    if (out_info) * out_info = info;
-    *out_counts = counts;
-    *out_count_n = pixels;
-    *out_samples = samples;
-    *out_sample_n = total;
-    counts = NULL;
-    samples = NULL;
-    rc = 0;
-  }
-done: free(ranges);
-  free(counts);
-  free(idx);
-  free(plain);
-  free(pred);
-  free(samples);
-  return rc;
-}
+
 
 #ifdef __cplusplus
 }
@@ -3880,6 +2846,13 @@ static inline float cats_hdr__from8(uint8_t b)
   return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
 }
 
+static inline void cats_hdr__table8(float t[256])
+{
+  for (int i = 0; i < 256; i++) {
+    t[i] = cats_hdr__from8((uint8_t)i);
+  }
+}
+
 static inline float cats_exr__sample(const uint8_t *p, unsigned type)
 {
   if (type == 1) {
@@ -3907,18 +2880,20 @@ static inline int cats_hdr_image_decode(const uint8_t *src, size_t n, cats_image
   if (cats_hdr_decode(src, n, (size_t)1 << 28, &rgb, &w, &h) || !rgb) {
     return CATS_ERR_DECODE;
   }
-  uint8_t *px = (uint8_t *)malloc((size_t)w * h * 4);
-  if (!px) {
-    free(rgb);
-    return CATS_ERR_NOMEM;
-  }
+  /* in place: 4 bytes out for every 12 in */
+  uint8_t *px = (uint8_t *)rgb, *shrunk;
   for (size_t i = 0; i < (size_t)w * h; i++) {
+    float c[3];
+    memcpy(c, px + i * sizeof c, sizeof c);
     for (int k = 0; k < 3; k++) {
-      px[i * 4 + k] = cats_hdr__to8(rgb[i * 3 + k]);
+      px[i * 4 + k] = cats_hdr__to8(c[k]);
     }
     px[i * 4 + 3] = 255;
   }
-  free(rgb);
+  shrunk = (uint8_t *)realloc(px, (size_t)w * h * 4);
+  if (shrunk) {
+    px = shrunk;
+  }
   out->width = w;
   out->height = h;
   out->rgba = px;
@@ -3936,9 +2911,11 @@ static inline int cats_hdr_image_encode(const cats_image *in, const cats_options
   if (!rgb) {
     return CATS_ERR_NOMEM;
   }
+  float linear[256];
+  cats_hdr__table8(linear);
   for (size_t i = 0; i < count; i++) {
     for (int k = 0; k < 3; k++) {
-      rgb[i * 3 + k] = cats_hdr__from8(in->rgba[i * 4 + k]);
+      rgb[i * 3 + k] = linear[in->rgba[i * 4 + k]];
     }
   }
   int rc = cats_hdr_encode(rgb, count * 3, in->width, in->height, (size_t)in->width * 3, out, out_n);
@@ -3958,7 +2935,13 @@ static inline int cats_exr_image_decode(const uint8_t *src, size_t n, cats_image
   cats_exr_layout_v1714 lay;
   uint8_t *raw = NULL;
   size_t rn = 0;
-  if (cats_exr_decode_layout_v1714(src, n, (size_t)1 << 28, &lay, &raw, &rn) || !raw) {
+  if (src[5] & 0x10) { /* multi-part file: show the first part */
+    cats_exr_multipart_info_v1749 part;
+    if (cats_exr_decode_multipart_part_v1749(src, n, 0, (size_t)1 << 28, &part, &raw, &rn) || !raw) {
+      return CATS_ERR_DECODE;
+    }
+    lay = part.config.layout;
+  } else if (cats_exr_decode_layout_v1714(src, n, (size_t)1 << 28, &lay, &raw, &rn) || !raw) {
     return CATS_ERR_DECODE;
   }
   int off[5] = {-1, -1, -1, -1, -1}; /* R G B A Y */
@@ -3980,7 +2963,8 @@ static inline int cats_exr_image_decode(const uint8_t *src, size_t n, cats_image
     free(raw);
     return CATS_ERR_UNSUPPORTED;
   }
-  uint8_t *px = (uint8_t *)malloc((size_t)lay.width * lay.height * 4);
+  /* in place when a source pixel is at least as large as RGBA8 */
+  uint8_t *px = stride >= 4 ? raw : (uint8_t *)malloc((size_t)lay.width * lay.height * 4);
   if (!px) {
     free(raw);
     return CATS_ERR_NOMEM;
@@ -3995,13 +2979,20 @@ static inline int cats_exr_image_decode(const uint8_t *src, size_t n, cats_image
     } else {
       c[0] = c[1] = c[2] = cats_exr__sample(p + off[4], ty[4]);
     }
+    float a = off[3] >= 0 ? cats_exr__sample(p + off[3], ty[3]) : 1.0f;
     for (int k = 0; k < 3; k++) {
       px[i * 4 + k] = cats_hdr__to8(c[k]);
     }
-    float a = off[3] >= 0 ? cats_exr__sample(p + off[3], ty[3]) : 1.0f;
     px[i * 4 + 3] = a <= 0.0f ? 0 : a >= 1.0f ? 255 : (uint8_t)(a * 255.0f + 0.5f);
   }
-  free(raw);
+  if (px != raw) {
+    free(raw);
+  } else if (stride > 4) {
+    uint8_t *shrunk = (uint8_t *)realloc(px, (size_t)lay.width * lay.height * 4);
+    if (shrunk) {
+      px = shrunk;
+    }
+  }
   out->width = lay.width;
   out->height = lay.height;
   out->rgba = px;
@@ -4019,15 +3010,92 @@ static inline int cats_exr_image_encode(const cats_image *in, const cats_options
   if (!f) {
     return CATS_ERR_NOMEM;
   }
+  float linear[256];
+  cats_hdr__table8(linear);
   for (size_t i = 0; i < count; i++) {
     for (int k = 0; k < 3; k++) {
-      f[i * 4 + k] = cats_hdr__from8(in->rgba[i * 4 + k]);
+      f[i * 4 + k] = linear[in->rgba[i * 4 + k]];
     }
     f[i * 4 + 3] = (float)in->rgba[i * 4 + 3] / 255.0f;
   }
   cats_exr_config_v1710 c = {in->width, in->height, 4, 2, 3};
   int rc = cats_exr_encode_v1710((const uint8_t *)f, count * 16, &c, out, out_n);
   free(f);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
+}
+
+/* DPX (SMPTE ST 268): gray, RGB, RGBA, ABGR; 8/10/12/16 bits, packed or filled, RLE. Shown as stored (no film log curve). */
+static inline int cats_dpx_image_decode(const uint8_t *src, size_t n, cats_image *out)
+{
+  cats_dpx_extended_info_v1747 info;
+  uint8_t *raw = NULL, *px;
+  size_t rn = 0, i, k;
+  unsigned ch, step, shift, abgr;
+  if (!src || !out) {
+    return CATS_ERR_ARG;
+  }
+  memset(out, 0, sizeof *out);
+  if (n < 4 || (memcmp(src, "SDPX", 4) && memcmp(src, "XPDS", 4))) {
+    return CATS_ERR_FORMAT;
+  }
+  if (cats_dpx_decode_extended_v1747(src, n, 0, &raw, &rn, &info) || !raw) {
+    return CATS_ERR_DECODE;
+  }
+  ch = info.config.descriptor == 50 ? 3 : info.config.descriptor == 51 || info.config.descriptor == 52 ? 4 : info.config.descriptor == 6 || info.config.descriptor < 5 ? 1 : 0;
+  if (!ch || info.config.depth > 16) {
+    free(raw);
+    return CATS_ERR_UNSUPPORTED;
+  }
+  abgr = info.config.descriptor == 52;
+  step = info.config.depth == 8 ? 1 : 2;
+  shift = info.config.depth - 8;
+  px = (uint8_t *)malloc((size_t)info.config.width * info.config.height * 4);
+  if (!px) {
+    free(raw);
+    return CATS_ERR_NOMEM;
+  }
+  for (i = 0; i < (size_t)info.config.width * info.config.height; i++) {
+    unsigned v[4];
+    for (k = 0; k < ch; k++) {
+      const uint8_t *p = raw + (i * ch + k) * step;
+      v[k] = (step == 1 ? p[0] : p[0] | (unsigned)p[1] << 8) >> shift;
+    }
+    px[i * 4] = (uint8_t)(ch == 1 ? v[0] : abgr ? v[3] : v[0]);
+    px[i * 4 + 1] = (uint8_t)(ch == 1 ? v[0] : abgr ? v[2] : v[1]);
+    px[i * 4 + 2] = (uint8_t)(ch == 1 ? v[0] : abgr ? v[1] : v[2]);
+    px[i * 4 + 3] = (uint8_t)(ch < 4 ? 255 : abgr ? v[0] : v[3]);
+  }
+  free(raw);
+  out->width = info.config.width;
+  out->height = info.config.height;
+  out->rgba = px;
+  return CATS_OK;
+}
+
+/* 8-bit RGB DPX, or RGBA when the image is not opaque. */
+static inline int cats_dpx_image_encode(const cats_image *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  cats_dpx_config_v1710 c;
+  uint8_t *px;
+  int alpha, rc;
+  (void)opt;
+  if (!in || !in->rgba || !out || !out_n || !in->width || !in->height) {
+    return CATS_ERR_ARG;
+  }
+  alpha = cats__has_alpha(in);
+  px = alpha ? in->rgba : cats__pack_rgb(in);
+  if (!px) {
+    return CATS_ERR_NOMEM;
+  }
+  memset(&c, 0, sizeof c);
+  c.width = in->width;
+  c.height = in->height;
+  c.channels = alpha ? 4 : 3;
+  c.depth = 8;
+  rc = cats_dpx_encode_v1710(px, (size_t)in->width * in->height * c.channels, &c, out, out_n);
+  if (!alpha) {
+    free(px);
+  }
   return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 #endif /* CATS_HDR_API_V1 */

@@ -328,7 +328,7 @@ static void cats_wmv3__idct8(int16_t *blk)
 static const uint8_t cats_wmv3__dcscale[32] = {0, 2, 4, 8, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 21};
 
 /* ---- AC coefficient (run, level, last) decoding ---- */
-typedef struct { uint8_t run, level; } cats_wmv3__rl;
+
 static uint8_t cats_wmv3__idx_run[8][190], cats_wmv3__idx_level[8][190];
 static uint8_t cats_wmv3__dl_level[8][2][44], cats_wmv3__dl_run[8][2][64];   /* [set][last][run] max level / [set][last][level] max run */
 static int cats_wmv3__rl_ready;

@@ -8,7 +8,7 @@
  * SPDX-License-Identifier: MPL-2.0
  *
  * lmplayer: media player with a luna-ui (HTML/CSS + OpenGL) front end.
- * Decoding uses the CATS decoders (libcats), audio output uses slibs/alsa.h.
+ * Decoding uses the CATS decoders (libcats), audio output is lmaudio.h (ALSA).
  * No SDL2.
  *
  * Build:
@@ -17,9 +17,18 @@
  *
  * Usage: lmplayer [files...]     (files can also be dropped on the window)
  * Keys:  Space play/pause  Left/Right seek 5s  Up/Down volume  N/P next/prev
- *        L loop  F fullscreen (Esc leaves it)  M mute  Q/Esc quit
+ *        L loop  F fullscreen (Esc leaves it)  M mute  D DoP  Q/Esc quit
  * Right click: context menu.
  * Sound button: volume, mute and output device (LMPLAYER_ALSA_DEVICE sets the initial one).
+ *
+ * Bit-perfect playback: choose a "hw:" device and leave the volume at 100%. Lossless files (wav, flac, alac, wavpack,
+ * tta, caf ...) then reach the converter unchanged at their own rate; the status line says "bit-perfect". Lossy
+ * formats are decoded to 24 bits or float. "default" goes through the sound server, which may convert.
+ *
+ * DSD (dsf / dff) is converted to 24-bit PCM, or sent as it is with DoP (DSD over PCM) when that is switched on in
+ * the context menu, with the D key or with LMPLAYER_DOP=1. DoP needs a converter that understands it, a "hw:" device
+ * running at 1/16 of the DSD rate and the volume at 100%; otherwise the PCM conversion is used. LMPLAYER_DOP=force
+ * accepts devices that are not "hw:" (they must pass the samples through untouched).
  */
 
 #define _GNU_SOURCE
@@ -37,6 +46,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define CATS_AUDIO_DECODE_BITS 24   /* lossy decoders compiled in here keep 24 bits */
 #include "libcats/codec.h"
 #include "cats_aac.h"  /* cats_m4s_audio: streaming m4a/mp4 AAC */
 #include "cats_avc.h"  /* cats_m4s_video: streaming mp4 AVC */
@@ -53,9 +63,15 @@
 #include "cats_wmvs.h"
 #include "cats_wmapa.h" /* WMA Professional audio in asf */ /* asf/wmv: WMV3 (Windows Media Video 9) video */
 #include "cats_avi.h"  /* cats_avis: AVI demux + MS-MPEG4 v3 (DivX 3) video, mp3 / ac3 / pcm audio */
+#include "cats_mpeg_audio.h"
+#include "cats_ac3.h"
+#define XA_DECODE_MP3 cats_mpeg_audio_audio_decode24
+#define XA_DECODE_AAC cats_aac_audio_decode
+#define XA_DECODE_AC3 cats_ac3_audio_decode
+#define XA_DECODE_EAC3 cats_eac3_audio_decode
 #define XA_WITH_OPUS   /* native CELT/SILK decoder: Ogg Opus streams packet by packet */
 #include "lmstream.h" /* xa_*: incremental wav / flac / mp3 / adts / ogg opus */
-#include "alsa.h"   /* slibs/alsa.h: AUDIO_init / AUDIO_play / AUDIO_close */
+#include "lmaudio.h"  /* ALSA output, resampler, dither */
 
 #define LUNA_UI_IMPLEMENTATION
 #include "luna-ui.h"
@@ -120,7 +136,11 @@ static int decode_any(MediaKind kind, const uint8_t *data, size_t size, const ch
         (!strcmp(d->name, "tga") && (!ext || strcasecmp(ext, ".tga"))))
       continue;
     Media m = {0};
-    if (d->decode(data, size, &m) == CATS_OK) { *out = m; return 0; }
+    int (*wide)(const uint8_t *, size_t, cats_audio *) =     /* the shared library rounds these to 16 bits */
+      !strcmp(d->name, "mp3") ? cats_mpeg_audio_audio_decode24 : !strcmp(d->name, "aac") ? cats_aac_audio_decode :
+      !strcmp(d->name, "vorbis") ? cats_vorbis_audio_decode : !strcmp(d->name, "ac3") ? cats_ac3_audio_decode :
+      !strcmp(d->name, "eac3") ? cats_eac3_audio_decode : NULL;
+    if ((wide ? wide(data, size, &m.audio) : d->decode(data, size, &m)) == CATS_OK) { *out = m; return 0; }
     free_media(kind, &m);
   }
   return -1;
@@ -187,7 +207,8 @@ static int gif_video(const uint8_t *data, size_t size, cats_video *out)
 /* ------------------------------------------------------------------ state */
 
 #define MAX_LIST 256
-#define PCM_CHUNK 1024
+#define PCM_CHUNK 1024   /* frames per write at up to 48 kHz; grows with the rate */
+#define PCM_CHUNK_MAX 8192
 #define VB_N 12   /* video decode-ahead frames (~400 ms at 30 fps): absorbs slow IDR / heavy frames */
 
 typedef struct {
@@ -212,14 +233,17 @@ typedef struct {
   /* audio thread */
   pthread_t thread;
   pthread_mutex_t lock;
-  pthread_mutex_t wlock;           /* held while the audio thread is inside AUDIO_play */
-  AUDIO out;
+  pthread_mutex_t wlock;           /* held while the audio thread is inside lmo_write */
+  LMOut out;
   int pcm_open;
   unsigned rate;                   /* rate ALSA actually selected */
-  double wpos;                     /* next source audio frame (fractional: linear resampler phase) */
+  double wpos;                     /* next source audio frame (fractional while resampling) */
   int flush;
   int audio_run;
   int audio_ok;
+  int dop;                         /* DSD over PCM: 0 off, 1 on hw: devices, 2 on any device */
+  int dop_any;                     /* LMPLAYER_DOP=force */
+  int dop_want, dop_on;            /* asked for at the last audio_open / in use; the device rate is then dsd_rate / 16 */
   int noaudio;                     /* audio device unavailable: use the wall clock */
 
   /* streaming (mp4/m4a): decoded incrementally by two worker threads */
@@ -240,9 +264,11 @@ typedef struct {
   int astream, vstream, srun;
   pthread_t athr, vthr;
   int athr_on, vthr_on;
-  float *ring;                     /* decoded audio ahead of the play position (guarded by lock) */
+  void *ring;                      /* decoded audio ahead of the play position (guarded by lock) */
+  LMSrcKind ring_kind;             /* int32 for lossless sources, else float32 */
   size_t ring_R;
-  uint64_t ring_w, sgen;
+  uint64_t ring_lo, ring_w, sgen;  /* the ring holds frames of [ring_lo, ring_w) */
+  int ring_end;                    /* the decoder has nothing after ring_w */
   pthread_mutex_t vlock;
   pthread_cond_t vcond;
   uint8_t *vb[VB_N];                /* decode-ahead ring: slot = frame % VB_N */
@@ -289,7 +315,7 @@ static double audio_position(void)
   double pos = 0;
   if (p->has_audio) {
     snd_pcm_sframes_t delay = 0;
-    if (p->pcm_open && snd_pcm_delay(p->out.handle, &delay) < 0) delay = 0;
+    if (p->pcm_open && snd_pcm_delay(p->out.pcm, &delay) < 0) delay = 0;
     if (delay < 0) delay = 0;
     double ratio = p->rate ? (double)p->audio.sample_rate / p->rate : 1.0;
     double frames = p->wpos - (double)delay * ratio;
@@ -299,62 +325,78 @@ static double audio_position(void)
   return pos;
 }
 
+static double lm_gain(void)
+{
+  return P.muted ? 0.0 : P.volume / 100.0;
+}
+
+/* The audio being played, as the renderer sees it (call with the lock held). */
+static LMSrc audio_source(void)
+{
+  Player *p = &P;
+  LMSrc s = {0};
+  s.ch = p->audio.channels;
+  s.bits = p->audio.bits;
+  s.rate = p->audio.sample_rate;
+  s.total = p->audio.frames;
+  if (p->astream) {
+    s.data = p->ring; s.kind = p->ring_kind; s.ring = p->ring_R;
+    s.hi = p->ring_w; s.ended = p->ring_end;
+    s.lo = s.hi > s.ring ? s.hi - s.ring : 0;
+    if (s.lo < p->ring_lo) s.lo = p->ring_lo;
+  } else {
+    s.data = p->audio.pcm; s.kind = LMR_PCM; s.hi = s.total;
+  }
+  return s;
+}
+
 static void *audio_thread(void *arg)
 {
   Player *p = arg;
-  int16_t buf[PCM_CHUNK * 8];
-  while (p->audio_run) {
+  LMRender render = {0};
+  uint8_t *buf = malloc(PCM_CHUNK_MAX * 8 * 4);
+  int32_t *dop = malloc(PCM_CHUNK_MAX * 8 * 4);
+  int phase = 0;                                  /* DoP marker */
+  while (buf && dop && p->audio_run) {
     pthread_mutex_lock(&p->lock);
     if (p->flush && p->pcm_open) {
-      snd_pcm_drop(p->out.handle);
-      snd_pcm_prepare(p->out.handle);
+      snd_pcm_drop(p->out.pcm);
+      snd_pcm_prepare(p->out.pcm);
       p->flush = 0;
     }
-    int ok = p->pcm_open && p->has_audio && p->playing && p->wpos < (double)p->audio.frames;
     size_t n = 0;
-    if (ok) {
-      unsigned ch = p->audio.channels;
-      /* Linear-interpolating resampler: source rate -> the rate ALSA selected. */
-      double ratio = p->rate ? (double)p->audio.sample_rate / p->rate : 1.0;
-      size_t total = p->audio.frames;
-      double scale = p->muted ? 0.0 : p->astream ? (double)p->volume / 100.0 * 32767.0
-                                                 : ldexp((double)p->volume / 100.0, 16 - (int)p->audio.bits);
-      n = PCM_CHUNK;
-      for (size_t i = 0; i < n; ++i) {
-        double sp = p->wpos + (double)i * ratio;
-        size_t i0 = (size_t)sp;
-        if (i0 >= total) { n = i; break; }
-        size_t i1 = i0 + 1 < total ? i0 + 1 : i0;
-        double f = sp - (double)i0;
-        if (p->astream) {
-          if (i1 >= p->ring_w) { n = i; break; }      /* decoder has not caught up yet */
-          const float *a0 = p->ring + (i0 % p->ring_R) * ch, *a1 = p->ring + (i1 % p->ring_R) * ch;
-          for (unsigned c = 0; c < ch; ++c) {
-            double v = (a0[c] + (a1[c] - (double)a0[c]) * f) * scale;
-            buf[i * ch + c] = (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
-          }
-        } else {
-          const int32_t *a0 = p->audio.pcm + i0 * ch, *a1 = p->audio.pcm + i1 * ch;
-          for (unsigned c = 0; c < ch; ++c) {
-            double v = (a0[c] + (a1[c] - (double)a0[c]) * f) * scale;
-            buf[i * ch + c] = (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
-          }
-        }
+    if (p->pcm_open && p->has_audio && p->playing && p->wpos < (double)p->audio.frames) {
+      n = (size_t)PCM_CHUNK * ((p->rate + 47999) / 48000);
+      if (n > PCM_CHUNK_MAX) n = PCM_CHUNK_MAX;
+      if (p->dop_on) {                            /* the PCM rate is the DoP rate divided by a power of two */
+        const cats_dsd_stream *d = p->xa->dsd;
+        double ratio = (double)p->audio.sample_rate / p->rate;
+        n = cats_dsd_dop_read(d->src, &d->info, (uint64_t)(p->wpos / ratio), n, p->muted, dop, &phase);
+        lmr_words24(dop, n, d->info.channels, &p->out.fmt, buf);
+        p->wpos += (double)n * ratio;
+      } else {
+        LMSrc s = audio_source();
+        n = lmr_render(&render, &s, &p->out.fmt, lm_gain(), &p->wpos, buf, n);
       }
-      if (n) p->wpos += (double)n * ratio;
-      else ok = 0;
     }
-    if (ok) pthread_mutex_lock(&p->wlock);
+    if (n) pthread_mutex_lock(&p->wlock);
     pthread_mutex_unlock(&p->lock);
-    if (!ok) {
+    if (!n) {
       struct timespec ts = {0, 5 * 1000 * 1000};
       nanosleep(&ts, NULL);
       continue;
     }
     /* Only this thread writes; close/open happen with playing==0 or under flush. */
-    AUDIO_play(&p->out, (char *)buf, (int)n);
+    int rc = lmo_write(&p->out, buf, n);
     pthread_mutex_unlock(&p->wlock);
+    if (rc) {                                     /* device gone: do not spin */
+      struct timespec ts = {0, 20 * 1000 * 1000};
+      nanosleep(&ts, NULL);
+    }
   }
+  lmr_free(&render);
+  free(buf);
+  free(dop);
   return NULL;
 }
 
@@ -363,7 +405,7 @@ static void *adec_thread(void *arg)
 {
   Player *p = arg;
   unsigned ch = p->audio.channels;
-  float *tmp = malloc((size_t)1024 * ch * sizeof(float));
+  float *tmp = malloc((size_t)1024 * ch * sizeof(float));     /* int32 samples when ring_kind is LMR_RING_I32 */
   uint64_t dgen = (uint64_t)-1;
   int eof = 0;
   while (tmp && p->srun) {
@@ -375,9 +417,10 @@ static void *adec_thread(void *arg)
     }
     uint64_t rpos = p->wpos < 0 ? 0 : (uint64_t)p->wpos;
     size_t used = p->ring_w > rpos ? (size_t)(p->ring_w - rpos) : 0;
+    used += lmr_history(p->audio.sample_rate, p->rate);          /* the resampler still looks at these */
     size_t room = p->ring_R > used ? p->ring_R - used : 0;
     pthread_mutex_unlock(&p->lock);
-    if (eof || room < 1024) {
+    if (eof || room < 1024 || p->dop_on) {                        /* DoP reads the file itself */
       struct timespec ts = {0, 5 * 1000 * 1000};
       nanosleep(&ts, NULL);
       continue;
@@ -385,9 +428,9 @@ static void *adec_thread(void *arg)
     size_t got = p->xa ? xa_read(p->xa, tmp, 1024) : p->wp ? cats_wmapa_read(p->wp, tmp, 1024) : p->wa ? cats_mkva_read(p->wa, tmp, 1024) : cats_m4s_audio_read(p->sa, tmp, 1024);
     pthread_mutex_lock(&p->lock);
     if (dgen == p->sgen) {
-      if (!got) eof = 1;
+      if (!got) eof = p->ring_end = 1;
       for (size_t i = 0; i < got; ++i)
-        memcpy(p->ring + ((p->ring_w + i) % p->ring_R) * ch, tmp + i * ch, ch * sizeof(float));
+        memcpy((float *)p->ring + ((p->ring_w + i) % p->ring_R) * ch, tmp + i * ch, ch * sizeof(float));
       p->ring_w += got;
     }
     pthread_mutex_unlock(&p->lock);
@@ -470,9 +513,21 @@ static void audio_close(void)
   Player *p = &P;
   pthread_mutex_lock(&p->wlock);
   pthread_mutex_lock(&p->lock);
-  if (p->pcm_open) { p->pcm_open = 0; AUDIO_close(&p->out); }
+  if (p->pcm_open) { p->pcm_open = 0; lmo_close(&p->out); }
+  p->dop_on = 0;
   pthread_mutex_unlock(&p->lock);
   pthread_mutex_unlock(&p->wlock);
+}
+
+static int is_dsd(void)
+{
+  return P.xa && P.xa->kind == XA_DSD;
+}
+
+/* DoP carries no volume: any other setting than 100% goes through PCM instead of being ignored. */
+static int dop_wanted(void)
+{
+  return P.dop && is_dsd() && P.volume == 100 && P.xa->dsd->info.dsd_rate % 16 == 0;
 }
 
 static int audio_open(void)
@@ -480,12 +535,21 @@ static int audio_open(void)
   Player *p = &P;
   audio_close();
   if (!p->has_audio || p->audio.channels == 0 || p->audio.channels > 8 || !strcmp(p->dev, "off")) return -1;
-  AUDIO a;
-  memset(&a, 0, sizeof a);
-  if (AUDIO_init(&a, p->dev, p->audio.sample_rate, (int)p->audio.channels, PCM_CHUNK, 1, 0)) return -1;
+  LMOut a;
+  int dop = 0;
+  p->dop_want = dop_wanted();
+  if (p->dop_want) {
+    unsigned rate = p->xa->dsd->info.dsd_rate / 16;
+    if (!lmo_open(&a, p->dev, rate, p->audio.channels)) {
+      dop = a.fmt.rate == rate && a.fmt.valid >= 24 && (a.direct || p->dop == 2);
+      if (!dop) lmo_close(&a);
+    }
+  }
+  if (!dop && lmo_open(&a, p->dev, p->audio.sample_rate, p->audio.channels)) return -1;
   pthread_mutex_lock(&p->lock);
   p->out = a;
-  p->rate = a.freq;
+  p->rate = a.fmt.rate;
+  p->dop_on = dop;
   p->pcm_open = 1;
   p->flush = 0;
   pthread_mutex_unlock(&p->lock);
@@ -542,6 +606,16 @@ static void unload(void)
   p->duration = 0;
 }
 
+/* Make the decoder resume a little before wpos, so the resampler has its history (lock held). */
+static void ring_restart(void)
+{
+  Player *p = &P;
+  uint64_t at = (uint64_t)p->wpos, h = lmr_history(p->audio.sample_rate, p->rate);
+  p->ring_lo = p->ring_w = at > h ? at - h : 0;
+  p->ring_end = 0;
+  p->sgen++;
+}
+
 static void seek_to(double t)
 {
   Player *p = &P;
@@ -552,8 +626,8 @@ static void seek_to(double t)
   if (p->has_audio) {
     pthread_mutex_lock(&p->lock);
     double f = t * p->audio.sample_rate;
-    p->wpos = f < (double)p->audio.frames ? f : (double)p->audio.frames;
-    if (p->astream) { p->ring_w = (uint64_t)p->wpos; p->sgen++; }
+    p->wpos = floor(f < (double)p->audio.frames ? f : (double)p->audio.frames);
+    if (p->astream) ring_restart();
     p->flush = 1;
     pthread_mutex_unlock(&p->lock);
   }
@@ -572,8 +646,8 @@ static void set_playing(int on)
     p->flush = 1;
     /* resume from the position that was heard */
     double f = p->clock_pos * p->audio.sample_rate;
-    p->wpos = f < (double)p->audio.frames ? f : (double)p->audio.frames;
-    if (p->astream) { p->ring_w = (uint64_t)p->wpos; p->sgen++; }
+    p->wpos = floor(f < (double)p->audio.frames ? f : (double)p->audio.frames);
+    if (p->astream) ring_restart();
     pthread_mutex_unlock(&p->lock);
   }
   if (P.e_play >= 0) luna_set_text(P.e_play, on ? "❚❚" : "▶");
@@ -666,6 +740,33 @@ static void load_finish(void)
   begin_playback(idx);
 }
 
+/* "44100 Hz  2 ch  24 bit", and what happens on the way to the device */
+static void audio_status(void)
+{
+  Player *p = &P;
+  char s[256];
+  if (is_dsd() && p->pcm_open) {
+    const unsigned r = p->xa->dsd->info.dsd_rate;
+    const char *why = !p->dop || p->dop_on ? "" : p->volume != 100 ? "  (DoP needs volume 100%)" : "  (no DoP on this device)";
+    int k = snprintf(s, sizeof s, "DSD%u  %u ch  >  ", (r + 22050) / 44100, p->audio.channels);
+    if (p->dop_on) snprintf(s + k, sizeof s - (size_t)k, "DoP  %u Hz  bit-perfect%s", p->rate, p->muted ? "  muted" : "");
+    else snprintf(s + k, sizeof s - (size_t)k, "PCM  %u Hz  %u bit%s", p->rate, p->out.fmt.valid < 24 ? p->out.fmt.valid : 24, why);
+    set_status(s);
+    return;
+  }
+  int n = snprintf(s, sizeof s, "%u Hz  %u ch", p->audio.sample_rate, p->audio.channels);
+  LMSrc src = audio_source();
+  if (src.kind == LMR_RING_F32) n += snprintf(s + n, sizeof s - (size_t)n, "  float");
+  else n += snprintf(s + n, sizeof s - (size_t)n, "  %u bit", p->audio.bits);
+  if (p->pcm_open) {
+    const LMFmt *f = &p->out.fmt;
+    n += snprintf(s + n, sizeof s - (size_t)n, "  >  %u bit", f->valid);
+    if (f->rate != p->audio.sample_rate) snprintf(s + n, sizeof s - (size_t)n, "  resampled to %u Hz", f->rate);
+    else if (lmr_exact(&src, f, lm_gain())) snprintf(s + n, sizeof s - (size_t)n, p->out.direct ? "  bit-perfect" : "  unaltered up to the mixer");
+  }
+  set_status(s);
+}
+
 static void begin_playback(int idx)
 {
   Player *p = &P;
@@ -679,10 +780,9 @@ static void begin_playback(int idx)
     char s[256];
     if (p->has_video) snprintf(s, sizeof s, "%ux%u  %.2f fps%s", p->video.width, p->video.height, video_fps(),
                                p->has_audio ? "  +audio" : "");
-    else if (p->has_audio) snprintf(s, sizeof s, "%u Hz  %u ch  %u bit", p->audio.sample_rate, p->audio.channels,
-                                    p->audio.bits);
+    else if (p->has_audio) s[0] = 0;
     else snprintf(s, sizeof s, "%ux%u image", p->image.width, p->image.height);
-    set_status(s);
+    if (s[0]) set_status(s); else audio_status();
   }
   if (p->e_title >= 0) luna_set_text(p->e_title, lm_base(path));
   p->layout_dirty = 1;
@@ -831,6 +931,24 @@ static void stream_discard(Loader *l)
   l->stream = 0;
 }
 
+/* Ring buffer and decoder thread for the audio source just installed. bits: 0 for float samples. */
+static void audio_stream_start(unsigned rate, unsigned ch, unsigned bits, uint64_t frames)
+{
+  Player *p = &P;
+  p->audio.sample_rate = rate;
+  p->audio.channels = ch;
+  p->audio.bits = bits ? bits : 32;
+  p->audio.frames = (size_t)frames;
+  p->ring_kind = bits ? LMR_RING_I32 : LMR_RING_F32;
+  p->ring_R = (size_t)rate * 3;
+  p->ring = malloc(p->ring_R * ch * sizeof(float));
+  p->ring_lo = p->ring_w = 0; p->ring_end = 0; p->sgen = 0; p->wpos = 0;
+  if (!p->ring) return;
+  p->has_audio = p->astream = 1;
+  pthread_create(&p->athr, NULL, adec_thread, p);
+  p->athr_on = 1;
+}
+
 /* Hand the opened sources to the player and start the decoder threads (main thread). */
 static void stream_install(Loader *l)
 {
@@ -853,50 +971,11 @@ static void stream_install(Loader *l)
   l->stream = 0;
   p->abuf = abuf;
   p->srun = 1;
-  if (xa) {
-    p->xa = xa;
-    p->audio.sample_rate = xa->rate;
-    p->audio.channels = xa->ch;
-    p->audio.bits = 16;
-    p->audio.frames = (size_t)xa->frames;
-    p->ring_R = (size_t)xa->rate * 3;
-    p->ring = malloc(p->ring_R * xa->ch * sizeof(float));
-    p->ring_w = 0; p->sgen = 0; p->wpos = 0;
-    if (p->ring) { p->has_audio = p->astream = 1; pthread_create(&p->athr, NULL, adec_thread, p); p->athr_on = 1; }
-  }
-  if (wp) {
-    p->wp = wp;
-    p->audio.sample_rate = wp->rate;
-    p->audio.channels = wp->ch;
-    p->audio.bits = 16;
-    p->audio.frames = (size_t)cats_wmapa_frames(wp);
-    p->ring_R = (size_t)wp->rate * 3;
-    p->ring = malloc(p->ring_R * wp->ch * sizeof(float));
-    p->ring_w = 0; p->sgen = 0; p->wpos = 0;
-    if (p->ring) { p->has_audio = p->astream = 1; pthread_create(&p->athr, NULL, adec_thread, p); p->athr_on = 1; }
-  }
-  if (wa) {
-    p->wa = wa;
-    p->audio.sample_rate = wa->rate;
-    p->audio.channels = wa->ch;
-    p->audio.bits = 16;
-    p->audio.frames = (size_t)cats_mkva_frames(wa);
-    p->ring_R = (size_t)wa->rate * 3;
-    p->ring = malloc(p->ring_R * wa->ch * sizeof(float));
-    p->ring_w = 0; p->sgen = 0; p->wpos = 0;
-    if (p->ring) { p->has_audio = p->astream = 1; pthread_create(&p->athr, NULL, adec_thread, p); p->athr_on = 1; }
-  }
-  if (sa) {
-    p->sa = sa;
-    p->audio.sample_rate = sa->rate;
-    p->audio.channels = sa->ch;
-    p->audio.bits = 16;
-    p->audio.frames = (size_t)cats_m4s_audio_frames(sa);
-    p->ring_R = (size_t)sa->rate * 3;
-    p->ring = malloc(p->ring_R * sa->ch * sizeof(float));
-    p->ring_w = 0; p->sgen = 0; p->wpos = 0;
-    if (p->ring) { p->has_audio = p->astream = 1; pthread_create(&p->athr, NULL, adec_thread, p); p->athr_on = 1; }
-  }
+  p->xa = xa; p->wp = wp; p->wa = wa; p->sa = sa;
+  if (xa) audio_stream_start(xa->rate, xa->ch, xa->bits, xa->frames);
+  else if (wp) audio_stream_start(wp->rate, wp->ch, 0, cats_wmapa_frames(wp));
+  else if (wa) audio_stream_start(wa->rate, wa->ch, 0, cats_mkva_frames(wa));
+  else if (sa) audio_stream_start(sa->rate, sa->ch, 0, cats_m4s_audio_frames(sa));
   if (sv || wv || av || hv || iv || mv || wm) {
     unsigned vw = wm ? wm->width : mv ? mv->width : sv ? sv->width : wv ? wv->width : av ? av->width : hv ? hv->width : iv->width, vh = wm ? wm->height : mv ? mv->height : sv ? sv->height : wv ? wv->height : av ? av->height : hv ? hv->height : iv->height;
     p->sv = sv;
@@ -1036,6 +1115,20 @@ static const char *css =
   ".item:hover{background:#22314a;}"
   ".cur{color:#fff;background:#2b5a8f;}";
 
+static void audio_reopen(void)
+{
+  Player *p = &P;
+  if (!p->has_audio) return;
+  double pos = current_pos();
+  int was = p->playing;
+  set_playing(0);
+  p->noaudio = audio_open() < 0;
+  if (!p->noaudio && !p->has_video) audio_status();
+  else set_status(p->noaudio ? (strcmp(p->dev, "off") ? "Audio device unavailable" : "Sound output off") : "Sound output changed");
+  seek_to(pos);
+  set_playing(was);
+}
+
 static void set_volume(int v)
 {
   char st[32];
@@ -1044,6 +1137,9 @@ static void set_volume(int v)
   luna_dom_set_attr(P.e_volfill, "style", st);
   snprintf(st, sizeof st, "%d%%", P.volume);
   if (P.e_vpct >= 0) luna_set_text(P.e_vpct, st);
+  int want = dop_wanted();
+  if (P.pcm_open && want != P.dop_want && (want || P.dop_on)) audio_reopen();
+  else if (P.pcm_open && !P.has_video) audio_status();
 }
 
 static void lm_mute(LunaElement *e);
@@ -1101,21 +1197,20 @@ static void sound_refresh(void)
   free(h);
 }
 
+static void lm_dop(void)
+{
+  P.dop = P.dop ? 0 : P.dop_any ? 2 : 1;
+  if (is_dsd()) audio_reopen();
+  else set_status(P.dop ? "DoP on (used for DSD files)" : "DoP off");
+}
+
 /* Switch the output device, keeping the playback position. */
 static void sound_select(const char *name)
 {
   Player *p = &P;
   if (!strcmp(p->dev, name)) return;
   snprintf(p->dev, sizeof p->dev, "%s", name);
-  if (p->has_audio) {
-    double pos = current_pos();
-    int was = p->playing;
-    set_playing(0);
-    p->noaudio = audio_open() < 0;
-    set_status(p->noaudio ? (strcmp(p->dev, "off") ? "Audio device unavailable" : "Sound output off") : "Sound output changed");
-    seek_to(pos);
-    set_playing(was);
-  }
+  audio_reopen();
   sound_refresh();
 }
 
@@ -1173,6 +1268,7 @@ static void lm_mute(LunaElement *e)
   if (P.muted) luna_add_class(P.e_mute, "on"); else luna_remove_class(P.e_mute, "on");
   luna_set_text(P.e_mute, P.muted ? "Mute" : "Vol");
   luna_set_text(luna_get_element_by_id("sndmute"), P.muted ? "Unmute" : "Mute");
+  if (P.pcm_open && !P.has_video) audio_status();
 }
 static void lm_list(LunaElement *e)
 {
@@ -1246,7 +1342,7 @@ static void refresh_list(void)
 
 /* ---- right-click context menu ---- */
 enum { CX_PLAY, CX_STOP, CX_PREV, CX_NEXT, CX_BACK, CX_FWD, CX_VOLUP, CX_VOLDN, CX_LOOP, CX_MUTE, CX_FULL, CX_LIST,
-       CX_SOUND, CX_QUIT, CX_SEP };
+       CX_SOUND, CX_DOP, CX_QUIT, CX_SEP };
 
 static void ctx_hide(void)
 {
@@ -1273,6 +1369,7 @@ static void ctx_open(double x, double y)
     { CX_VOLDN, "Volume -5%", 0 },
     { CX_MUTE, "Mute", p->muted },
     { CX_SOUND, "Sound output...", 0 },
+    { CX_DOP, "DSD over PCM (DoP)", p->dop != 0 },
     { CX_SEP, NULL, 0 },
     { CX_LOOP, "Loop", p->loop },
     { CX_LIST, "Playlist", p->list_shown },
@@ -1331,6 +1428,7 @@ static void lm_ctx(LunaElement *e)
   case CX_LIST: lm_list(NULL); break;
   case CX_FULL: lm_full(NULL); break;
   case CX_SOUND: lm_sound(NULL); break;
+  case CX_DOP: lm_dop(); break;
   case CX_QUIT: P.quit = 1; break;
   }
 }
@@ -1543,6 +1641,7 @@ static int on_key(int key, int scancode, int action, int mods, void *ud)
   case 'L': if (action == LUNA_PRESS) lm_loop(NULL); return 1;
   case 'F': if (action == LUNA_PRESS) lm_full(NULL); return 1;
   case 'M': if (action == LUNA_PRESS) lm_mute(NULL); return 1;
+  case 'D': if (action == LUNA_PRESS) lm_dop(); return 1;
   case 'S': if (action == LUNA_PRESS) lm_stop(NULL); return 1;
   case LUNA_KEY_ESCAPE:
     if (P.ctx_shown) { ctx_hide(); return 1; }
@@ -1629,6 +1728,9 @@ int main(int argc, char **argv)
   pthread_cond_init(&p->vcond, NULL);
   p->volume = 100;
   snprintf(p->dev, sizeof p->dev, "%s", getenv("LMPLAYER_ALSA_DEVICE") ? getenv("LMPLAYER_ALSA_DEVICE") : "default");
+  const char *dop = getenv("LMPLAYER_DOP");
+  p->dop = !dop || !*dop || !strcmp(dop, "0") ? 0 : !strcmp(dop, "force") ? 2 : 1;
+  p->dop_any = p->dop == 2;
   p->shown_frame = -1;
   for (int i = 1; i < argc; ++i) add_path(argv[i]);
 

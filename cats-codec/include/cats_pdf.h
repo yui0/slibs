@@ -47,13 +47,6 @@
 #include FT_FREETYPE_H
 #endif
 
-#ifndef CATS_PDF_NO_JPEG
-#ifndef CATS_JPEG_IMPLEMENTATION
-#define CATS_JPEG_IMPLEMENTATION
-#endif
-#include "cats_jpeg.h"
-#endif
-
 typedef enum {
   CATS_PDF_ERROR_DATA,
   CATS_PDF_ERROR_LIMIT,
@@ -115,7 +108,7 @@ static inline guint8 *cats_pdf_render_rect(CatsPdf *pdf, int page, int width, in
 static inline CatsPdfChar *cats_pdf_page_text(CatsPdf *pdf, int page, int *count);
 static inline char *cats_pdf_page_text_utf8(CatsPdf *pdf, int page);
 static inline char *cats_pdf_info(CatsPdf *pdf, const char *key);
-static inline gboolean cats_pdf_modified(const CatsPdf *pdf);
+
 static inline guint8 *cats_pdf_save(CatsPdf *pdf, gsize *size, GError **error);
 static inline void cats_pdf_free(CatsPdf *pdf);
 static inline gboolean cats_pdf_annot_add(CatsPdf *pdf, int page, const CatsPdfAnnot *annot, GError **error);
@@ -4025,7 +4018,6 @@ static void pdf__w_trailer_keys(CatsPdf *pdf, GByteArray *out)
   }
 }
 
-static inline gboolean cats_pdf_modified(const CatsPdf *pdf) { return pdf && g_hash_table_size(pdf->dirty) > 0; }
 
 static inline guint8 *cats_pdf_save(CatsPdf *pdf, gsize *size, GError **error)
 {

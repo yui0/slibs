@@ -50,14 +50,7 @@
 extern "C" {
 #endif
 typedef int (*cats_gif_sink)(void *, const uint8_t *, size_t);
-typedef struct cats_gif_image {
-  uint16_t width, height;
-  const uint8_t *indices;
-  size_t capacity, stride;
-  const uint8_t *palette_rgb; /* 768 bytes: 256 x {R,G,B}. */
-  int transparent_index; /* -1: opaque; 0..255: transparent. */
-  unsigned delay_centiseconds;
-} cats_gif_image;
+
 typedef struct cats_gif__writer {
   cats_gif_sink sink;
   void *user;
@@ -95,29 +88,7 @@ static inline unsigned cats_gif__slot_v949(uint32_t key)
   return (unsigned)((key * UINT32_C(2654435761)) % CATS_GIF_HASH_V949);
 }
 static inline int cats_gif__lzw_v1751(const uint8_t *, size_t, unsigned, unsigned, unsigned, unsigned, cats_gif_sink, void *);
-static inline int cats_gif_encode(const cats_gif_image *img, cats_gif_sink sink, void *user)
-{
-  uint8_t header[13] = {'G', 'I', 'F', '8', '9', 'a', 0, 0, 0, 0, 0xF7, 0, 0};
-  uint8_t gce[8] = {0x21, 0xF9, 4, 0, 0, 0, 0, 0}, desc[10] = {0x2C, 0, 0, 0, 0, 0, 0, 0, 0, 0}, ending = 0x3b;
-  if (!img || !sink || !img->indices || !img->palette_rgb || !img->width || !img->height || img->stride < img->width ||
-      (size_t)(img->height - 1u) > (SIZE_MAX - img->width) / img->stride || img->capacity < (size_t)(img->height - 1u) * img->stride + img->width ||
-      img->transparent_index < -1 || img->transparent_index > 255 || img->delay_centiseconds > 65535u)return -1;
-  header[6] = (uint8_t)img->width;
-  header[7] = (uint8_t)(img->width >> 8u);
-  header[8] = (uint8_t)img->height;
-  header[9] = (uint8_t)(img->height >> 8u);
-  desc[5] = header[6];
-  desc[6] = header[7];
-  desc[7] = header[8];
-  desc[8] = header[9];
-  gce[3] = (uint8_t)(img->transparent_index >= 0 ? 1u : 0u);
-  gce[4] = (uint8_t)img->delay_centiseconds;
-  gce[5] = (uint8_t)(img->delay_centiseconds >> 8u);
-  gce[6] = (uint8_t)(img->transparent_index >= 0 ? img->transparent_index : 0);
-  if (sink(user, header, sizeof(header)) || sink(user, img->palette_rgb, 768u) || sink(user, gce, sizeof(gce)) || sink(user, desc, sizeof(desc)) ||
-      cats_gif__lzw_v1751(img->indices, img->stride, img->width, img->height, 0, 8u, sink, user) || sink(user, &ending, 1u))return -3;
-  return 0;
-}
+
 /* Output is the GIF's *first* non-interlaced frame. Offsets must be zero
    and frame dimensions must match the logical canvas. No compositing. */
 static inline int cats_gif_decode(const uint8_t*src, size_t length,
@@ -371,17 +342,7 @@ static inline int cats_gif__header_v1751(cats_gif__buf_v1751 *b, unsigned w, uns
   }
   return 0;
 }
-static inline int cats_gif__frame_valid_v1751(const cats_gif_frame_v1751 *f, unsigned w, unsigned h, unsigned global)
-{
-  unsigned n = f->palette_count ? f->palette_count : global, y, x;
-  if (!f->indices || !f->width || !f->height || f->left > w || f->top > h || f->width > w - f->left || f->height > h - f->top ||
-      f->stride < f->width || (size_t)(f->height - 1u) > (SIZE_MAX - f->width) / f->stride ||
-      f->capacity < (size_t)(f->height - 1u) * f->stride + f->width || !n || n > 256u ||
-      (f->palette_count && !f->palette_rgb) || f->disposal > 3u || f->interlaced > 1u ||
-      f->transparent_index < -1 || f->transparent_index >= (int)n)return -1;
-  for (y = 0; y < f->height; y++)for (x = 0; x < f->width; x++)if (f->indices[(size_t)y * f->stride + x] >= n)return -1;
-  return 0;
-}
+
 /* Shared LZW writer: encoder has one dictionary insertion of look-ahead.
  * After its final data code the decoder can cross a width boundary BEFORE EOI. */
 static inline int cats_gif__lzw_v1751(const uint8_t *idx, size_t stride, unsigned w, unsigned h, unsigned interlace, unsigned minbits, cats_gif_sink sink, void *user)
@@ -457,27 +418,7 @@ static inline int cats_gif__write_frame_v1751(cats_gif__buf_v1751 *b, const cats
       (f->palette_count && cats_gif__table_v1751(b, f->palette_rgb, n)))return -1;
   return cats_gif__lzw_v1751(f->indices, f->stride, f->width, f->height, f->interlaced, mb < 2u ? 2u : mb, cats_gif__append_v1751, b);
 }
-static inline int cats_gif_encode_animation_v1751(unsigned w, unsigned h, const uint8_t *global, unsigned global_n, unsigned bg, int loop,
-    const cats_gif_frame_v1751 *frames, size_t count, size_t max_bytes, uint8_t **out, size_t *out_n)
-{
-  cats_gif__buf_v1751 b = {NULL, 0, 0, CATS_GIF_MAX_BYTES_V1751};
-  size_t i, pixels = 0;
-  uint8_t end = 0x3b;
-  if (!out || !out_n || !frames || !count || count > CATS_GIF_MAX_FRAMES_V1751 || !w || !h || w > 65535u || h > 65535u || (size_t)w * h > CATS_GIF_MAX_PIXELS_V1751)return -1;
-  if (max_bytes && max_bytes < b.limit)b.limit = max_bytes;
-  if (cats_gif__header_v1751(&b, w, h, global, global_n, bg, loop))goto fail;
-  for (i = 0; i < count; i++) {
-    size_t n = (size_t)frames[i].width * frames[i].height;
-    if (n > CATS_GIF_MAX_PIXELS_V1751 - pixels || cats_gif__frame_valid_v1751(frames + i, w, h, global_n) || cats_gif__write_frame_v1751(&b, frames + i, global_n))goto fail;
-    pixels += n;
-  }
-  if (cats_gif__append_v1751(&b, &end, 1u))goto fail;
-  *out = b.p;
-  *out_n = b.n;
-  return 0;
-fail: free(b.p);
-  return -1;
-}
+
 /* Exact-color lookup, then bounded 5:5:5 weighted median-cut if needed. */
 typedef struct cats_gif__bin_v1751 {
   uint32_t count, sum[3];
@@ -638,176 +579,8 @@ fail: free(hist);
   free(map);
   return -1;
 }
-/* Try a full or cropped reconstructed image. Compact its palette, and try
- * the existing global table too. Holes use a new transparent index only. */
-static inline int cats_gif__candidate_v1751(const uint8_t *idx, const uint8_t *pal, const uint8_t *prev, unsigned w, unsigned x0, unsigned y0, unsigned rw, unsigned rh,
-    unsigned holes, unsigned delay, const uint8_t *global, unsigned gn, cats_gif__buf_v1751 *best, size_t *best_pixels, unsigned *best_holes)
-{
-  uint8_t local[768],*pixels = NULL,*mapped = NULL;
-  unsigned remap[256], globalmap[256], used[256] = {0};
-  unsigned x, y, n = 0, i, j, trans = 256, can = 1;
-  size_t count = (size_t)rw * rh, p = 0;
-  cats_gif_frame_v1751 f;
-  cats_gif__buf_v1751 trial = {NULL, 0, 0, CATS_GIF_MAX_BYTES_V1751};
-  int rc = -1;
-  for (i = 0; i < 256u; i++)remap[i] = 256u;
-  pixels = (uint8_t*)malloc(count);
-  mapped = (uint8_t*)malloc(count);
-  if (!pixels || !mapped)goto done;
-  /* Find used opaque colors first; reserve a transparent slot afterwards. */
-  for (y = y0; y < y0 + rh; y++)for (x = x0; x < x0 + rw; x++) {
-      size_t at = (size_t)y * w + x;
-      unsigned v = idx[at];
-      if (holes && !memcmp(pal + 3u * v, prev + 3u * at, 3u))continue;
-      if (remap[v] == 256u) {
-        remap[v] = n;
-        memcpy(local + 3u * n, pal + 3u * v, 3u);
-        n++;
-      }
-    }
-  if (holes) {
-    if (n == 256u) {
-      rc = 0;
-      goto done;
-    }
-    trans = n++;
-    memset(local + 3u * trans, 0, 3u);
-  }
-  if (!n)goto done;
-  for (y = y0; y < y0 + rh; y++)for (x = x0; x < x0 + rw; x++) {
-      size_t at = (size_t)y * w + x;
-      unsigned v = idx[at];
-      pixels[p++] = (uint8_t)(holes && !memcmp(pal + 3u * v, prev + 3u * at, 3u) ? trans : remap[v]);
-    }
-  memset(&f, 0, sizeof(f));
-  f.left = (uint16_t)x0;
-  f.top = (uint16_t)y0;
-  f.width = (uint16_t)rw;
-  f.height = (uint16_t)rh;
-  f.delay_centiseconds = (uint16_t)delay;
-  f.disposal = 1;
-  f.transparent_index = holes ? (int)trans : -1;
-  f.indices = pixels;
-  f.capacity = count;
-  f.stride = rw;
-  f.palette_rgb = local;
-  f.palette_count = n;
-  /* Global mapping needs a free index for transparency, including pad colors. */
-  for (i = 0; i < n; i++)if (i != trans) {
-      for (j = 0; j < gn; j++)if (!memcmp(local + 3u * i, global + 3u * j, 3u))break;
-      if (j == gn) {
-        can = 0;
-        break;
-      }
-      globalmap[i] = j;
-      used[j] = 1;
-    }
-  if (can && holes) {
-    for (j = 0; j < gn && used[j]; j++) {} if (j == gn)can = 0;
-    else globalmap[trans] = j;
-  }
-  if (can) {
-    for (p = 0; p < count; p++)mapped[p] = (uint8_t)globalmap[pixels[p]];
-    f.indices = mapped;
-    f.palette_count = 0;
-    f.transparent_index = holes ? (int)globalmap[trans] : -1;
-    if (cats_gif__write_frame_v1751(&trial, &f, gn))goto done;
-    if (!best->p || trial.n < best->n) {
-      free(best->p);
-      *best = trial;
-      trial.p = NULL;
-      trial.n = trial.cap = 0;
-      *best_pixels = count;
-      *best_holes = holes;
-    }
-    free(trial.p);
-    trial.p = NULL;
-    trial.n = trial.cap = 0;
-  }
-  f.indices = pixels;
-  f.palette_count = n;
-  f.transparent_index = holes ? (int)trans : -1;
-  if (cats_gif__write_frame_v1751(&trial, &f, gn))goto done;
-  if (!best->p || trial.n < best->n) {
-    free(best->p);
-    *best = trial;
-    trial.p = NULL;
-    *best_pixels = count;
-    *best_holes = holes;
-  }
-  rc = 0;
-done: free(trial.p);
-  free(pixels);
-  free(mapped);
-  return rc;
-}
-/* Packed opaque RGB24 canvases, exact mode or median-cut, optional delta.
- * Full and delta candidates reproduce the SAME quantized canvas. */
-static inline int cats_gif_encode_rgb_animation_v1751(const uint8_t *rgb, size_t rgb_n, unsigned w, unsigned h, size_t frames, const uint16_t *delays, unsigned default_delay, int loop, unsigned quantize, unsigned delta, size_t max_bytes, uint8_t **out, size_t *out_n, cats_gif_stats_v1751 *stats)
-{
-  cats_gif__buf_v1751 b = {NULL, 0, 0, CATS_GIF_MAX_BYTES_V1751}, best = {NULL, 0, 0, CATS_GIF_MAX_BYTES_V1751};
-  cats_gif_stats_v1751 st = {0, 0, 0, 0, 0};
-  uint8_t *idx = NULL,*prev = NULL, pal[768], global[768] = {0}, end = 0x3b;
-  size_t n, f, p, best_pixels = 0;
-  unsigned gn = 0, colors, best_holes = 0;
-  int lossy;
-  if (!rgb || !out || !out_n || !w || !h || w > 65535u || h > 65535u || !frames || frames > CATS_GIF_MAX_FRAMES_V1751 || default_delay > 65535u || loop < -1 || loop > 65535 || quantize > 1u || delta > 1u)return -1;
-  n = (size_t)w * h;
-  if (n > 16777216u || n > CATS_GIF_MAX_PIXELS_V1751 / frames || rgb_n != n * frames * 3u)return -1;
-  if (max_bytes && max_bytes < b.limit)b.limit = max_bytes;
-  idx = (uint8_t*)malloc(n);
-  prev = (uint8_t*)malloc(n * 3u);
-  if (!idx || !prev)goto fail;
-  for (f = 0; f < frames; f++) {
-    unsigned x, y, x0 = w, y0 = h, x1 = 0, y1 = 0, delay = delays ? delays[f] : default_delay;
-    if (cats_gif__quantize_v1751(rgb + f * n * 3u, n, quantize, 256u, idx, pal, &colors, &lossy))goto fail;
-    if (lossy)st.quantized_frames++;
-    if (!f) {
-      gn = 1u << cats_gif__palbits_v1751(colors);
-      memcpy(global, pal, colors * 3u);
-      if (cats_gif__header_v1751(&b, w, h, global, gn, 0, loop))goto fail;
-    }
-    if (cats_gif__candidate_v1751(idx, pal, prev, w, 0, 0, w, h, 0, delay, global, gn, &best, &best_pixels, &best_holes))goto fail;
-    if (f && delta) {
-      for (y = 0; y < h; y++)for (x = 0; x < w; x++) {
-          p = (size_t)y * w + x;
-          if (memcmp(pal + 3u * idx[p], prev + 3u * p, 3u)) {
-            if (x < x0)x0 = x;
-            if (y < y0)y0 = y;
-            if (x >= x1)x1 = x + 1u;
-            if (y >= y1)y1 = y + 1u;
-          }
-        }
-      if (x0 == w) {
-        x0 = y0 = 0;
-        x1 = y1 = 1;
-      }
-      if ((x1 - x0 != w || y1 - y0 != h) && cats_gif__candidate_v1751(idx, pal, prev, w, x0, y0, x1 - x0, y1 - y0, 0, delay, global, gn, &best, &best_pixels, &best_holes))goto fail;
-      if (cats_gif__candidate_v1751(idx, pal, prev, w, x0, y0, x1 - x0, y1 - y0, 1, delay, global, gn, &best, &best_pixels, &best_holes))goto fail;
-    }
-    if (cats_gif__append_v1751(&b, best.p, best.n))goto fail;
-    st.frames++;
-    st.encoded_pixels += best_pixels;
-    if (best_pixels < n)st.delta_frames++;
-    if (best_holes)st.transparent_frames++;
-    free(best.p);
-    best.p = NULL;
-    best.n = best.cap = 0;
-    for (p = 0; p < n; p++)memcpy(prev + 3u * p, pal + 3u * idx[p], 3u);
-  }
-  if (cats_gif__append_v1751(&b, &end, 1u))goto fail;
-  free(idx);
-  free(prev);
-  *out = b.p;
-  *out_n = b.n;
-  if (stats) * stats = st;
-  return 0;
-fail: free(best.p);
-  free(b.p);
-  free(idx);
-  free(prev);
-  return -1;
-}
+
+
 /* Full RGBA canvases: reserve transparent index 0 on every frame, use
  * restore-background between frames. Exact mode requires binary alpha and
  * at most 255 opaque colors per frame; quantize mode thresholds at 128.
@@ -1300,6 +1073,80 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
   return CATS_OK;
 }
 #endif /* CATS_COMMON_API_V1 */
+#ifndef CATS_COMMON_VIDEO_API_V1
+#define CATS_COMMON_VIDEO_API_V1
+/* frames of RGBA8, back to back: rgba = frames * width * height * 4 bytes (malloc) */
+typedef struct {
+  uint32_t width, height;
+  uint32_t fps_num, fps_den;
+  size_t frames;
+  uint8_t *rgba;
+} cats_video;
+static inline void cats_video_free(cats_video *v)
+{
+  if (v) {
+    free(v->rgba);
+    memset(v, 0, sizeof *v);
+  }
+}
+/* RGBA8 -> planar I420 (BT.601, limited range); chroma planes are rounded up for odd sizes */
+static inline void cats__rgba_to_i420(const uint8_t *rgba, uint32_t w, uint32_t h, uint8_t *yuv)
+{
+  uint32_t x, y, cw = (w + 1) / 2, ch = (h + 1) / 2;
+  uint8_t *py = yuv, *pu = yuv + (size_t)w * h, *pv = pu + (size_t)cw * ch;
+  for (y = 0; y < h; y++) {
+    for (x = 0; x < w; x++) {
+      const uint8_t *p = rgba + ((size_t)y * w + x) * 4;
+      py[(size_t)y * w + x] = (uint8_t)(16 + ((66 * p[0] + 129 * p[1] + 25 * p[2] + 128) >> 8));
+    }
+  }
+  for (y = 0; y < ch; y++) {
+    for (x = 0; x < cw; x++) {
+      int r = 0, g = 0, b = 0, n = 0, dy, dx;
+      for (dy = 0; dy < 2; dy++) {
+        for (dx = 0; dx < 2; dx++) {
+          uint32_t sx = x * 2 + dx, sy = y * 2 + dy;
+          if (sx < w && sy < h) {
+            const uint8_t *p = rgba + ((size_t)sy * w + sx) * 4;
+            r += p[0];
+            g += p[1];
+            b += p[2];
+            n++;
+          }
+        }
+      }
+      r /= n;
+      g /= n;
+      b /= n;
+      pu[(size_t)y * cw + x] = (uint8_t)(128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8));
+      pv[(size_t)y * cw + x] = (uint8_t)(128 + ((112 * r - 94 * g - 18 * b + 128) >> 8));
+    }
+  }
+}
+/* planar Y,U,V (8-bit, chroma subsampled by hs x vs) -> RGBA8, BT.601 limited range */
+static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t h, unsigned hs, unsigned vs, uint8_t *rgba)
+{
+  uint32_t x, y, cw = (w + hs - 1) / hs, ch = (h + vs - 1) / vs;
+  const uint8_t *py = yuv, *pu = yuv + (size_t)w * h, *pv = pu + (size_t)cw * ch;
+  for (y = 0; y < h; y++) {
+    for (x = 0; x < w; x++) {
+      size_t c = (size_t)(y / vs) * cw + x / hs;
+      int Y = py[(size_t)y * w + x] - 16, U = pu[c] - 128, V = pv[c] - 128, r, g, b;
+      uint8_t *o = rgba + ((size_t)y * w + x) * 4;
+      if (Y < 0) {
+        Y = 0;
+      }
+      r = (298 * Y + 409 * V + 128) >> 8;
+      g = (298 * Y - 100 * U - 208 * V + 128) >> 8;
+      b = (298 * Y + 516 * U + 128) >> 8;
+      o[0] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+      o[1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+      o[2] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+      o[3] = 255;
+    }
+  }
+}
+#endif
 #ifndef CATS_GIF_API_V1
 #define CATS_GIF_API_V1
 
@@ -1343,48 +1190,91 @@ static inline int cats_gif_image_decode(const uint8_t *src, size_t n, cats_image
   return CATS_OK;
 }
 /* Encoder uses a fixed 3-3-2 palette (no dithering); first frame only. */
-static inline int cats_gif_image_encode(const cats_image *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+typedef struct {
+  cats_video *v;
+  size_t cap;
+  uint64_t delay;
+  int nomem;
+} cats_gif__frames;
+
+static inline int cats_gif__on_frame(void *user, const cats_gif_info_v1751 *info, const cats_gif_frame_v1751 *f, const uint8_t *rgba, size_t n)
 {
-  cats_gif_image g;
-  cats__buf bf;
-  uint8_t pal[768], *idx;
-  size_t i, n;
-  (void)opt;
-  if (!in || !in->rgba || !out || !out_n || !in->width || !in->height) {
+  cats_gif__frames *s = (cats_gif__frames *)user;
+  (void)info;
+  if (s->v->frames == s->cap) {
+    size_t cap = s->cap ? s->cap * 2 : 8;
+    uint8_t *p = n && cap <= SIZE_MAX / n ? (uint8_t *)realloc(s->v->rgba, cap * n) : NULL;
+    if (!p) {
+      s->nomem = 1;
+      return -1;
+    }
+    s->v->rgba = p;
+    s->cap = cap;
+  }
+  memcpy(s->v->rgba + s->v->frames++ * n, rgba, n);
+  s->delay += f->delay_centiseconds > 1 ? f->delay_centiseconds : 10; /* as browsers do */
+  return 0;
+}
+
+/* Animated GIF -> composited frames at the average frame rate. */
+static inline int cats_gif_video_decode(const uint8_t *src, size_t n, cats_video *out)
+{
+  cats_gif__frames s;
+  cats_gif_info_v1751 info;
+  if (!src || !out) {
     return CATS_ERR_ARG;
   }
-  n = (size_t)in->width * in->height;
-  idx = (uint8_t *)malloc(n);
-  if (!idx) {
-    return CATS_ERR_NOMEM;
+  memset(out, 0, sizeof *out);
+  if (n < 6 || memcmp(src, "GIF8", 4)) {
+    return CATS_ERR_FORMAT;
   }
-  for (i = 0; i < 256; i++) {
-    pal[i * 3] = (uint8_t)(((i >> 5) & 7) * 255 / 7);
-    pal[i * 3 + 1] = (uint8_t)(((i >> 2) & 7) * 255 / 7);
-    pal[i * 3 + 2] = (uint8_t)((i & 3) * 255 / 3);
+  memset(&s, 0, sizeof s);
+  s.v = out;
+  if (cats_gif_decode_rgba_animation_v1751(src, n, 0, 0, cats_gif__on_frame, &s, &info) || !out->frames) {
+    free(out->rgba);
+    memset(out, 0, sizeof *out);
+    return s.nomem ? CATS_ERR_NOMEM : CATS_ERR_DECODE;
   }
-  for (i = 0; i < n; i++) {
-    const uint8_t *p = in->rgba + i * 4;
-    idx[i] = (uint8_t)((p[0] >> 5) << 5 | (p[1] >> 5) << 2 | p[2] >> 6);
-  }
-  memset(&g, 0, sizeof g);
-  g.width = (uint16_t)in->width;
-  g.height = (uint16_t)in->height;
-  g.indices = idx;
-  g.capacity = n;
-  g.stride = in->width;
-  g.palette_rgb = pal;
-  g.transparent_index = -1;
-  memset(&bf, 0, sizeof bf);
-  if (cats_gif_encode(&g, cats__buf_sink, &bf)) {
-    free(idx);
-    free(bf.b);
-    return CATS_ERR_ENCODE;
-  }
-  free(idx);
-  *out = bf.b;
-  *out_n = bf.n;
+  out->width = info.width;
+  out->height = info.height;
+  out->fps_num = (uint32_t)(out->frames * 100);
+  out->fps_den = (uint32_t)s.delay;
   return CATS_OK;
+}
+
+/* centiseconds per frame <-> frame rate */
+static inline unsigned cats_gif__delay(const cats_video *in, unsigned scale)
+{
+  uint64_t num = in->fps_num ? in->fps_num : 30, den = in->fps_num && in->fps_den ? in->fps_den : 1;
+  uint64_t d = (den * scale + num / 2) / num;
+  return d < 1 ? 1u : d > 65535 ? 65535u : (unsigned)d;
+}
+
+/* Looping GIF, one adaptive palette per frame (delays are whole centiseconds). */
+static inline int cats_gif_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  int rc;
+  (void)opt;
+  if (!in || !in->rgba || !out || !out_n || !in->width || !in->height || !in->frames) {
+    return CATS_ERR_ARG;
+  }
+  rc = cats_gif_encode_rgba_animation_v1751(in->rgba, (size_t)in->width * in->height * 4 * in->frames, in->width, in->height,
+       in->frames, NULL, cats_gif__delay(in, 100), in->frames > 1 ? 0 : -1, 1, 0, out, out_n, NULL);
+  return rc == -2 ? CATS_ERR_NOMEM : rc ? CATS_ERR_ENCODE : CATS_OK;
+}
+
+static inline int cats_gif_image_encode(const cats_image *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  cats_video v;
+  if (!in) {
+    return CATS_ERR_ARG;
+  }
+  memset(&v, 0, sizeof v);
+  v.width = in->width;
+  v.height = in->height;
+  v.frames = 1;
+  v.rgba = in->rgba;
+  return cats_gif_video_encode(&v, opt, out, out_n);
 }
 #endif /* CATS_GIF_API_V1 */
 

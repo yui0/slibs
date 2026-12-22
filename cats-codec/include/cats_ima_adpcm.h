@@ -73,11 +73,7 @@ static inline int cats_native_ima_decode_block(const uint8_t *block, size_t bloc
  * Each block has samples_per_block frames, including 1 seed PCM sample. */
 static inline int cats_native_ima_write_wav_header(uint8_t out[60], unsigned sample_rate, unsigned channels,
     unsigned block_align, uint32_t blocks, uint32_t total_frames);
-/* Parse format 0x11 RIFF/WAVE. Chunk order/unknown chunks supported.
- * PCM duration from fact chunk if present; *pcm_frames=0 otherwise. */
-static inline int cats_native_ima_parse_wav(const uint8_t *wav, size_t wav_bytes, unsigned *rate, unsigned *channels,
-    unsigned *block_align, unsigned *samples_per_block,
-    const uint8_t **data, size_t *data_bytes, uint32_t *pcm_frames);
+
 #ifdef __cplusplus
 }
 #endif
@@ -160,10 +156,7 @@ static unsigned cats_native_ima_le16(const uint8_t *p)
 {
   return (unsigned)p[0] | ((unsigned)p[1] << 8);
 }
-static uint32_t cats_native_ima_le32(const uint8_t *p)
-{
-  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
+
 static inline int cats_native_ima_encode_block(const int16_t *pcm, size_t count, unsigned channels, size_t bytes, uint8_t *out, size_t cap, size_t *written)
 {
   cats_native_ima_state s[2] = {{0, 0}, {0, 0}};
@@ -265,47 +258,7 @@ static inline int cats_native_ima_write_wav_header(uint8_t out[60], unsigned rat
   cats_native_ima_write32(out + 56, (uint32_t)total);
   return CATS_NATIVE_IMA_OK;
 }
-static inline int cats_native_ima_parse_wav(const uint8_t *w, size_t n, unsigned *rate, unsigned *ch, unsigned *align, unsigned *spb,
-    const uint8_t **data, size_t *data_bytes, uint32_t *frames)
-{
-  size_t pos = 12;
-  int have_fmt = 0, have_data = 0;
-  if (!w || !rate || !ch || !align || !spb || !data || !data_bytes || !frames || n < 12 || memcmp(w, "RIFF", 4) || memcmp(w + 8, "WAVE", 4))return CATS_NATIVE_IMA_INVALID;
-  *rate = *ch = *align = *spb = 0;
-  *frames = 0;
-  *data = NULL;
-  *data_bytes = 0;
-  /* Do not read bytes past the RIFF chunk, even when trailing data is present. */
-  {
-    uint64_t declared = (uint64_t)cats_native_ima_le32(w + 4) +8;
-    if (declared > n)return CATS_NATIVE_IMA_TRUNCATED;
-    if (declared < 12)return CATS_NATIVE_IMA_INVALID;
-    n = (size_t)declared;
-  }
-  while (pos + 8 <= n) {
-    size_t size = cats_native_ima_le32(w + pos + 4), chunk = pos + 8;
-    if (size > n - chunk)return CATS_NATIVE_IMA_TRUNCATED;
-    if (!memcmp(w + pos, "fmt ", 4)) {
-      if (size < 20 || cats_native_ima_le16(w + chunk) != 17 || cats_native_ima_le16(w + chunk + 14) != 4)return CATS_NATIVE_IMA_INVALID;
-      /* fmt: format=0,channels=2,rate=4,byterate=8,align=12,bits=14,cbSize=16,samples=18 */
-      *ch = cats_native_ima_le16(w + chunk + 2);
-      *rate = cats_native_ima_le32(w + chunk + 4);
-      *align = cats_native_ima_le16(w + chunk + 12);
-      *spb = cats_native_ima_le16(w + chunk + 18);
-      if (!*rate || *spb != cats_native_ima_block_samples(*ch, *align))return CATS_NATIVE_IMA_INVALID;
-      have_fmt = 1;
-    } else if (!memcmp(w + pos, "fact", 4)) {
-      if (size >= 4) * frames = cats_native_ima_le32(w + chunk);
-    } else if (!memcmp(w + pos, "data", 4)) {
-      *data = w + chunk;
-      *data_bytes = size;
-      have_data = 1;
-    }
-    if (size > SIZE_MAX - chunk - 1)return CATS_NATIVE_IMA_INVALID;
-    pos = chunk + size + (size & 1);
-  }
-  return have_fmt && have_data ? CATS_NATIVE_IMA_OK : CATS_NATIVE_IMA_INVALID;
-}
+
 #endif
 #endif
 
@@ -2007,349 +1960,8 @@ static inline int cats_ima4_decode_packets_v1711(const uint8_t *data, size_t byt
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Yamaha WAVE (low nibble first), not the high-nibble-first chip ROM variant. */
-typedef struct {
-  int pred[2], step[2];
-  unsigned channels;
-} cats_yamaha_state_v1716;
-static inline int cats_yamaha_init_v1716(cats_yamaha_state_v1716 *s, unsigned ch)
-{
-  if (!s || ch < 1 || ch > 2)return -1;
-  memset(s, 0, sizeof(*s));
-  s->channels = ch;
-  s->step[0] = s->step[1] = 127;
-  return 0;
-}
-static inline int cats_yamaha__valid1716(const cats_yamaha_state_v1716 *s)
-{
-  if (!s || s->channels < 1 || s->channels > 2)return 0;
-  for (unsigned c = 0; c < s->channels; c++)if (s->pred[c] < -32768||s->pred[c]>32767||s->step[c]<127 || s->step[c] > 24576)return 0;
-  return 1;
-}
-static inline int cats_yamaha__step1716(int *pred, int *step, unsigned q)
-{
-  static const unsigned scale[8] = {230, 230, 230, 230, 307, 409, 512, 614};
-  unsigned m = q & 7u;
-  int d = *step * (int)(2 * m + 1) / 8;
-  *pred = cats_native_ima_clamp16(*pred + ((q & 8u) ? -d : d));
-  int z = *step * (int)scale[m] / 256;
-  *step = z < 127 ? 127 : z > 24576 ? 24576 : z;
-  return *pred;
-}
-static inline unsigned cats_yamaha__choose1716(int *pred, int *step, int x)
-{
-  unsigned best = 0;
-  uint64_t error = UINT64_MAX;
-  int bp = *pred, bs = *step;
-  for (unsigned q = 0; q < 16; q++) {
-    int p = *pred, s = *step;
-    int d = x - cats_yamaha__step1716(&p, &s, q);
-    uint64_t e = (uint64_t)((int64_t)d * d);
-    if (e < error) {
-      error = e;
-      best = q;
-      bp = p;
-      bs = s;
-    }
-  }
-  *pred = bp;
-  *step = bs;
-  return best;
-}
-/* Stateful byte-aligned coding. Mono accepts even frame counts; stereo any.
- * All buffer/capacity errors leave state and output untouched. */
-static inline int cats_yamaha_encode_v1716(cats_yamaha_state_v1716 *s, const int16_t *pcm, size_t frames, uint8_t *out, size_t cap, size_t *written)
-{
-  if (!cats_yamaha__valid1716(s) || !pcm || !out || !written || !frames || frames > SIZE_MAX / (2u * s->channels) || (s->channels == 1 && (frames & 1u)))return -1;
-  size_t samples = frames * s->channels, n = samples / 2;
-  if (cap < n)return -2;
-  for (size_t i = 0; i < samples; i += 2) {
-    unsigned c = (unsigned)(i % s->channels), d = (unsigned)((i + 1) % s->channels);
-    unsigned lo = cats_yamaha__choose1716(s->pred + c, s->step + c, pcm[i]), hi = cats_yamaha__choose1716(s->pred + d, s->step + d, pcm[i + 1]);
-    out[i / 2] = (uint8_t)(lo | (hi << 4));
-  }
-  *written = n;
-  return 0;
-}
-static inline int cats_yamaha_decode_v1716(cats_yamaha_state_v1716 *s, const uint8_t *in, size_t n, int16_t *pcm, size_t cap, size_t *frames)
-{
-  if (!cats_yamaha__valid1716(s) || !in || !n || !pcm || !frames || n > SIZE_MAX / 4)return -1;
-  if (cap < 2 * n)return -2;
-  for (size_t i = 0; i < n; i++) {
-    unsigned d = s->channels - 1;
-    pcm[2 * i] = (int16_t)cats_yamaha__step1716(s->pred, s->step, in[i] & 15u);
-    pcm[2 * i + 1] = (int16_t)cats_yamaha__step1716(s->pred + d, s->step + d, in[i] >> 4);
-  }
-  *frames = n * 2 / s->channels;
-  return 0;
-}
-static inline int cats_yamaha__rate1716(unsigned rate)
-{
-  return rate == 5125 || rate == 7350 || rate == 9600 || rate == 11025 || rate == 22050 || rate == 44100;
-}
-/* Strict historical Yamaha WAVE rate set; parser accepts common wider rates. */
-static inline int cats_yamaha_wav_header_v1716(unsigned rate, unsigned ch, uint32_t frames, uint8_t h[58], size_t *payload)
-{
-  if (!h || !payload || !cats_yamaha__rate1716(rate) || ch < 1 || ch > 2 || !frames)return -1;
-  uint64_t n = ((uint64_t)frames * ch + 1) / 2, sz = 58 + n + (n & 1u);
-  if (sz - 8 > UINT32_MAX || sz > SIZE_MAX)return -1;
-  memset(h, 0, 58);
-  memcpy(h, "RIFF", 4);
-  cats_native_ima_write32(h + 4, (uint32_t)(sz - 8));
-  memcpy(h + 8, "WAVEfmt ", 8);
-  cats_native_ima_write32(h + 16, 18);
-  cats_native_ima_write16(h + 20, 0x20);
-  cats_native_ima_write16(h + 22, ch);
-  cats_native_ima_write32(h + 24, rate);
-  cats_native_ima_write32(h + 28, rate * ch / 2);
-  cats_native_ima_write16(h + 32, 1);
-  cats_native_ima_write16(h + 34, 4);
-  memcpy(h + 38, "fact", 4);
-  cats_native_ima_write32(h + 42, 4);
-  cats_native_ima_write32(h + 46, frames);
-  memcpy(h + 50, "data", 4);
-  cats_native_ima_write32(h + 54, (uint32_t)n);
-  *payload = (size_t)n;
-  return 0;
-}
-typedef struct {
-  const uint8_t *data;
-  size_t bytes, frames;
-  unsigned rate, channels;
-} cats_yamaha_wav_view_v1716;
-static inline int cats_yamaha_parse_wav_v1716(const uint8_t *p, size_t n, cats_yamaha_wav_view_v1716 *view)
-{
-  if (!p || !view || n < 12 || memcmp(p, "RIFF", 4) || memcmp(p + 8, "WAVE", 4))return -1;
-  uint64_t end64 = (uint64_t)cats_native_ima_le32(p + 4) +8;
-  if (end64 < 12 || end64 > n)return -1;
-  size_t end = (size_t)end64, pos = 12;
-  unsigned flags = 0;
-  uint32_t fact = 0;
-  cats_yamaha_wav_view_v1716 v;
-  memset(&v, 0, sizeof(v));
-  while (pos < end) {
-    if (end - pos < 8)return -1;
-    size_t z = cats_native_ima_le32(p + pos + 4);
-    const uint8_t *q = p + pos + 8;
-    if (z > end - pos - 8 || (z & 1u) > end - pos - 8 - z)return -1;
-    if (!memcmp(p + pos, "fmt ", 4)) {
-      if ((flags & 1) || z < 16 || cats_native_ima_le16(q) != 0x20 || cats_native_ima_le16(q + 14) != 4)return -1;
-      v.channels = cats_native_ima_le16(q + 2);
-      v.rate = cats_native_ima_le32(q + 4);
-      if (v.channels < 1 || v.channels > 2 || !v.rate || v.rate > 384000 || !cats_native_ima_le16(q + 12))return -1;
-      flags |= 1;
-    } else if (!memcmp(p + pos, "data", 4)) {
-      if (flags & 2)return -1;
-      v.data = q;
-      v.bytes = z;
-      flags |= 2;
-    } else if (!memcmp(p + pos, "fact", 4)) {
-      if ((flags & 4) || z < 4)return -1;
-      fact = cats_native_ima_le32(q);
-      flags |= 4;
-    }
-    pos += 8 + z + (z & 1u);
-  }
-  if ((flags & 3) != 3 || !v.bytes || v.bytes > SIZE_MAX / 4)return -1;
-  v.frames = v.bytes * 2 / v.channels;
-  /* Some external WAVE writers report decoded samples including block padding;
-   * allow a valid shorter fact count, never read beyond the payload. */
-  if (flags & 4) {
-    if (!fact || fact > v.frames)return -1;
-    v.frames = fact;
-  }
-  *view = v;
-  return 0;
-}
-/* SWF ADPCM packet: 2-bit width selector; per-channel signed16 seed and
- * 6-bit step index; MSB-first interleaved codes. At most 4096 frames. */
-static inline size_t cats_swf_adpcm_packet_bytes_v1716(unsigned frames, unsigned ch, unsigned bits)
-{
-  if (!frames || frames > 4096 || ch < 1 || ch > 2 || bits < 2 || bits > 5)return 0;
-  return (2u+22u * ch + (frames - 1u) * ch * bits + 7u) / 8u;
-}
-static inline unsigned cats_swf_adpcm_packet_frames_v1716(size_t bytes, unsigned ch, unsigned bits)
-{
-  if (ch < 1 || ch > 2 || bits < 2||bits>5 || bytes > cats_swf_adpcm_packet_bytes_v1716(4096, ch, bits) || bytes * 8 < 2u+22u * ch)return 0;
-  unsigned n = 1 + (unsigned)(bytes * 8 - 2u-22u * ch) / (ch * bits);
-  return n > 4096 ? 4096 : n;
-}
-static inline void cats_swf__put1716(uint8_t *p, size_t *at, unsigned v, unsigned bits)
-{
-  for (unsigned i = bits; i; i--) {
-    size_t k = (*at)++;
-    p[k / 8] |= (uint8_t)(((v >> (i - 1)) & 1u) << (7 - k % 8));
-  }
-}
-static inline unsigned cats_swf__get1716(const uint8_t *p, size_t *at, unsigned bits)
-{
-  unsigned v = 0;
-  while (bits--) {
-    size_t k = (*at)++;
-    v = (v << 1)|((p[k/8]>>(7 - k % 8)) & 1u);
-  }
-  return v;
-}
-static inline int cats_swf__step1716(cats_native_ima_state *s, unsigned q, unsigned bits)
-{
-  static const int adj[4][16] = {{-1, 2}, {-1, -1, 2, 4}, {-1, -1, -1, -1, 2, 4, 6, 8}, {-1, -1, -1, -1, -1, -1, -1, -1, 1, 2, 4, 6, 8, 10, 13, 16}};
-  unsigned sign = 1u << (bits - 1), m = q & (sign - 1);
-  int step = cats_native_ima_steps[s->index], d = 0;
-  /* SWF uses a sum of separately truncated terms, unlike WAV IMA. */
-  for (unsigned mask = sign >> 1; mask; mask >>= 1) {
-    if (m & mask)d += step;
-    step >>= 1;
-  }
-  d += step;
-  s->pred = cats_native_ima_clamp16(s->pred + ((q & sign) ? -d : d));
-  int i = s->index + adj[bits - 2][m];
-  s->index = i < 0 ? 0 : i > 88 ? 88 : i;
-  return s->pred;
-}
-static inline unsigned cats_swf__choose1716(cats_native_ima_state *s, int x, unsigned bits)
-{
-  unsigned best = 0;
-  uint64_t error = UINT64_MAX;
-  cats_native_ima_state b = *s;
-  for (unsigned q = 0; q < (1u << bits); q++) {
-    cats_native_ima_state t = *s;
-    int d = x - cats_swf__step1716(&t, q, bits);
-    uint64_t e = (uint64_t)((int64_t)d * d);
-    if (e < error) {
-      error = e;
-      best = q;
-      b = t;
-    }
-  }
-  *s = b;
-  return best;
-}
-/* Search all 64 legal initial indices over the first 64 samples, then
- * compare the winning seed and index zero over the full packet. */
-static inline uint64_t cats_swf__seed_error1716(const int16_t *pcm, unsigned frames, unsigned ch, unsigned c, unsigned bits, unsigned seed)
-{
-  cats_native_ima_state s = {pcm[c], (int)seed};
-  uint64_t e = 0;
-  for (unsigned i = 1; i < frames; i++) {
-    int x = pcm[i * ch + c];
-    (void)cats_swf__choose1716(&s, x, bits);
-    int d = x - s.pred;
-    e += (uint64_t)((int64_t)d * d);
-  }
-  return e;
-}
-static inline unsigned cats_swf__seed1716(const int16_t *pcm, unsigned frames, unsigned ch, unsigned c, unsigned bits)
-{
-  unsigned best = 0;
-  uint64_t err = UINT64_MAX;
-  unsigned window = frames < 64 ? frames : 64;
-  for (unsigned i = 0; i < 64; i++) {
-    uint64_t e = cats_swf__seed_error1716(pcm, window, ch, c, bits, i);
-    if (e < err) {
-      err = e;
-      best = i;
-    }
-  }
-  if (best && cats_swf__seed_error1716(pcm, frames, ch, c, bits, 0) < cats_swf__seed_error1716(pcm, frames, ch, c, bits, best))best = 0;
-  return best;
-}
-static inline int cats_swf_adpcm_encode_packet_v1716(const int16_t *pcm, unsigned frames, unsigned ch, unsigned bits, unsigned adaptive, uint8_t *out, size_t cap, size_t *written)
-{
-  size_t n = cats_swf_adpcm_packet_bytes_v1716(frames, ch, bits);
-  if (!n || !pcm || !out || !written || adaptive > 1)return -1;
-  if (cap < n)return -2;
-  cats_native_ima_state s[2];
-  size_t at = 0;
-  memset(out, 0, n);
-  cats_swf__put1716(out, &at, bits - 2, 2);
-  for (unsigned c = 0; c < ch; c++) {
-    unsigned seed = adaptive ? cats_swf__seed1716(pcm, frames, ch, c, bits) : 0;
-    s[c].pred = pcm[c];
-    s[c].index = (int)seed;
-    cats_swf__put1716(out, &at, (uint16_t)pcm[c], 16);
-    cats_swf__put1716(out, &at, seed, 6);
-  }
-  for (unsigned i = 1; i < frames; i++)for (unsigned c = 0; c < ch; c++)cats_swf__put1716(out, &at, cats_swf__choose1716(s + c, pcm[i * ch + c], bits), bits);
-  *written = n;
-  return 0;
-}
-static inline int cats_swf_adpcm_decode_packet_v1716(const uint8_t *p, size_t n, unsigned frames, unsigned ch, int16_t *pcm, size_t cap)
-{
-  if (!p || !n || !pcm || ch < 1 || ch > 2)return -1;
-  unsigned bits = (p[0] >> 6) +2;
-  if (n != cats_swf_adpcm_packet_bytes_v1716(frames, ch, bits))return -1;
-  if (cap < (size_t)frames * ch)return -2;
-  size_t valid = 2u+22u * ch + (frames - 1u) * ch * bits;
-  for (size_t k = valid; k < n * 8; k++)if ((p[k / 8] >> (7 - k % 8)) & 1u)return -1;
-  size_t at = 2;
-  cats_native_ima_state s[2];
-  for (unsigned c = 0; c < ch; c++) {
-    unsigned v = cats_swf__get1716(p, &at, 16);
-    s[c].pred = v < 32768 ? (int)v : (int)v - 65536;
-    s[c].index = (int)cats_swf__get1716(p, &at, 6);
-    pcm[c] = (int16_t)s[c].pred;
-  }
-  for (unsigned i = 1; i < frames; i++)for (unsigned c = 0; c < ch; c++)pcm[i * ch + c] = (int16_t)cats_swf__step1716(s + c, cats_swf__get1716(p, &at, bits), bits);
-  return 0;
-}
-/* FLV audio-only stream: one independent SWF ADPCM packet per tag. */
-static inline void cats_swf__be24_1716(uint8_t *p, uint32_t v)
-{
-  p[0] = (uint8_t)(v >> 16);
-  p[1] = (uint8_t)(v >> 8);
-  p[2] = (uint8_t)v;
-}
-static inline void cats_swf__be32_1716(uint8_t *p, uint32_t v)
-{
-  p[0] = (uint8_t)(v >> 24);
-  cats_swf__be24_1716(p + 1, v);
-}
-static inline uint32_t cats_swf__get24_1716(const uint8_t *p)
-{
-  return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
-}
-static inline uint32_t cats_swf__get32_1716(const uint8_t *p)
-{
-  return ((uint32_t)p[0] << 24) | cats_swf__get24_1716(p + 1);
-}
-static inline int cats_swf_flv_rate_v1716(unsigned rate)
-{
-  return rate == 5512 ? 0 : rate == 11025 ? 1 : rate == 22050 ? 2 : rate == 44100 ? 3 : -1;
-}
-static inline void cats_swf_flv_header_v1716(uint8_t p[13])
-{
-  memcpy(p, "FLV\1\4\0\0\0\11\0\0\0\0", 13);
-}
-/* FLV cannot signal exact final sample count for sub-byte packets. Pad only
- * to the count inferred from packet length (at most 3 frames), not a whole block. */
-static inline int cats_swf_flv_tag_v1716(const int16_t *pcm, unsigned frames, unsigned ch, unsigned bits, unsigned adaptive, unsigned rate, uint64_t start, uint8_t *out, size_t cap, size_t *written, unsigned *padded)
-{
-  int ri = cats_swf_flv_rate_v1716(rate);
-  size_t n = cats_swf_adpcm_packet_bytes_v1716(frames, ch, bits);
-  if (ri < 0 || !n || !pcm || !out || !written || !padded || adaptive > 1 || start > UINT64_MAX / 1000 || start * 1000 / rate > UINT32_MAX)return -1;
-  if (cap < n + 16)return -2;
-  unsigned full = cats_swf_adpcm_packet_frames_v1716(n, ch, bits);
-  int16_t tmp[8192];
-  const int16_t *src = pcm;
-  if (full > frames) {
-    memcpy(tmp, pcm, (size_t)frames * ch * sizeof(*pcm));
-    for (unsigned i = frames; i < full; i++)for (unsigned c = 0; c < ch; c++)tmp[i * ch + c] = pcm[(frames - 1) * ch + c];
-    src = tmp;
-  }
-  size_t got;
-  if (cats_swf_adpcm_encode_packet_v1716(src, full, ch, bits, adaptive, out + 12, cap - 16, &got) || got != n)return -1;
-  uint32_t ts = (uint32_t)(start * 1000 / rate);
-  out[0] = 8;
-  cats_swf__be24_1716(out + 1, (uint32_t)n + 1);
-  cats_swf__be24_1716(out + 4, ts);
-  out[7] = (uint8_t)(ts >> 24);
-  memset(out + 8, 0, 3);
-  out[11] = (uint8_t)(0x12 | (ri << 2) | (ch - 1));
-  cats_swf__be32_1716(out + 12 + n, (uint32_t)n + 12);
-  *written = n + 16;
-  *padded = full - frames;
-  return 0;
-}
+
+
 #ifdef __cplusplus
 }
 #endif
@@ -2534,23 +2146,113 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
 #ifndef CATS_IMA_ADPCM_API_V1
 #define CATS_IMA_ADPCM_API_V1
 
+/* IMA ADPCM (format 0x11) and Microsoft ADPCM (format 2) in WAV. */
+/* QuickTime ima4 in CAF or MOV, and G.722 in WAV */
+static inline int cats_ima_adpcm__other(const uint8_t *src, size_t n, cats_audio *out)
+{
+  cats_ima4_info info;
+  int16_t *pcm = NULL;
+  size_t samples = 0, max = SIZE_MAX / 16;
+  int rc = -1;
+  memset(&info, 0, sizeof info);
+  if (n >= 4 && !memcmp(src, "caff", 4)) {
+    rc = cats_ima4_decode_caf(src, n, max, &pcm, &samples, &info);
+  } else if (n >= 8 && (!memcmp(src + 4, "ftyp", 4) || !memcmp(src + 4, "moov", 4) || !memcmp(src + 4, "mdat", 4) || !memcmp(src + 4, "wide", 4))) {
+    rc = cats_ima4_decode_mov(src, n, max, &pcm, &samples, &info);
+  } else if (n >= 12 && !memcmp(src, "RIFF", 4)) {
+    rc = cats_g722_decode_wav(src, n, max, &pcm, &samples);
+    info.channels = 1;
+    info.rate = 16000;
+  }
+  if (rc || !pcm || !info.channels) return CATS_ERR_FORMAT;
+  rc = cats__audio_from_s16(out, pcm, samples / info.channels, info.channels, info.rate);
+  free(pcm);
+  return rc;
+}
 static inline int cats_ima_adpcm_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
-  (void)src;
-  (void)n;
-  if (out) {
-    memset(out, 0, sizeof *out);
+#define CATS__LE16(q) ((unsigned)(q)[1] << 8 | (q)[0])
+#define CATS__LE32(q) ((uint32_t)(q)[3] << 24 | (uint32_t)(q)[2] << 16 | (uint32_t)(q)[1] << 8 | (q)[0])
+  const uint8_t *data = NULL;
+  size_t data_n = 0, total = 0, at = 12;
+  unsigned tag = 0, ch = 0, rate = 0, align = 0;
+  uint32_t fact = 0;
+  if (!src || !out) return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  if (n < 12 || memcmp(src, "RIFF", 4) || memcmp(src + 8, "WAVE", 4)) return cats_ima_adpcm__other(src, n, out);
+  while (n - at >= 8 && !data) {
+    const uint8_t *c = src + at;
+    size_t size = CATS__LE32(c + 4);
+    at += 8;
+    if (!memcmp(c, "data", 4)) {
+      data = src + at;
+      data_n = size > n - at ? n - at : size;
+      break;
+    }
+    if (size > n - at) return CATS_ERR_FORMAT;
+    if (!memcmp(c, "fmt ", 4) && size >= 16) {
+      tag = CATS__LE16(c + 8);
+      ch = CATS__LE16(c + 10);
+      rate = CATS__LE32(c + 12);
+      align = CATS__LE16(c + 20);
+    } else if (!memcmp(c, "fact", 4) && size >= 4) fact = CATS__LE32(c + 8);
+    at += size + (size & 1);
+    if (at > n) break;
   }
-  return CATS_ERR_UNSUPPORTED;
+#undef CATS__LE16
+#undef CATS__LE32
+  if ((tag != 0x11 && tag != 2) || !data) return data && tag > 0x11 ? cats_ima_adpcm__other(src, n, out) : CATS_ERR_FORMAT;
+  if (!ch || ch > 2 || !rate || align < 8) return CATS_ERR_DECODE;
+  size_t blocks = data_n / align, per = (size_t)align * 2 + 2; /* at most two samples a byte */
+  if (!blocks || blocks > SIZE_MAX / 8 / per) return CATS_ERR_DECODE;
+  int16_t *pcm = (int16_t *)malloc(blocks * per * sizeof *pcm);
+  if (!pcm) return CATS_ERR_NOMEM;
+  for (size_t b = 0; b < blocks; b++) {
+    size_t frames = 0, room = (blocks - b) * per;
+    int bad = tag == 2 ? cats_ms_adpcm_decode_block(data + b * align, align, ch, pcm + total * ch, room, &frames)
+                       : cats_native_ima_decode_block(data + b * align, align, ch, pcm + total * ch, room, &frames);
+    if (bad) {
+      free(pcm);
+      return CATS_ERR_DECODE;
+    }
+    total += frames;
+  }
+  if (fact && fact < total) total = fact;
+  int rc = cats__audio_from_s16(out, pcm, total, ch, rate);
+  free(pcm);
+  return rc;
 }
 
+/* IMA ADPCM in WAV: 4 bits a sample, mono or stereo. */
 static inline int cats_ima_adpcm_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
-  (void)in;
   (void)opt;
-  (void)out;
-  (void)out_n;
-  return CATS_ERR_UNSUPPORTED;
+  if (!in || !in->pcm || !in->frames || !in->channels || !in->sample_rate || !out || !out_n) return CATS_ERR_ARG;
+  unsigned ch = in->channels, align = (in->sample_rate < 22050 ? 256u : in->sample_rate < 44100 ? 512u : 1024u) * ch;
+  if (ch > 2 || in->frames > UINT32_MAX) return CATS_ERR_UNSUPPORTED;
+  size_t per = cats_native_ima_block_samples(ch, align), blocks = (in->frames + per - 1) / per;
+  int16_t *pcm = cats__audio_s16(in), *last = (int16_t *)calloc(per * ch, sizeof *last);
+  uint8_t *file = blocks > (UINT32_MAX - 60) / align ? NULL : (uint8_t *)malloc(60 + blocks * align);
+  int rc = !pcm || !last || !file ? CATS_ERR_NOMEM
+           : cats_native_ima_write_wav_header(file, in->sample_rate, ch, align, (uint32_t)blocks, (uint32_t)in->frames) ? CATS_ERR_ENCODE : CATS_OK;
+  for (size_t b = 0; b < blocks && !rc; b++) {
+    const int16_t *src = pcm + b * per * ch;
+    size_t written = 0;
+    if ((b + 1) * per > in->frames) {
+      memcpy(last, src, (in->frames - b * per) * ch * sizeof *last);
+      src = last;
+    }
+    if (cats_native_ima_encode_block(src, per * ch, ch, align, file + 60 + b * align, align, &written)) rc = CATS_ERR_ENCODE;
+  }
+  free(pcm);
+  free(last);
+  if (rc) {
+    free(file);
+    return rc;
+  }
+  *out = file;
+  *out_n = 60 + blocks * align;
+  return CATS_OK;
 }
 #endif /* CATS_IMA_ADPCM_API_V1 */
 

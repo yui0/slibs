@@ -486,7 +486,7 @@ static int cvpx_make_image(cvpx_priv *p)
       fmt = f->ssx && f->ssy ? VPX_IMG_FMT_I42016 : f->ssx ? VPX_IMG_FMT_I42216 : f->ssy ? VPX_IMG_FMT_I44016 : VPX_IMG_FMT_I44416;
       cvpx_fill_img(img, fmt, w, h, f->ssx, f->ssy, f->ssx && f->ssy ? 24 : (f->ssx || f->ssy) ? 32 : 48, f->bd);
       for (int i = 0; i < 3; i++) {
-        img->planes[i] = (uint8_t *)f->p[i];
+        img->planes[i] = f->p[i];
         img->stride[i] = f->stride[i] * 2;
       }
       return 0;
@@ -509,11 +509,7 @@ static int cvpx_make_image(cvpx_priv *p)
       img->stride[1] = img->stride[2] = (int)cs;
       for (int pl = 0; pl < 3; pl++) {
         unsigned pw = pl ? cw : w, ph = pl ? chh : h;
-        for (unsigned y = 0; y < ph; y++) {
-          uint8_t *dst = img->planes[pl] + (size_t)y * img->stride[pl];
-          const uint16_t *src = f->p[pl] + (size_t)y * f->stride[pl];
-          for (unsigned x = 0; x < pw; x++) dst[x] = (uint8_t)src[x];
-        }
+        for (unsigned y = 0; y < ph; y++) cats_vp9d_row8(f, pl, y, img->planes[pl] + (size_t)y * img->stride[pl], pw);
       }
     }
   }

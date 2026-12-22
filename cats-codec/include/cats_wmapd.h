@@ -94,7 +94,8 @@ typedef struct {
   int skip_first;
   float *pcm;
   size_t pcm_cap, npcm;
-  float *tmp, *re, *im;
+  float *tmp;
+  double *work;   /* transform scratch, 2 * spf */
   float *win[8];
   unsigned errors, frames_ok;
   int lfe;
@@ -130,8 +131,7 @@ static inline void cats_wmapd_free(cats_wmapd *d)
   free(d->fbuf);
   free(d->pcm);
   free(d->tmp);
-  free(d->re);
-  free(d->im);
+  free(d->work);
   free(d);
 }
 
@@ -251,9 +251,8 @@ static inline cats_wmapd *cats_wmapd_new(const uint8_t *extra, unsigned extra_n,
     if (!d->c[i].out || !d->c[i].coef) goto fail;
   }
   d->tmp = (float *)malloc(d->spf * sizeof(float));
-  d->re = (float *)malloc((size_t)2 * d->spf * sizeof(float));
-  d->im = (float *)malloc((size_t)2 * d->spf * sizeof(float));
-  if (!d->tmp || !d->re || !d->im) goto fail;
+  d->work = (double *)malloc((size_t)2 * d->spf * sizeof(double));
+  if (!d->tmp || !d->work) goto fail;
   cats_wmapd_reset(d);
   return d;
 fail:
@@ -262,31 +261,14 @@ fail:
 }
 
 /* ---- transforms ---- */
-/* H[j] = sum_k X[k] cos(pi/N (j + N/2 + 1/2 + N/2)(k + 1/2)), j < N: the middle half of the IMDCT */
+/* H[j] = sum_k X[k] cos(pi/N (j + N/2 + 1/2 + N/2)(k + 1/2)), j < N: the middle half of the IMDCT,
+ * i.e. a negated, time-reversed DCT-IV */
 static inline void cats_wmapd__imdct(cats_wmapd *d, const float *X, float *H, unsigned n)
 {
-  /* double-precision work arrays (2n complex) */
-  const double pi = 3.14159265358979323846264338327950288, a = n / 2.0 + 0.5;
-  unsigned len = 2 * n;
-  double *re = (double *)malloc((size_t)len * 2 * sizeof(double)), *im = re + len;
-  (void)d;
-  if (!re) {
-    memset(H, 0, n * sizeof(float));
-    return;
-  }
-  for (unsigned k = 0; k < n; k++) {
-    double ph = pi * a * k / n;
-    re[k] = X[k] * cos(ph);
-    im[k] = X[k] * sin(ph);
-  }
-  for (unsigned k = n; k < len; k++) re[k] = im[k] = 0;
-  cats_wma__ifft(re, im, len);
-  for (unsigned j = 0; j < n; j++) {
-    unsigned t = n / 2 + j;
-    double ph = pi * (0.5 * t + 0.5 * a) / n;
-    H[j] = (float)(re[t] * cos(ph) - im[t] * sin(ph));
-  }
-  free(re);
+  double *x = d->work, *y = x + n;
+  for (unsigned k = 0; k < n; k++) x[k] = X[k];
+  cats_mdct_dct4(x, n, y);
+  for (unsigned j = 0; j < n; j++) H[j] = (float)-y[n - 1 - j];
 }
 
 static inline const float *cats_wmapd__window(cats_wmapd *d, unsigned n)

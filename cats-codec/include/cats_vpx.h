@@ -1117,10 +1117,7 @@ static inline void cats_vpx__vp9_dct_q(int q[16], int recon[16], unsigned dc_q, 
     for (unsigned y = 0; y < 4; y++)recon[4 * y + x] = cats_vpx__vp9_round(a[y], 4);
   }
 }
-static inline void cats_vpx__vp9_dct(int q[16], int recon[16], unsigned qi, unsigned depth)
-{
-  cats_vpx__vp9_dct_q(q, recon, qi, qi, depth);
-}
+
 /* Samples are native uint16_t for depth 10/12 and uint8_t for depth 8.
  * A byte-addressed allocation permits both paths to share entropy and partition logic. */
 static inline unsigned cats_vpx__vp9_get(const void *p, size_t at, unsigned depth)
@@ -1618,109 +1615,14 @@ static inline int cats_vpx__vp9_key_format(const void *yuv, size_t samples, cons
 {
   return cats_vpx__vp9_key_format_q(yuv, samples, c, depth, chroma, out, bytes, stats, reconstructed, NULL);
 }
-static inline int cats_vpx__vp9_key_depth(const void *yuv, size_t samples, const cats_vpx_config *c, unsigned depth, uint8_t **out, size_t *bytes, cats_vpx_stats *stats, void *reconstructed)
-{
-  return cats_vpx__vp9_key_format(yuv, samples, c, depth, CATS_VPX_420, out, bytes, stats, reconstructed);
-}
+
 static inline int cats_vpx_encode_vp9_format_frame(const void *yuv, size_t samples, const cats_vpx_config *c, unsigned depth, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_stats *stats)
 {
   if (!c || !cats_vpx_vp9_frame_samples(c->width, c->height, chroma) || samples != cats_vpx_vp9_frame_samples(c->width, c->height, chroma) || !cats_vpx__vp9_valid_samples(yuv, samples, depth))return -1;
   return cats_vpx__vp9_key_format(yuv, samples, c, depth, chroma, out, bytes, stats, NULL);
 }
-static inline int cats_vpx__vp9_key(const uint8_t *yuv, size_t samples, const cats_vpx_config *c, uint8_t **out, size_t *bytes, cats_vpx_stats *stats, uint8_t *recon)
-{
-  return cats_vpx__vp9_key_depth(yuv, samples, c, 8, out, bytes, stats, recon);
-}
-static inline int cats_vpx_encode_vp9_highbd_frame(const uint16_t *yuv, size_t samples, const cats_vpx_config *c, unsigned depth, uint8_t **out, size_t *bytes, cats_vpx_stats *stats)
-{
-  if (!c || (depth != 10 && depth != 12) || samples != cats_vpx_frame_samples(c->width, c->height) || !cats_vpx__vp9_valid_samples(yuv, samples, depth))return -1;
-  return cats_vpx__vp9_key_depth(yuv, samples, c, depth, out, bytes, stats, NULL);
-}
-static inline int cats_vpx_encode_vp9_frame(const uint8_t *yuv, size_t samples, const cats_vpx_config *c, uint8_t **out, size_t *bytes, cats_vpx_stats *stats)
-{
-  return cats_vpx__vp9_key(yuv, samples, c, out, bytes, stats, NULL);
-}
-static inline int cats_vpx_encode_vp9_ivf_repeat(const uint8_t *yuv, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, uint8_t **out, size_t *bytes, cats_vpx_stats *stats)
-{
-  if (!yuv || !c || !out || !bytes || !frames || frames > UINT32_MAX || !fps_num || !fps_den || !key_interval || c->quant_index > 255)return -1;
-  size_t fs = cats_vpx_frame_samples(c->width, c->height);
-  if (!fs || frames > SIZE_MAX / fs || samples != fs * frames)return -1;
-  size_t len = 32;
-  uint8_t *p = (uint8_t*)calloc(32, 1);
-  cats_vpx_stats st = {frames, 0, 0, 0, 0, 0};
-  if (!p)return -2;
-  memcpy(p, "DKIF", 4);
-  cats_vpx__le(p + 6, 32, 2);
-  memcpy(p + 8, "VP90", 4);
-  cats_vpx__le(p + 12, c->width, 2);
-  cats_vpx__le(p + 14, c->height, 2);
-  cats_vpx__le(p + 16, fps_num, 4);
-  cats_vpx__le(p + 20, fps_den, 4);
-  cats_vpx__le(p + 24, frames, 4);
-  for (size_t i = 0; i < frames; i++) {
-    uint8_t *f = NULL;
-    size_t n = 0;
-    cats_vpx_stats s;
-    int rc = 0;
-    if (i % key_interval && memcmp(yuv + i * fs, yuv + (i - 1) * fs, fs) == 0) {
-      f = (uint8_t*)malloc(1); /* show_existing_frame, reference 0 */
-      if (!f) {
-        free(p);
-        return -2;
-      }
-      f[0] = 0x88;
-      n = 1;
-      st.inter_frames++;
-    } else {
-      rc = cats_vpx_encode_vp9_frame(yuv + i * fs, fs, c, &f, &n, &s);
-      if (rc) {
-        free(p);
-        return rc;
-      }
-      st.key_frames++;
-      st.nonzero_coefficients += s.nonzero_coefficients;
-      st.skipped_macroblocks += s.skipped_macroblocks;
-    }
-    if (n > UINT32_MAX || len > SIZE_MAX - 12 || n > SIZE_MAX - 12 - len) {
-      free(f);
-      free(p);
-      return -2;
-    }
-    uint8_t *np = (uint8_t*)realloc(p, len + 12 + n);
-    if (!np) {
-      free(f);
-      free(p);
-      return -2;
-    }
-    p = np;
-    cats_vpx__le(p + len, n, 4);
-    cats_vpx__le(p + len + 4, i, 8);
-    memcpy(p + len + 12, f, n);
-    len += 12 + n;
-    free(f);
-  }
-  st.bytes = len;
-  *out = p;
-  *bytes = len;
-  if (stats) * stats = st;
-  return 0;
-}
-static inline int cats_vpx_encode_vp9_ivf(const uint8_t *yuv, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, uint8_t **out, size_t *bytes, cats_vpx_stats *stats)
-{
-  return cats_vpx_encode_vp9_ivf_repeat(yuv, samples, frames, c, fps_num, fps_den, 1, out, bytes, stats);
-}
-static inline int cats_vpx_encode_vp9_webm(const uint8_t *yuv, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, uint8_t **out, size_t *bytes, cats_vpx_stats *stats)
-{
-  if (!out || !bytes || !fps_num || !fps_den || fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000 * (uint64_t)fps_den)return -1;
-  uint8_t *ivf = NULL;
-  size_t ivfn = 0;
-  cats_vpx_stats st;
-  int rc = cats_vpx_encode_vp9_ivf_repeat(yuv, samples, frames, c, fps_num, fps_den, key_interval, &ivf, &ivfn, &st);
-  if (rc)return rc;
-  rc = cats_vpx__webm_from_ivf(ivf, ivfn, frames, c, fps_num, fps_den, 1, out, bytes, &st);
-  if (!rc && stats) * stats = st;
-  return rc;
-}
+
+
 /* v1400: VP9 Profile 0, actual inter frames with LAST reference and 4x4
  * residual transforms. Legacy motion uses even luma pixels; v1443 adds
  * opt-in quarter-luma motion with fixed bilinear fractional prediction.
@@ -2211,22 +2113,8 @@ static inline int cats_vpx__vp9_inter_format_tiles_q(const void *source, const v
 {
   return cats_vpx__vp9_inter_format_slots_v1602(source, reference, reconstructed, c, range, depth, chroma, out, bytes, st, delta, layout, 0, 1);
 }
-static inline int cats_vpx__vp9_inter_format_q(const void *source, const void *reference, void *reconstructed, const cats_vpx_config *c, unsigned range, unsigned depth, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *st, const cats_vpx_vp9_deltas_v1503 *delta)
-{
-  return cats_vpx__vp9_inter_format_tiles_q(source, reference, reconstructed, c, range, depth, chroma, out, bytes, st, delta, 0);
-}
-static inline int cats_vpx__vp9_inter_format(const void *source, const void *reference, void *reconstructed, const cats_vpx_config *c, unsigned range, unsigned depth, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *st)
-{
-  return cats_vpx__vp9_inter_format_q(source, reference, reconstructed, c, range, depth, chroma, out, bytes, st, NULL);
-}
-static inline int cats_vpx__vp9_inter_depth(const void *source, const void *reference, void *reconstructed, const cats_vpx_config *c, unsigned range, unsigned depth, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *st)
-{
-  return cats_vpx__vp9_inter_format(source, reference, reconstructed, c, range, depth, CATS_VPX_420, out, bytes, st);
-}
-static inline int cats_vpx__vp9_inter(const uint8_t *src, const uint8_t *ref, uint8_t *recon, const cats_vpx_config *c, unsigned range, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *st)
-{
-  return cats_vpx__vp9_inter_depth(src, ref, recon, c, range, 8, out, bytes, st);
-}
+
+
 /* New APIs preserve old all-key/repeat APIs. Output and stats unchanged
  * on error. range is 0..16 even (legacy), 33..48 (quarter-pel), or
  * one CATS_VPX_SEARCH_EPEL* flag plus radius 1..16 (eighth-pel).
@@ -2320,52 +2208,8 @@ static inline int cats_vpx__vp9_ivf_ip_format(const void *source, size_t samples
 {
   return cats_vpx__vp9_ivf_ip_format_q(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, out, bytes, stats, NULL, 0, NULL);
 }
-/* v1600: one optional explicit Q/delta record per frame, fixed Q if NULL.
- * Grid geometry validated before encoding. Optional reconstructed output
- * is newly allocated, tight native-endian samples, owned by caller. All
- * public output pointers and stats remain unchanged on failure. */
-static inline int cats_vpx__encode_vp9_layout_v1601(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *plan, size_t plan_count, int webm, unsigned layout, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *stats, void **reconstructed)
-{
-  if (!source || !c || (plan ? plan_count != frames : plan_count != 0) || !cats_vpx__vp9_layout_valid_v1601(c->width, c->height, layout) || !frames || !out || !bytes || (webm != 0 && webm != 1) || !cats_vpx__vp9_valid_depth(depth) || !fps_num || !fps_den || !key_interval || !cats_vpx__valid_range(range, 1) || c->quant_index > 255)return -1;
-  if (webm && (fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000ull * fps_den))return -1;
-  size_t fs = cats_vpx_vp9_frame_samples(c->width, c->height, chroma);
-  unsigned sb = depth == 8 ? 1 : 2;
-  if (!fs || frames > UINT32_MAX || frames > SIZE_MAX / fs / sb || samples != fs * frames)return -1;
-  if (plan)for (size_t i = 0; i < frames; i++)if (plan[i].q > 255 || !cats_vpx__vp9_delta_valid(&plan[i].delta))return -1;
-  uint8_t *rec = NULL,*p = NULL;
-  size_t n = 0;
-  cats_vpx_vp9_ip_stats st;
-  if (reconstructed) {
-    rec = (uint8_t*)malloc(samples * sb);
-    if (!rec)return -2;
-  }
-  int rc = cats_vpx__vp9_ivf_ip_format_tiles_q(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, &p, &n, &st, plan, plan_count, rec, layout);
-  if (!rc && webm) {
-    uint8_t *ivf = p;
-    size_t ivfn = n;
-    p = NULL;
-    rc = cats_vpx__webm_from_ivf(ivf, ivfn, frames, c, fps_num, fps_den, 1, &p, &n, &st.base);
-  }
-  if (rc) {
-    free(p);
-    free(rec);
-    return rc;
-  }
-  *out = p;
-  *bytes = n;
-  if (stats) * stats = st;
-  if (reconstructed) * reconstructed = rec;
-  return 0;
-}
-static inline int cats_vpx_encode_vp9_grid_v1601(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *plan, size_t plan_count, int webm, unsigned log2cols, unsigned log2rows, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *stats, void **reconstructed)
-{
-  if (!c || !cats_vpx__vp9_grid_valid_v1601(c->width, c->height, log2cols, log2rows))return -1;
-  return cats_vpx__encode_vp9_layout_v1601(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, plan, plan_count, webm, log2cols | (log2rows << 3), out, bytes, stats, reconstructed);
-}
-static inline int cats_vpx_encode_vp9_tiles_v1600(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *plan, size_t plan_count, int webm, unsigned log2cols, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *stats, void **reconstructed)
-{
-  return cats_vpx_encode_vp9_grid_v1601(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, plan, plan_count, webm, log2cols, 0, out, bytes, stats, reconstructed);
-}
+
+
 /* v1602: selectable reference slots, one active reference per coded picture.
  * All three reference names map to the selected slot, with past sign bias.
  * Automatic selection tries distinct reconstructed pictures, not originals.
@@ -2374,13 +2218,8 @@ static inline int cats_vpx_encode_vp9_tiles_v1600(const void *source, size_t sam
  * Key records must be {AUTO,255}; trace can be reused as an explicit plan.
  * lambda is squared 8-bit-normalized sample error per encoded byte. */
 #define CATS_VPX_VP9_REF_AUTO_V1602 255u
-typedef struct {
-  uint8_t slot, refresh;
-} cats_vpx_vp9_ref_v1602;
-typedef struct {
-  cats_vpx_vp9_ip_stats coding;
-  size_t trials, selected[8];
-} cats_vpx_vp9_ref_stats_v1602;
+
+
 static inline void cats_vpx__vp9_slots_free_v1602(uint8_t **slots)
 {
   for (unsigned i = 0; i < 8; i++)if (slots[i]) {
@@ -2414,16 +2253,7 @@ static inline uint64_t cats_vpx__vp9_dist_v1602(const void *a, const void *b, si
   }
   return sum >> (2 * (depth - 8));
 }
-static inline void cats_vpx__vp9_stats_add_v1602(cats_vpx_vp9_ip_stats *s, const cats_vpx_vp9_ip_stats *a)
-{
-  s->base.key_frames += a->base.key_frames;
-  s->base.inter_frames += a->base.inter_frames;
-  s->base.nonzero_coefficients += a->base.nonzero_coefficients;
-  s->base.skipped_macroblocks += a->base.skipped_macroblocks;
-  s->motion_blocks += a->motion_blocks;
-  s->residual_blocks += a->residual_blocks;
-  s->zero_motion_blocks += a->zero_motion_blocks;
-}
+
 /* v1603: display an already decoded reference picture. No coded picture,
  * entropy state update, or reference refresh occurs. Only exact matches of
  * visible reconstructed samples are eligible, even in lossy mode. */
@@ -2444,181 +2274,8 @@ static inline size_t cats_vpx__vp9_show_packet_v1603(uint8_t p[2], unsigned dept
   cats_vpx__vp9_put(p, &at, 3, slot);
   return (at + 7) / 8;
 }
-static inline int cats_vpx__encode_vp9_refs_v1603(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *quant, size_t quant_count, const cats_vpx_vp9_ref_v1602 *plan, size_t plan_count, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, uint8_t **out, size_t *bytes, cats_vpx_vp9_ref_stats_v1602 *stats, void **reconstructed, cats_vpx_vp9_ref_v1602 **trace, int show_existing, size_t *shown_existing)
-{
-  if (!source || !c || !out || !bytes || !frames || frames > UINT32_MAX || !fps_num || !fps_den || !key_interval || !cats_vpx__valid_range(range, 1) || !cats_vpx__vp9_valid_depth(depth) || c->quant_index > 255 || lambda > 65535 || (webm != 0 && webm != 1) || !cats_vpx__vp9_grid_valid_v1601(c->width, c->height, log2cols, log2rows) || (quant ? quant_count != frames : quant_count != 0) || (plan ? plan_count != frames : plan_count != 0))return -1;
-  if (webm && (fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000ull * fps_den))return -1;
-  size_t fs = cats_vpx_vp9_frame_samples(c->width, c->height, chroma), sb = depth == 8 ? 1 : 2;
-  if (!fs || frames > SIZE_MAX / fs / sb || samples != fs * frames || frames > SIZE_MAX / sizeof(cats_vpx_vp9_ref_v1602) || !cats_vpx__vp9_valid_samples(source, samples, depth))return -1;
-  for (size_t i = 0; i < frames; i++) {
-    if (quant && (quant[i].q > 255 || !cats_vpx__vp9_delta_valid(&quant[i].delta)))return -1;
-    if (plan && (i % key_interval ? (plan[i].slot > 7 && plan[i].slot != 255) : (plan[i].slot != 255 || plan[i].refresh != 255)))return -1;
-  }
-  unsigned layout = log2cols | (log2rows << 3);
-  size_t fb = fs * sb;
-  int rc = -2;
-  cats_vpx_vp9_ref_stats_v1602 st;
-  memset(&st, 0, sizeof(st));
-  st.coding.base.frames = frames;
-  uint8_t *slots[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL},*p = NULL,*rec = NULL,*best = NULL,*bestrec = NULL,*trial = NULL,*trialrec = NULL;
-  cats_vpx_vp9_ref_v1602 *tr = NULL;
-  size_t len = 32, shown = 0;
-  p = (uint8_t*)calloc(32, 1);
-  if (!p)goto fail;
-  if (reconstructed) {
-    rec = (uint8_t*)malloc(samples * sb);
-    if (!rec)goto fail;
-  }
-  if (trace) {
-    tr = (cats_vpx_vp9_ref_v1602*)malloc(frames * sizeof(*tr));
-    if (!tr)goto fail;
-  }
-  memcpy(p, "DKIF", 4);
-  cats_vpx__le(p + 6, 32, 2);
-  memcpy(p + 8, "VP90", 4);
-  cats_vpx__le(p + 12, c->width, 2);
-  cats_vpx__le(p + 14, c->height, 2);
-  cats_vpx__le(p + 16, fps_num, 4);
-  cats_vpx__le(p + 20, fps_den, 4);
-  cats_vpx__le(p + 24, frames, 4);
-  for (size_t i = 0; i < frames; i++) {
-    size_t pos = i % key_interval, bn = 0;
-    unsigned chosen = 255, refresh = pos ? (plan ? plan[i].refresh : 1u | (pos % 4 == 0 ? 2u : 0u) | (pos % 8 == 0 ? 4u : 0u)) : 255u;
-    cats_vpx_config cfg = *c;
-    const cats_vpx_vp9_deltas_v1503 *d = NULL;
-    cats_vpx_vp9_ip_stats bst;
-    memset(&bst, 0, sizeof(bst));
-    const uint8_t *src = (const uint8_t*)source + i * fb;
-    if (quant) {
-      cfg.quant_index = quant[i].q;
-      d = &quant[i].delta;
-    }
-    if (show_existing && pos && (!plan || !refresh)) {
-      unsigned j = cats_vpx__vp9_show_match_v1603(src, fb, slots, plan ? plan[i].slot : 255);
-      if (j < 8) {
-        uint8_t packet[2];
-        size_t pn = cats_vpx__vp9_show_packet_v1603(packet, depth, chroma, j);
-        if (len > SIZE_MAX - 12 || pn > SIZE_MAX - 12 - len)goto fail;
-        uint8_t *np = (uint8_t*)realloc(p, len + 12 + pn);
-        if (!np)goto fail;
-        p = np;
-        cats_vpx__le(p + len, pn, 4);
-        cats_vpx__le(p + len + 4, i, 8);
-        memcpy(p + len + 12, packet, pn);
-        len += 12 + pn;
-        st.coding.base.inter_frames++;
-        st.selected[j]++;
-        shown++;
-        if (rec)memcpy(rec + i * fb, slots[j], fb);
-        if (tr) {
-          tr[i].slot = (uint8_t)j;
-          tr[i].refresh = 0;
-        }
-        continue;
-      }
-    }
-    bestrec = (uint8_t*)malloc(fb);
-    if (!bestrec)goto fail;
-    if (!pos) {
-      rc = cats_vpx__vp9_key_format_tiles_q(src, fs, &cfg, depth, chroma, &best, &bn, &bst.base, bestrec, d, layout);
-      if (rc)goto fail;
-      rc = -2;
-    } else {
-      unsigned req = plan ? plan[i].slot : 255;
-      uint64_t bs = UINT64_MAX;
-      trialrec = (uint8_t*)malloc(fb);
-      if (!trialrec)goto fail;
-      for (unsigned j = 0; j < 8; j++) {
-        if (req != 255 && j != req)continue;
-        if (req == 255) {
-          unsigned k = 0;
-          while (k < j && slots[k] != slots[j])k++;
-          if (k < j)continue;
-        }
-        size_t tn = 0;
-        cats_vpx_vp9_ip_stats ast;
-        memset(&ast, 0, sizeof(ast));
-        rc = cats_vpx__vp9_inter_format_slots_v1602(src, slots[j], trialrec, &cfg, range, depth, chroma, &trial, &tn, &ast, d, layout, j, refresh);
-        if (rc)goto fail;
-        rc = -2;
-        if (tn > UINT32_MAX)goto fail;
-        st.trials++;
-        uint64_t score = cats_vpx__vp9_dist_v1602(src, trialrec, fs, depth) + (uint64_t)lambda * tn;
-        if (!best || score < bs || (score == bs && tn < bn)) {
-          free(best);
-          best = trial;
-          trial = NULL;
-          bn = tn;
-          bs = score;
-          chosen = j;
-          bst = ast;
-          uint8_t *swap = bestrec;
-          bestrec = trialrec;
-          trialrec = swap;
-        } else {
-          free(trial);
-          trial = NULL;
-        }
-      }
-      free(trialrec);
-      trialrec = NULL;
-      if (chosen == 255)goto fail;
-      st.selected[chosen]++;
-    }
-    if (!best || !bn || bn > UINT32_MAX || len > SIZE_MAX - 12 || bn > SIZE_MAX - 12 - len)goto fail;
-    {
-      uint8_t *np = (uint8_t*)realloc(p, len + 12 + bn);
-      if (!np)goto fail;
-      p = np;
-    }
-    cats_vpx__le(p + len, bn, 4);
-    cats_vpx__le(p + len + 4, i, 8);
-    memcpy(p + len + 12, best, bn);
-    len += 12 + bn;
-    free(best);
-    best = NULL;
-    cats_vpx__vp9_stats_add_v1602(&st.coding, &bst);
-    if (rec)memcpy(rec + i * fb, bestrec, fb);
-    if (tr) {
-      tr[i].slot = (uint8_t)chosen;
-      tr[i].refresh = (uint8_t)refresh;
-    }
-    cats_vpx__vp9_slots_commit_v1602(slots, bestrec, refresh);
-    bestrec = NULL;
-  }
-  cats_vpx__vp9_slots_free_v1602(slots);
-  st.coding.base.bytes = len;
-  if (webm) {
-    uint8_t *ivf = p;
-    p = NULL;
-    rc = cats_vpx__webm_from_ivf(ivf, len, frames, c, fps_num, fps_den, 1, &p, &len, &st.coding.base);
-    if (rc)goto fail;
-  }
-  *out = p;
-  *bytes = len;
-  if (stats) * stats = st;
-  if (reconstructed) * reconstructed = rec;
-  if (trace) * trace = tr;
-  if (shown_existing) * shown_existing = shown;
-  return 0;
-fail: cats_vpx__vp9_slots_free_v1602(slots);
-  free(p);
-  free(rec);
-  free(tr);
-  free(best);
-  free(bestrec);
-  free(trial);
-  free(trialrec);
-  return rc;
-}
-static inline int cats_vpx_encode_vp9_refs_v1602(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *quant, size_t quant_count, const cats_vpx_vp9_ref_v1602 *plan, size_t plan_count, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, uint8_t **out, size_t *bytes, cats_vpx_vp9_ref_stats_v1602 *stats, void **reconstructed, cats_vpx_vp9_ref_v1602 **trace)
-{
-  return cats_vpx__encode_vp9_refs_v1603(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, quant, quant_count, plan, plan_count, lambda, webm, log2cols, log2rows, out, bytes, stats, reconstructed, trace, 0, NULL);
-}
-static inline int cats_vpx_encode_vp9_show_v1603(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *quant, size_t quant_count, const cats_vpx_vp9_ref_v1602 *plan, size_t plan_count, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, uint8_t **out, size_t *bytes, cats_vpx_vp9_ref_stats_v1602 *stats, void **reconstructed, cats_vpx_vp9_ref_v1602 **trace, size_t *shown_existing)
-{
-  return cats_vpx__encode_vp9_refs_v1603(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, quant, quant_count, plan, plan_count, lambda, webm, log2cols, log2rows, out, bytes, stats, reconstructed, trace, 1, shown_existing);
-}
+
+
 /* v1604: one-picture lookahead, with an invisible future anchor and a
  * visible inter picture in a standard VP9 superframe. The next packet
  * redisplays the anchor at its original presentation timestamp. Both
@@ -2630,10 +2287,7 @@ static inline int cats_vpx_encode_vp9_show_v1603(const void *source, size_t samp
  */
 #define CATS_VPX_VP9_LOOKAHEAD_ADAPT_V1604 0u
 #define CATS_VPX_VP9_LOOKAHEAD_FORCE_V1604 1u
-typedef struct {
-  cats_vpx_vp9_ip_stats coding;
-  size_t pairs, hidden_frames, future_refs, shown_existing, trials, coded_inter, superframe_index_bytes;
-} cats_vpx_vp9_lookahead_stats_v1604;
+
 typedef struct {
   uint8_t *p,*rec;
   size_t n;
@@ -2646,44 +2300,8 @@ static inline void cats_vpx__vp9_picture_free_v1604(cats_vpx__vp9_picture_v1604 
   free(p->rec);
   memset(p, 0, sizeof(*p));
 }
-/* The largest two-member index is 10 bytes. Frame sizes are LE. */
-static inline size_t cats_vpx__vp9_pair_index_v1604(uint8_t idx[10], size_t a, size_t b)
-{
-  if (!a || !b || a > UINT32_MAX || b > UINT32_MAX)return 0;
-  unsigned mag = 1;
-  uint32_t m = (uint32_t)(a > b ? a : b);
-  while (m > 255) {
-    m >>= 8;
-    mag++;
-  }
-  unsigned mark = 0xc1u | ((mag - 1) << 3);
-  idx[0] = (uint8_t)mark;
-  cats_vpx__le(idx + 1, a, mag);
-  cats_vpx__le(idx + 1 + mag, b, mag);
-  idx[1 + 2 * mag] = (uint8_t)mark;
-  return 2 + 2 * mag;
-}
-static inline int cats_vpx__vp9_append_v1604(cats_vpx__bool *buf, size_t pts, const uint8_t *a, size_t an, const uint8_t *b, size_t bn, size_t *index_bytes)
-{
-  uint8_t idx[10], fh[12];
-  size_t in = 0;
-  if (!a || !an || an > UINT32_MAX || (!b && bn) || (b && !bn))return -2;
-  if (b) {
-    in = cats_vpx__vp9_pair_index_v1604(idx, an, bn);
-    if (!in || bn > UINT32_MAX - in || an > UINT32_MAX - in - bn)return -2;
-  }
-  cats_vpx__le(fh, an + bn + in, 4);
-  cats_vpx__le(fh + 4, pts, 8);
-  cats_vpx__eb_data(buf, fh, 12);
-  cats_vpx__eb_data(buf, a, an);
-  if (b) {
-    cats_vpx__eb_data(buf, b, bn);
-    cats_vpx__eb_data(buf, idx, in);
-  }
-  if (buf->bad)return -2;
-  if (index_bytes) * index_bytes += in;
-  return 0;
-}
+
+
 static inline int cats_vpx__vp9_picture_lf_v1607(cats_vpx__vp9_picture_v1604 *p, const uint8_t *src, const uint8_t *ref, size_t fs, size_t fb, const cats_vpx_config *c, const cats_vpx_vp9_quant_v1503 *q, unsigned range, unsigned depth, unsigned chroma, unsigned layout, unsigned slot, unsigned refresh, int visible, unsigned future, int allow_show, size_t *trials, unsigned lf)
 {
   cats_vpx_config cfg = *c;
@@ -2707,219 +2325,8 @@ static inline int cats_vpx__vp9_picture_lf_v1607(cats_vpx__vp9_picture_v1604 *p,
   (*trials)++;
   return cats_vpx__vp9_inter_format_lf_v1607(src, ref, p->rec, &cfg, range, depth, chroma, &p->p, &p->n, &p->st, d, layout, slot, refresh, visible, future, lf);
 }
-static inline int cats_vpx__vp9_picture_v1604_encode(cats_vpx__vp9_picture_v1604 *p, const uint8_t *src, const uint8_t *ref, size_t fs, size_t fb, const cats_vpx_config *c, const cats_vpx_vp9_quant_v1503 *q, unsigned range, unsigned depth, unsigned chroma, unsigned layout, unsigned slot, unsigned refresh, int visible, unsigned future, int allow_show, size_t *trials)
-{
-  return cats_vpx__vp9_picture_lf_v1607(p, src, ref, fs, fb, c, q, range, depth, chroma, layout, slot, refresh, visible, future, allow_show, trials, 0);
-}
-static inline void cats_vpx__vp9_lookahead_count_v1604(cats_vpx_vp9_lookahead_stats_v1604 *s, const cats_vpx__vp9_picture_v1604 *p)
-{
-  cats_vpx__vp9_stats_add_v1602(&s->coding, &p->st);
-  s->shown_existing += (size_t)p->shown;
-  s->coded_inter += p->st.base.inter_frames - (size_t)p->shown;
-}
-/* Input: tight planar samples, native-endian uint16_t for depth 10/12.
- * One IVF packet / WebM block per input picture; key interval is in display
- * order. Optional per-picture Q/deltas also follow display order. No future
- * anchor crosses a key boundary. All public outputs are atomic on failure.
- * Optional reconstructed buffer follows display order and is malloc-owned.
- */
-static inline int cats_vpx_encode_vp9_lookahead_v1604(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *quant, size_t quant_count, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_stats_v1604 *stats, void **reconstructed)
-{
-  if (!source || !c || !out || !bytes || !frames || frames > UINT32_MAX || !fps_num || !fps_den || !key_interval || !cats_vpx__valid_range(range, 1) || !cats_vpx__vp9_valid_depth(depth) || c->quant_index > 255 || lambda > 65535 || mode > 1 || (webm != 0 && webm != 1) || !cats_vpx__vp9_grid_valid_v1601(c->width, c->height, log2cols, log2rows) || (quant ? quant_count != frames : quant_count != 0))return -1;
-  if (webm && (fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000ull * fps_den))return -1;
-  size_t fs = cats_vpx_vp9_frame_samples(c->width, c->height, chroma), sb = depth == 8 ? 1 : 2;
-  if (!fs || frames > SIZE_MAX / fs / sb || samples != fs * frames || !cats_vpx__vp9_valid_samples(source, samples, depth))return -1;
-  for (size_t i = 0; quant && i < frames; i++)if (quant[i].q > 255 || !cats_vpx__vp9_delta_valid(&quant[i].delta))return -1;
-  size_t fb = fs * sb;
-  unsigned layout = log2cols | (log2rows << 3), slot = 0;
-  int rc = -2;
-  cats_vpx_vp9_lookahead_stats_v1604 st;
-  memset(&st, 0, sizeof(st));
-  st.coding.base.frames = frames;
-  cats_vpx__bool ivf = {NULL, 0, 0, 0, 0, 0, 0};
-  uint8_t ih[32] = {0},*past = NULL,*rec = NULL;
-  cats_vpx__vp9_picture_v1604 a, b, h, m;
-  memset(&a, 0, sizeof(a));
-  memset(&b, 0, sizeof(b));
-  memset(&h, 0, sizeof(h));
-  memset(&m, 0, sizeof(m));
-  if (reconstructed) {
-    rec = (uint8_t*)malloc(samples * sb);
-    if (!rec)goto fail;
-  }
-  memcpy(ih, "DKIF", 4);
-  cats_vpx__le(ih + 6, 32, 2);
-  memcpy(ih + 8, "VP90", 4);
-  cats_vpx__le(ih + 12, c->width, 2);
-  cats_vpx__le(ih + 14, c->height, 2);
-  cats_vpx__le(ih + 16, fps_num, 4);
-  cats_vpx__le(ih + 20, fps_den, 4);
-  cats_vpx__le(ih + 24, frames, 4);
-  cats_vpx__eb_data(&ivf, ih, 32);
-  if (ivf.bad)goto fail;
-  for (size_t i = 0; i < frames;) {
-    const uint8_t *src = (const uint8_t*)source + i * fb;
-    const cats_vpx_vp9_quant_v1503 *q = quant ? quant + i : NULL;
-    int key = (i % key_interval) == 0, pair = !key && i + 1 < frames && (i + 1) % key_interval != 0;
-    if (!pair) {
-      rc = cats_vpx__vp9_picture_v1604_encode(&a, src, key ? NULL : past, fs, fb, c, q, range, depth, chroma, layout, slot, 1u << slot, 1, 0, 1, &st.trials);
-      if (rc)goto fail;
-      rc = cats_vpx__vp9_append_v1604(&ivf, i, a.p, a.n, NULL, 0, NULL);
-      if (rc)goto fail;
-      if (key)slot = 0;
-      cats_vpx__vp9_lookahead_count_v1604(&st, &a);
-      if (rec)memcpy(rec + i * fb, a.rec, fb);
-      free(past);
-      past = a.rec;
-      a.rec = NULL;
-      cats_vpx__vp9_picture_free_v1604(&a);
-      i++;
-      continue;
-    }
-    const uint8_t *next = src + fb;
-    const cats_vpx_vp9_quant_v1503 *nq = q ? q + 1 : NULL;
-    unsigned future = slot ^ 1u;
-    st.pairs++;
-    if (mode == CATS_VPX_VP9_LOOKAHEAD_ADAPT_V1604) {
-      rc = cats_vpx__vp9_picture_v1604_encode(&a, src, past, fs, fb, c, q, range, depth, chroma, layout, slot, 1u << slot, 1, 0, 1, &st.trials);
-      if (rc)goto fail;
-      rc = cats_vpx__vp9_picture_v1604_encode(&b, next, a.rec, fs, fb, c, nq, range, depth, chroma, layout, slot, 1u << slot, 1, 0, 1, &st.trials);
-      if (rc)goto fail;
-    }
-    /* Encode next display picture first, updating another reference slot. */
-    rc = cats_vpx__vp9_picture_v1604_encode(&h, next, past, fs, fb, c, nq, range, depth, chroma, layout, slot, 1u << future, 0, 0, 0, &st.trials);
-    if (rc)goto fail;
-    rc = cats_vpx__vp9_picture_v1604_encode(&m, src, h.rec, fs, fb, c, q, range, depth, chroma, layout, future, 0, 1, 1, 0, &st.trials);
-    if (rc)goto fail;
-    uint8_t show[2], idx[10];
-    size_t sn = cats_vpx__vp9_show_packet_v1603(show, depth, chroma, future), in = cats_vpx__vp9_pair_index_v1604(idx, h.n, m.n);
-    if (!in || h.n > UINT32_MAX - in || m.n > UINT32_MAX - in - h.n) {
-      rc = -2;
-      goto fail;
-    }
-    uint64_t nr = (uint64_t)h.n + m.n + in + sn, nd = cats_vpx__vp9_dist_v1602(src, m.rec, fs, depth) + cats_vpx__vp9_dist_v1602(next, h.rec, fs, depth);
-    int reorder = mode == CATS_VPX_VP9_LOOKAHEAD_FORCE_V1604;
-    if (!reorder) {
-      uint64_t ar = (uint64_t)a.n + b.n, ad = cats_vpx__vp9_dist_v1602(src, a.rec, fs, depth) + cats_vpx__vp9_dist_v1602(next, b.rec, fs, depth), j = nd + (uint64_t)lambda * nr, k = ad + (uint64_t)lambda * ar;
-      reorder = j < k || (j == k && nr < ar);
-    }
-    if (reorder) {
-      rc = cats_vpx__vp9_append_v1604(&ivf, i, h.p, h.n, m.p, m.n, &st.superframe_index_bytes);
-      if (rc)goto fail;
-      rc = cats_vpx__vp9_append_v1604(&ivf, i + 1, show, sn, NULL, 0, NULL);
-      if (rc)goto fail;
-      cats_vpx__vp9_lookahead_count_v1604(&st, &h);
-      cats_vpx__vp9_lookahead_count_v1604(&st, &m);
-      st.hidden_frames++;
-      st.future_refs++;
-      st.shown_existing++;
-      if (rec) {
-        memcpy(rec + i * fb, m.rec, fb);
-        memcpy(rec + (i + 1)*fb, h.rec, fb);
-      }
-      free(past);
-      past = h.rec;
-      h.rec = NULL;
-      slot = future;
-    } else {
-      rc = cats_vpx__vp9_append_v1604(&ivf, i, a.p, a.n, NULL, 0, NULL);
-      if (rc)goto fail;
-      rc = cats_vpx__vp9_append_v1604(&ivf, i + 1, b.p, b.n, NULL, 0, NULL);
-      if (rc)goto fail;
-      cats_vpx__vp9_lookahead_count_v1604(&st, &a);
-      cats_vpx__vp9_lookahead_count_v1604(&st, &b);
-      if (rec) {
-        memcpy(rec + i * fb, a.rec, fb);
-        memcpy(rec + (i + 1)*fb, b.rec, fb);
-      }
-      free(past);
-      past = b.rec;
-      b.rec = NULL;
-    }
-    cats_vpx__vp9_picture_free_v1604(&a);
-    cats_vpx__vp9_picture_free_v1604(&b);
-    cats_vpx__vp9_picture_free_v1604(&h);
-    cats_vpx__vp9_picture_free_v1604(&m);
-    i += 2;
-  }
-  free(past);
-  past = NULL;
-  st.coding.base.bytes = ivf.n;
-  if (webm) {
-    uint8_t *p = NULL;
-    size_t n = 0;
-    rc = cats_vpx__webm_from_ivf(ivf.p, ivf.n, frames, c, fps_num, fps_den, 1, &p, &n, &st.coding.base);
-    ivf.p = NULL;
-    if (rc)goto fail;
-    ivf.p = p;
-    ivf.n = n;
-  }
-  *out = ivf.p;
-  *bytes = ivf.n;
-  if (stats) * stats = st;
-  if (reconstructed) * reconstructed = rec;
-  return 0;
-fail: free(past);
-  free(rec);
-  free(ivf.p);
-  cats_vpx__vp9_picture_free_v1604(&a);
-  cats_vpx__vp9_picture_free_v1604(&b);
-  cats_vpx__vp9_picture_free_v1604(&h);
-  cats_vpx__vp9_picture_free_v1604(&m);
-  return rc;
-}
-/* Exact whole-file budget including mux and superframe bytes. Try base Q
- * in ascending order, optionally with per-display-picture signed deltas.
- * Offline exhaustive search: up to 256 encodes, no VBV guarantee. */
-typedef struct {
-  cats_vpx_vp9_lookahead_stats_v1604 coding;
-  unsigned selected_q, tested_q;
-  size_t budget_bytes;
-} cats_vpx_vp9_lookahead_budget_stats_v1604;
-static inline int cats_vpx_encode_vp9_lookahead_budget_v1604(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, unsigned q_min, unsigned q_max, size_t max_bytes, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_budget_stats_v1604 *stats, void **reconstructed)
-{
-  if (!c || !source || !frames || frames > UINT32_MAX || !out || !bytes || !max_bytes || q_min > q_max || q_max > 255 || (delta ? delta_count != frames : delta_count != 0) || frames > SIZE_MAX / sizeof(cats_vpx_vp9_quant_v1503))return -1;
-  size_t fs = cats_vpx_vp9_frame_samples(c->width, c->height, chroma), sb = depth == 8 ? 1 : 2;
-  if (!cats_vpx__vp9_valid_depth(depth) || !fs || frames > SIZE_MAX / fs / sb || samples != fs * frames || !fps_num || !fps_den || !key_interval || !cats_vpx__valid_range(range, 1) || lambda > 65535 || mode > 1 || (webm != 0 && webm != 1) || !cats_vpx__vp9_grid_valid_v1601(c->width, c->height, log2cols, log2rows))return -1;
-  if (webm && (fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000ull * fps_den))return -1;
-  for (size_t i = 0; delta && i < frames; i++)if (!cats_vpx__vp9_delta_valid(delta + i))return -1;
-  cats_vpx_vp9_quant_v1503 *plan = NULL;
-  cats_vpx_config cfg = *c;
-  if (delta) {
-    plan = (cats_vpx_vp9_quant_v1503*)malloc(frames * sizeof(*plan));
-    if (!plan)return -2;
-    for (size_t i = 0; i < frames; i++)plan[i].delta = delta[i];
-  }
-  for (unsigned q = q_min; q <= q_max; q++) {
-    uint8_t *p = NULL;
-    void *rec = NULL;
-    size_t n = 0;
-    cats_vpx_vp9_lookahead_budget_stats_v1604 st;
-    memset(&st, 0, sizeof(st));
-    cfg.quant_index = q;
-    for (size_t i = 0; plan && i < frames; i++)plan[i].q = q;
-    int rc = cats_vpx_encode_vp9_lookahead_v1604(source, samples, frames, &cfg, fps_num, fps_den, key_interval, range, depth, chroma, plan, plan ? frames : 0, lambda, webm, log2cols, log2rows, mode, &p, &n, &st.coding, reconstructed ? &rec : NULL);
-    if (rc) {
-      free(plan);
-      return rc;
-    }
-    if (n <= max_bytes) {
-      free(plan);
-      st.selected_q = q;
-      st.tested_q = q - q_min + 1;
-      st.budget_bytes = max_bytes;
-      *out = p;
-      *bytes = n;
-      if (stats) * stats = st;
-      if (reconstructed) * reconstructed = rec;
-      return 0;
-    }
-    free(p);
-    free(rec);
-  }
-  free(plan);
-  return -4;
-}
+
+
 /* v1605: combine eight persistent reference slots and one-picture lookahead.
  * Keep the GOP key in slot 0; rotate slots 1..7 by display position.
  * Each speculative pair uses a borrowed slot view. Commit only the winner.
@@ -2929,34 +2336,7 @@ static inline unsigned cats_vpx__vp9_write_slot_v1605(size_t pos)
 {
   return 1u+(unsigned)((pos - 1) % 7);
 }
-static inline int cats_vpx__vp9_pick_picture_v1605(cats_vpx__vp9_picture_v1604 *best, const uint8_t *src, uint8_t *const *slots, size_t fs, size_t fb, const cats_vpx_config *c, const cats_vpx_vp9_quant_v1503 *q, unsigned range, unsigned depth, unsigned chroma, unsigned layout, unsigned refresh, int visible, unsigned lambda, size_t *trials)
-{
-  if (visible) {
-    unsigned j = cats_vpx__vp9_show_match_v1603(src, fb, slots, 255);
-    if (j < 8)return cats_vpx__vp9_picture_v1604_encode(best, src, slots[j], fs, fb, c, q, range, depth, chroma, layout, j, 0, 1, 0, 1, trials);
-  }
-  uint64_t score = UINT64_MAX;
-  for (unsigned j = 0; j < 8; j++) {
-    if (!slots[j])continue;
-    unsigned k = 0;
-    while (k < j && slots[k] != slots[j])k++;
-    if (k < j)continue;
-    cats_vpx__vp9_picture_v1604 t;
-    memset(&t, 0, sizeof(t));
-    int rc = cats_vpx__vp9_picture_v1604_encode(&t, src, slots[j], fs, fb, c, q, range, depth, chroma, layout, j, refresh, visible, 0, 0, trials);
-    if (rc || !t.n || t.n > UINT32_MAX) {
-      cats_vpx__vp9_picture_free_v1604(&t);
-      return rc ? rc : -2;
-    }
-    uint64_t s = cats_vpx__vp9_dist_v1602(src, t.rec, fs, depth) + (uint64_t)lambda * t.n;
-    if (!best->p || s < score || (s == score && t.n < best->n)) {
-      cats_vpx__vp9_picture_free_v1604(best);
-      *best = t;
-      score = s;
-    } else cats_vpx__vp9_picture_free_v1604(&t);
-  }
-  return best->p ? 0 : -2;
-}
+
 /* Transfer a coded reconstruction, but a redisplay never refreshes slots. */
 static inline void cats_vpx__vp9_commit_picture_v1605(uint8_t **slots, cats_vpx__vp9_picture_v1604 *pic, unsigned mask)
 {
@@ -2965,195 +2345,7 @@ static inline void cats_vpx__vp9_commit_picture_v1605(uint8_t **slots, cats_vpx_
     pic->rec = NULL;
   }
 }
-static inline int cats_vpx_encode_vp9_lookahead_refs_v1605(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *quant, size_t quant_count, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_stats_v1604 *stats, void **reconstructed)
-{
-  if (!source || !c || !out || !bytes || !frames || frames > UINT32_MAX || !fps_num || !fps_den || !key_interval || !cats_vpx__valid_range(range, 1) || !cats_vpx__vp9_valid_depth(depth) || c->quant_index > 255 || lambda > 65535 || mode > 1 || (webm != 0 && webm != 1) || !cats_vpx__vp9_grid_valid_v1601(c->width, c->height, log2cols, log2rows) || (quant ? quant_count != frames : quant_count != 0))return -1;
-  if (webm && (fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000ull * fps_den))return -1;
-  size_t fs = cats_vpx_vp9_frame_samples(c->width, c->height, chroma), sb = depth == 8 ? 1 : 2;
-  if (!fs || frames > SIZE_MAX / fs / sb || samples != fs * frames || !cats_vpx__vp9_valid_samples(source, samples, depth))return -1;
-  for (size_t i = 0; quant && i < frames; i++)if (quant[i].q > 255 || !cats_vpx__vp9_delta_valid(&quant[i].delta))return -1;
-  size_t fb = fs * sb;
-  unsigned layout = log2cols | (log2rows << 3);
-  int rc = -2;
-  cats_vpx_vp9_lookahead_stats_v1604 st;
-  memset(&st, 0, sizeof(st));
-  st.coding.base.frames = frames;
-  cats_vpx__bool ivf = {NULL, 0, 0, 0, 0, 0, 0};
-  uint8_t ih[32] = {0},*rec = NULL,*slots[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-  cats_vpx__vp9_picture_v1604 a, b, h, m;
-  memset(&a, 0, sizeof(a));
-  memset(&b, 0, sizeof(b));
-  memset(&h, 0, sizeof(h));
-  memset(&m, 0, sizeof(m));
-  if (reconstructed) {
-    rec = (uint8_t*)malloc(samples * sb);
-    if (!rec)goto fail;
-  }
-  memcpy(ih, "DKIF", 4);
-  cats_vpx__le(ih + 6, 32, 2);
-  memcpy(ih + 8, "VP90", 4);
-  cats_vpx__le(ih + 12, c->width, 2);
-  cats_vpx__le(ih + 14, c->height, 2);
-  cats_vpx__le(ih + 16, fps_num, 4);
-  cats_vpx__le(ih + 20, fps_den, 4);
-  cats_vpx__le(ih + 24, frames, 4);
-  cats_vpx__eb_data(&ivf, ih, 32);
-  if (ivf.bad)goto fail;
-  for (size_t i = 0; i < frames;) {
-    const uint8_t *src = (const uint8_t*)source + i * fb;
-    const cats_vpx_vp9_quant_v1503 *q = quant ? quant + i : NULL;
-    size_t pos = i % key_interval;
-    int key = pos == 0, pair = !key && i + 1 < frames && (i + 1) % key_interval != 0;
-    unsigned wa = key ? 0 : cats_vpx__vp9_write_slot_v1605(pos), ma = key ? 255u : 1u << wa;
-    if (!pair) {
-      rc = key ? cats_vpx__vp9_picture_v1604_encode(&a, src, NULL, fs, fb, c, q, range, depth, chroma, layout, 0, 255, 1, 0, 0, &st.trials) : cats_vpx__vp9_pick_picture_v1605(&a, src, slots, fs, fb, c, q, range, depth, chroma, layout, ma, 1, lambda, &st.trials);
-      if (rc)goto fail;
-      rc = cats_vpx__vp9_append_v1604(&ivf, i, a.p, a.n, NULL, 0, NULL);
-      if (rc)goto fail;
-      cats_vpx__vp9_lookahead_count_v1604(&st, &a);
-      if (rec)memcpy(rec + i * fb, a.rec, fb);
-      cats_vpx__vp9_commit_picture_v1605(slots, &a, ma);
-      cats_vpx__vp9_picture_free_v1604(&a);
-      i++;
-      continue;
-    }
-    const uint8_t *next = src + fb;
-    const cats_vpx_vp9_quant_v1503 *nq = q ? q + 1 : NULL;
-    unsigned wb = cats_vpx__vp9_write_slot_v1605(pos + 1), mb = 1u << wb;
-    st.pairs++;
-    if (mode == CATS_VPX_VP9_LOOKAHEAD_ADAPT_V1604) {
-      uint8_t *view[8];
-      memcpy(view, slots, sizeof(view));
-      rc = cats_vpx__vp9_pick_picture_v1605(&a, src, view, fs, fb, c, q, range, depth, chroma, layout, ma, 1, lambda, &st.trials);
-      if (rc)goto fail;
-      if (!a.shown)view[wa] = a.rec;
-      rc = cats_vpx__vp9_pick_picture_v1605(&b, next, view, fs, fb, c, nq, range, depth, chroma, layout, mb, 1, lambda, &st.trials);
-      if (rc)goto fail;
-    }
-    /* Hidden anchor may use any retained past reference. Its paired visible
-     * picture references the future slot only and refreshes its own slot.
-     * The later redisplay does not overwrite either reconstruction. */
-    rc = cats_vpx__vp9_pick_picture_v1605(&h, next, slots, fs, fb, c, nq, range, depth, chroma, layout, mb, 0, lambda, &st.trials);
-    if (rc)goto fail;
-    rc = cats_vpx__vp9_picture_v1604_encode(&m, src, h.rec, fs, fb, c, q, range, depth, chroma, layout, wb, ma, 1, 1, 0, &st.trials);
-    if (rc)goto fail;
-    uint8_t show[2], idx[10];
-    size_t sn = cats_vpx__vp9_show_packet_v1603(show, depth, chroma, wb), in = cats_vpx__vp9_pair_index_v1604(idx, h.n, m.n);
-    if (!in || h.n > UINT32_MAX - in || m.n > UINT32_MAX - in - h.n) {
-      rc = -2;
-      goto fail;
-    }
-    uint64_t nr = (uint64_t)h.n + m.n + in + sn, nd = cats_vpx__vp9_dist_v1602(src, m.rec, fs, depth) + cats_vpx__vp9_dist_v1602(next, h.rec, fs, depth);
-    int reorder = mode == CATS_VPX_VP9_LOOKAHEAD_FORCE_V1604;
-    if (!reorder) {
-      uint64_t ar = (uint64_t)a.n + b.n, ad = cats_vpx__vp9_dist_v1602(src, a.rec, fs, depth) + cats_vpx__vp9_dist_v1602(next, b.rec, fs, depth), j = nd + (uint64_t)lambda * nr, k = ad + (uint64_t)lambda * ar;
-      reorder = j < k || (j == k && nr < ar);
-    }
-    if (reorder) {
-      rc = cats_vpx__vp9_append_v1604(&ivf, i, h.p, h.n, m.p, m.n, &st.superframe_index_bytes);
-      if (rc)goto fail;
-      rc = cats_vpx__vp9_append_v1604(&ivf, i + 1, show, sn, NULL, 0, NULL);
-      if (rc)goto fail;
-      cats_vpx__vp9_lookahead_count_v1604(&st, &h);
-      cats_vpx__vp9_lookahead_count_v1604(&st, &m);
-      st.hidden_frames++;
-      st.future_refs++;
-      st.shown_existing++;
-      if (rec) {
-        memcpy(rec + i * fb, m.rec, fb);
-        memcpy(rec + (i + 1)*fb, h.rec, fb);
-      }
-      cats_vpx__vp9_commit_picture_v1605(slots, &h, mb);
-      cats_vpx__vp9_commit_picture_v1605(slots, &m, ma);
-    } else {
-      rc = cats_vpx__vp9_append_v1604(&ivf, i, a.p, a.n, NULL, 0, NULL);
-      if (rc)goto fail;
-      rc = cats_vpx__vp9_append_v1604(&ivf, i + 1, b.p, b.n, NULL, 0, NULL);
-      if (rc)goto fail;
-      cats_vpx__vp9_lookahead_count_v1604(&st, &a);
-      cats_vpx__vp9_lookahead_count_v1604(&st, &b);
-      if (rec) {
-        memcpy(rec + i * fb, a.rec, fb);
-        memcpy(rec + (i + 1)*fb, b.rec, fb);
-      }
-      cats_vpx__vp9_commit_picture_v1605(slots, &a, ma);
-      cats_vpx__vp9_commit_picture_v1605(slots, &b, mb);
-    }
-    cats_vpx__vp9_picture_free_v1604(&a);
-    cats_vpx__vp9_picture_free_v1604(&b);
-    cats_vpx__vp9_picture_free_v1604(&h);
-    cats_vpx__vp9_picture_free_v1604(&m);
-    i += 2;
-  }
-  cats_vpx__vp9_slots_free_v1602(slots);
-  st.coding.base.bytes = ivf.n;
-  if (webm) {
-    uint8_t *p = NULL;
-    size_t n = 0;
-    rc = cats_vpx__webm_from_ivf(ivf.p, ivf.n, frames, c, fps_num, fps_den, 1, &p, &n, &st.coding.base);
-    ivf.p = NULL;
-    if (rc)goto fail;
-    ivf.p = p;
-    ivf.n = n;
-  }
-  *out = ivf.p;
-  *bytes = ivf.n;
-  if (stats) * stats = st;
-  if (reconstructed) * reconstructed = rec;
-  return 0;
-fail: cats_vpx__vp9_slots_free_v1602(slots);
-  free(rec);
-  free(ivf.p);
-  cats_vpx__vp9_picture_free_v1604(&a);
-  cats_vpx__vp9_picture_free_v1604(&b);
-  cats_vpx__vp9_picture_free_v1604(&h);
-  cats_vpx__vp9_picture_free_v1604(&m);
-  return rc;
-}
-static inline int cats_vpx_encode_vp9_lookahead_refs_budget_v1605(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, unsigned q_min, unsigned q_max, size_t max_bytes, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_budget_stats_v1604 *stats, void **reconstructed)
-{
-  if (!c || !source || !frames || frames > UINT32_MAX || !out || !bytes || !max_bytes || q_min > q_max || q_max > 255 || (delta ? delta_count != frames : delta_count != 0) || frames > SIZE_MAX / sizeof(cats_vpx_vp9_quant_v1503))return -1;
-  size_t fs = cats_vpx_vp9_frame_samples(c->width, c->height, chroma), sb = depth == 8 ? 1 : 2;
-  if (!cats_vpx__vp9_valid_depth(depth) || !fs || frames > SIZE_MAX / fs / sb || samples != fs * frames || !fps_num || !fps_den || !key_interval || !cats_vpx__valid_range(range, 1) || lambda > 65535 || mode > 1 || (webm != 0 && webm != 1) || !cats_vpx__vp9_grid_valid_v1601(c->width, c->height, log2cols, log2rows))return -1;
-  if (webm && (fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000ull * fps_den))return -1;
-  for (size_t i = 0; delta && i < frames; i++)if (!cats_vpx__vp9_delta_valid(delta + i))return -1;
-  cats_vpx_vp9_quant_v1503 *plan = NULL;
-  cats_vpx_config cfg = *c;
-  if (delta) {
-    plan = (cats_vpx_vp9_quant_v1503*)malloc(frames * sizeof(*plan));
-    if (!plan)return -2;
-    for (size_t i = 0; i < frames; i++)plan[i].delta = delta[i];
-  }
-  for (unsigned q = q_min; q <= q_max; q++) {
-    uint8_t *p = NULL;
-    void *rec = NULL;
-    size_t n = 0;
-    cats_vpx_vp9_lookahead_budget_stats_v1604 st;
-    memset(&st, 0, sizeof(st));
-    cfg.quant_index = q;
-    for (size_t i = 0; plan && i < frames; i++)plan[i].q = q;
-    int rc = cats_vpx_encode_vp9_lookahead_refs_v1605(source, samples, frames, &cfg, fps_num, fps_den, key_interval, range, depth, chroma, plan, plan ? frames : 0, lambda, webm, log2cols, log2rows, mode, &p, &n, &st.coding, reconstructed ? &rec : NULL);
-    if (rc) {
-      free(plan);
-      return rc;
-    }
-    if (n <= max_bytes) {
-      free(plan);
-      st.selected_q = q;
-      st.tested_q = q - q_min + 1;
-      st.budget_bytes = max_bytes;
-      *out = p;
-      *bytes = n;
-      if (stats) * stats = st;
-      if (reconstructed) * reconstructed = rec;
-      return 0;
-    }
-    free(p);
-    free(rec);
-  }
-  free(plan);
-  return -4;
-}
+
 /* v1606: bounded multi-picture lookahead with standard multi-unit VP9
  * superframes. Up to six hidden pictures + one displayed picture, using
  * distinct slots 1..7 and retaining the GOP key in slot 0. Each coded unit
@@ -3163,400 +2355,8 @@ static inline int cats_vpx_encode_vp9_lookahead_refs_budget_v1605(const void *so
  */
 #define CATS_VPX_VP9_MAX_LOOKAHEAD_V1606 6u
 #define CATS_VPX_VP9_WINDOW_ANCHOR_V1606 2u
-static inline size_t cats_vpx__vp9_window_index_v1606(uint8_t idx[34], const size_t *sizes, unsigned count)
-{
-  if (!idx || !sizes || count < 2 || count > 8)return 0;
-  uint32_t max = 0;
-  for (unsigned j = 0; j < count; j++) {
-    if (!sizes[j] || sizes[j] > UINT32_MAX)return 0;
-    if (sizes[j] > max)max = (uint32_t)sizes[j];
-  }
-  unsigned mag = 1;
-  while (max > 255) {
-    max >>= 8;
-    mag++;
-  }
-  unsigned mark = 0xc0u | (count - 1) | ((mag - 1) << 3);
-  idx[0] = (uint8_t)mark;
-  for (unsigned j = 0; j < count; j++)cats_vpx__le(idx + 1 + j * mag, sizes[j], mag);
-  idx[1 + count * mag] = (uint8_t)mark;
-  return 2 + count * mag;
-}
-/* The array is in display order; write hidden units in reverse order,
- * then the visible unit. Index sizes are in actual decode order. */
-static inline size_t cats_vpx__vp9_window_packet_v1606(const cats_vpx__vp9_picture_v1604 *pics, unsigned count, uint8_t idx[34], size_t *index_n)
-{
-  if (!count || count > 7)return 0;
-  size_t sizes[8], total = 0, in = 0;
-  for (unsigned j = 0; j < count; j++) {
-    const cats_vpx__vp9_picture_v1604 *p = pics + count - 1 - j;
-    if (!p->p || !p->n || p->n > UINT32_MAX - total)return 0;
-    sizes[j] = p->n;
-    total += p->n;
-  }
-  if (count > 1) {
-    in = cats_vpx__vp9_window_index_v1606(idx, sizes, count);
-    if (!in || in > UINT32_MAX - total)return 0;
-  }
-  *index_n = in;
-  return total + in;
-}
-static inline int cats_vpx__vp9_window_append_v1606(cats_vpx__bool *buf, size_t pts, const cats_vpx__vp9_picture_v1604 *pics, unsigned count, size_t *index_bytes)
-{
-  uint8_t idx[34], fh[12];
-  size_t in = 0, n = cats_vpx__vp9_window_packet_v1606(pics, count, idx, &in);
-  if (!n)return -2;
-  cats_vpx__le(fh, n, 4);
-  cats_vpx__le(fh + 4, pts, 8);
-  cats_vpx__eb_data(buf, fh, 12);
-  for (unsigned j = count; j > 0; j--)cats_vpx__eb_data(buf, pics[j - 1].p, pics[j - 1].n);
-  if (in)cats_vpx__eb_data(buf, idx, in);
-  if (buf->bad)return -2;
-  if (index_bytes) * index_bytes += in;
-  return 0;
-}
-static inline int cats_vpx__vp9_window_pick_lf_v1607(cats_vpx__vp9_picture_v1604 *best, const uint8_t *src, uint8_t *const *slots, size_t fs, size_t fb, const cats_vpx_config *c, const cats_vpx_vp9_quant_v1503 *q, unsigned range, unsigned depth, unsigned chroma, unsigned layout, unsigned refresh, int visible, unsigned future_mask, unsigned lambda, size_t *trials, unsigned *used_future, unsigned lf)
-{
-  *used_future = 0;
-  if (visible) {
-    unsigned j = cats_vpx__vp9_show_match_v1603(src, fb, slots, 255);
-    if (j < 8)return cats_vpx__vp9_picture_lf_v1607(best, src, slots[j], fs, fb, c, q, range, depth, chroma, layout, j, 0, 1, 0, 1, trials, lf);
-  }
-  uint64_t score = UINT64_MAX;
-  for (unsigned j = 0; j < 8; j++) {
-    if (!slots[j])continue;
-    unsigned future = (future_mask >> j) & 1u, k = 0;
-    while (k < j && (slots[k] != slots[j] || ((future_mask >> k) & 1u) != future))k++;
-    if (k < j)continue;
-    cats_vpx__vp9_picture_v1604 t;
-    memset(&t, 0, sizeof(t));
-    int rc = cats_vpx__vp9_picture_lf_v1607(&t, src, slots[j], fs, fb, c, q, range, depth, chroma, layout, j, refresh, visible, future, 0, trials, lf);
-    if (rc || !t.n || t.n > UINT32_MAX) {
-      cats_vpx__vp9_picture_free_v1604(&t);
-      return rc ? rc : -2;
-    }
-    uint64_t s = cats_vpx__vp9_dist_v1602(src, t.rec, fs, depth) + (uint64_t)lambda * t.n;
-    if (!best->p || s < score || (s == score && t.n < best->n)) {
-      cats_vpx__vp9_picture_free_v1604(best);
-      *best = t;
-      score = s;
-      *used_future = future;
-    } else cats_vpx__vp9_picture_free_v1604(&t);
-  }
-  return best->p ? 0 : -2;
-}
-static inline int cats_vpx__vp9_window_pick_v1606(cats_vpx__vp9_picture_v1604 *best, const uint8_t *src, uint8_t *const *slots, size_t fs, size_t fb, const cats_vpx_config *c, const cats_vpx_vp9_quant_v1503 *q, unsigned range, unsigned depth, unsigned chroma, unsigned layout, unsigned refresh, int visible, unsigned future_mask, unsigned lambda, size_t *trials, unsigned *used_future)
-{
-  return cats_vpx__vp9_window_pick_lf_v1607(best, src, slots, fs, fb, c, q, range, depth, chroma, layout, refresh, visible, future_mask, lambda, trials, used_future, 0);
-}
-/* Statistics: pairs counts eligible groups of >=2 pictures; hidden_frames
- * counts hidden coded units; future_refs counts coded units with future
- * reference sign bias (including hidden units). shown_existing includes
- * the scheduled redisplays and any exact matches. No hidden unit crosses
- * a GOP boundary, and every input timestamp has one displayed picture.
- * lookahead=0 disables reordering, 1..6 gives max future pictures/group.
- * mode=0 compares group-local SSE + lambda*payload bytes; mode=1 forces
- * reverse coding, mode=2 forces only the farthest hidden anchor. Neither
- * forced mode requires that a coded picture actually choose a future ref.
- */
-static inline int cats_vpx__vp9_window_lf_v1607(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *quant, size_t quant_count, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, unsigned lookahead, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_stats_v1604 *stats, void **reconstructed, unsigned lf)
-{
-  if (!source || !c || !out || !bytes || !frames || frames > UINT32_MAX || !fps_num || !fps_den || !key_interval || !cats_vpx__valid_range(range, 1) || !cats_vpx__vp9_valid_depth(depth) || c->quant_index > 255 || lambda > 65535 || mode > 2 || lookahead > CATS_VPX_VP9_MAX_LOOKAHEAD_V1606 || (webm != 0 && webm != 1) || !cats_vpx__vp9_grid_valid_v1601(c->width, c->height, log2cols, log2rows) || (quant ? quant_count != frames : quant_count != 0))return -1;
-  if (webm && (fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000ull * fps_den))return -1;
-  size_t fs = cats_vpx_vp9_frame_samples(c->width, c->height, chroma), sb = depth == 8 ? 1 : 2;
-  if (!fs || frames > SIZE_MAX / fs / sb || samples != fs * frames || !cats_vpx__vp9_valid_samples(source, samples, depth))return -1;
-  for (size_t i = 0; quant && i < frames; i++)if (quant[i].q > 255 || !cats_vpx__vp9_delta_valid(&quant[i].delta))return -1;
-  size_t fb = fs * sb;
-  unsigned layout = log2cols | (log2rows << 3);
-  int rc = -2;
-  cats_vpx_vp9_lookahead_stats_v1604 st;
-  memset(&st, 0, sizeof(st));
-  st.coding.base.frames = frames;
-  cats_vpx__bool ivf = {NULL, 0, 0, 0, 0, 0, 0};
-  uint8_t ih[32] = {0},*rec = NULL,*slots[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-  cats_vpx__vp9_picture_v1604 a[7], r[7], s[7];
-  memset(a, 0, sizeof(a));
-  memset(r, 0, sizeof(r));
-  memset(s, 0, sizeof(s));
-  if (reconstructed) {
-    rec = (uint8_t*)malloc(samples * sb);
-    if (!rec)goto fail;
-  }
-  memcpy(ih, "DKIF", 4);
-  cats_vpx__le(ih + 6, 32, 2);
-  memcpy(ih + 8, "VP90", 4);
-  cats_vpx__le(ih + 12, c->width, 2);
-  cats_vpx__le(ih + 14, c->height, 2);
-  cats_vpx__le(ih + 16, fps_num, 4);
-  cats_vpx__le(ih + 20, fps_den, 4);
-  cats_vpx__le(ih + 24, frames, 4);
-  cats_vpx__eb_data(&ivf, ih, 32);
-  if (ivf.bad)goto fail;
-  for (size_t i = 0; i < frames;) {
-    const uint8_t *src = (const uint8_t*)source + i * fb;
-    const cats_vpx_vp9_quant_v1503 *q = quant ? quant + i : NULL;
-    size_t pos = i % key_interval;
-    if (!pos) {
-      rc = cats_vpx__vp9_picture_lf_v1607(a, src, NULL, fs, fb, c, q, range, depth, chroma, layout, 0, 255, 1, 0, 0, &st.trials, lf);
-      if (rc)goto fail;
-      rc = cats_vpx__vp9_append_v1604(&ivf, i, a[0].p, a[0].n, NULL, 0, NULL);
-      if (rc)goto fail;
-      cats_vpx__vp9_lookahead_count_v1604(&st, a);
-      if (rec)memcpy(rec + i * fb, a[0].rec, fb);
-      cats_vpx__vp9_commit_picture_v1605(slots, a, 255);
-      cats_vpx__vp9_picture_free_v1604(a);
-      i++;
-      continue;
-    }
-    size_t remain = frames - i;
-    if (remain > key_interval - pos)remain = key_interval - pos;
-    unsigned n = lookahead + 1;
-    if (n > remain)n = (unsigned)remain;
-    unsigned w[7], used[7] = {0}, anchor_used[7] = {0}, future_mask = 0;
-    uint8_t *view[8];
-    uint64_t ar = 0, ad = 0, rr = 0, rd = 0, sr = 0, sd = 0;
-    for (unsigned j = 0; j < n; j++)w[j] = cats_vpx__vp9_write_slot_v1605(pos + j);
-    if (n > 1)st.pairs++;
-    if (n == 1 || mode == CATS_VPX_VP9_LOOKAHEAD_ADAPT_V1604) {
-      memcpy(view, slots, sizeof(view));
-      for (unsigned j = 0; j < n; j++) {
-        rc = cats_vpx__vp9_window_pick_lf_v1607(a + j, src + j * fb, view, fs, fb, c, q ? q + j : NULL, range, depth, chroma, layout, 1u << w[j], 1, 0, lambda, &st.trials, used + j, lf);
-        if (rc)goto fail;
-        if (!a[j].shown)view[w[j]] = a[j].rec;
-        ar += a[j].n;
-        ad += cats_vpx__vp9_dist_v1602(src + j * fb, a[j].rec, fs, depth);
-      }
-    }
-    unsigned choice = 0;
-    uint64_t best_score = ad + (uint64_t)lambda * ar, best_rate = ar;
-    if (n > 1 && mode != CATS_VPX_VP9_WINDOW_ANCHOR_V1606) {
-      memcpy(view, slots, sizeof(view));
-      for (unsigned j = n; j > 0;) {
-        --j;
-        rc = cats_vpx__vp9_window_pick_lf_v1607(r + j, src + j * fb, view, fs, fb, c, q ? q + j : NULL, range, depth, chroma, layout, 1u << w[j], j == 0, future_mask, lambda, &st.trials, used + j, lf);
-        if (rc)goto fail;
-        if (!r[j].shown) {
-          view[w[j]] = r[j].rec;
-          future_mask |= 1u << w[j];
-        }
-        rd += cats_vpx__vp9_dist_v1602(src + j * fb, r[j].rec, fs, depth);
-      }
-      uint8_t idx[34], show[2];
-      size_t in = 0, packet = cats_vpx__vp9_window_packet_v1606(r, n, idx, &in);
-      if (!packet) {
-        rc = -2;
-        goto fail;
-      }
-      rr = (uint64_t)packet + (n - 1) * cats_vpx__vp9_show_packet_v1603(show, depth, chroma, w[1]);
-      uint64_t j = rd + (uint64_t)lambda * rr;
-      if (mode == CATS_VPX_VP9_LOOKAHEAD_FORCE_V1604 || j < best_score || (j == best_score && rr < best_rate)) {
-        choice = 1;
-        best_score = j;
-        best_rate = rr;
-      }
-    }
-    /* The far-anchor candidate avoids the cost and peak packet size of
-     * hiding every intervening picture. The intervening visible pictures
-     * may use the far future anchor or any retained past reconstruction. */
-    if (n > 1 && (mode == CATS_VPX_VP9_WINDOW_ANCHOR_V1606 || (mode == 0 && n > 2))) {
-      memcpy(view, slots, sizeof(view));
-      unsigned last = n - 1;
-      rc = cats_vpx__vp9_window_pick_lf_v1607(s + last, src + last * fb, view, fs, fb, c, q ? q + last : NULL, range, depth, chroma, layout, 1u << w[last], 0, 0, lambda, &st.trials, anchor_used + last, lf);
-      if (rc)goto fail;
-      view[w[last]] = s[last].rec;
-      future_mask = 1u << w[last];
-      sr = s[last].n;
-      sd = cats_vpx__vp9_dist_v1602(src + last * fb, s[last].rec, fs, depth);
-      for (unsigned j = 0; j < last; j++) {
-        rc = cats_vpx__vp9_window_pick_lf_v1607(s + j, src + j * fb, view, fs, fb, c, q ? q + j : NULL, range, depth, chroma, layout, 1u << w[j], 1, future_mask, lambda, &st.trials, anchor_used + j, lf);
-        if (rc)goto fail;
-        if (!s[j].shown)view[w[j]] = s[j].rec;
-        sr += s[j].n;
-        sd += cats_vpx__vp9_dist_v1602(src + j * fb, s[j].rec, fs, depth);
-      }
-      uint8_t idx[10], show[2];
-      size_t in = cats_vpx__vp9_pair_index_v1604(idx, s[last].n, s[0].n);
-      if (!in || s[last].n > UINT32_MAX - in || s[0].n > UINT32_MAX - in - s[last].n) {
-        rc = -2;
-        goto fail;
-      }
-      sr += in + cats_vpx__vp9_show_packet_v1603(show, depth, chroma, w[last]);
-      uint64_t j = sd + (uint64_t)lambda * sr;
-      if (mode == CATS_VPX_VP9_WINDOW_ANCHOR_V1606 || j < best_score || (j == best_score && sr < best_rate)) {
-        choice = 2;
-      }
-    }
-    if (choice == 1) {
-      rc = cats_vpx__vp9_window_append_v1606(&ivf, i, r, n, &st.superframe_index_bytes);
-      if (rc)goto fail;
-      for (unsigned j = 1; j < n; j++) {
-        uint8_t show[2];
-        size_t sn = cats_vpx__vp9_show_packet_v1603(show, depth, chroma, w[j]);
-        rc = cats_vpx__vp9_append_v1604(&ivf, i + j, show, sn, NULL, 0, NULL);
-        if (rc)goto fail;
-      }
-      st.hidden_frames += n - 1;
-      st.shown_existing += n - 1;
-      for (unsigned j = n; j > 0;) {
-        --j;
-        cats_vpx__vp9_lookahead_count_v1604(&st, r + j);
-        st.future_refs += used[j];
-        if (rec)memcpy(rec + (i + j) * fb, r[j].rec, fb);
-        cats_vpx__vp9_commit_picture_v1605(slots, r + j, 1u << w[j]);
-      }
-    } else if (choice == 2) {
-      unsigned last = n - 1;
-      uint8_t show[2];
-      size_t sn = cats_vpx__vp9_show_packet_v1603(show, depth, chroma, w[last]);
-      rc = cats_vpx__vp9_append_v1604(&ivf, i, s[last].p, s[last].n, s[0].p, s[0].n, &st.superframe_index_bytes);
-      if (rc)goto fail;
-      for (unsigned j = 1; j < last; j++) {
-        rc = cats_vpx__vp9_append_v1604(&ivf, i + j, s[j].p, s[j].n, NULL, 0, NULL);
-        if (rc)goto fail;
-      }
-      rc = cats_vpx__vp9_append_v1604(&ivf, i + last, show, sn, NULL, 0, NULL);
-      if (rc)goto fail;
-      st.hidden_frames++;
-      st.shown_existing++;
-      cats_vpx__vp9_lookahead_count_v1604(&st, s + last);
-      if (rec)memcpy(rec + (i + last) * fb, s[last].rec, fb);
-      cats_vpx__vp9_commit_picture_v1605(slots, s + last, 1u << w[last]);
-      for (unsigned j = 0; j < last; j++) {
-        cats_vpx__vp9_lookahead_count_v1604(&st, s + j);
-        st.future_refs += anchor_used[j];
-        if (rec)memcpy(rec + (i + j) * fb, s[j].rec, fb);
-        cats_vpx__vp9_commit_picture_v1605(slots, s + j, 1u << w[j]);
-      }
-    } else {
-      for (unsigned j = 0; j < n; j++) {
-        rc = cats_vpx__vp9_append_v1604(&ivf, i + j, a[j].p, a[j].n, NULL, 0, NULL);
-        if (rc)goto fail;
-        cats_vpx__vp9_lookahead_count_v1604(&st, a + j);
-        if (rec)memcpy(rec + (i + j) * fb, a[j].rec, fb);
-        cats_vpx__vp9_commit_picture_v1605(slots, a + j, 1u << w[j]);
-      }
-    }
-    for (unsigned j = 0; j < n; j++) {
-      cats_vpx__vp9_picture_free_v1604(a + j);
-      cats_vpx__vp9_picture_free_v1604(r + j);
-      cats_vpx__vp9_picture_free_v1604(s + j);
-    }
-    i += n;
-  }
-  cats_vpx__vp9_slots_free_v1602(slots);
-  st.coding.base.bytes = ivf.n;
-  if (webm) {
-    uint8_t *p = NULL;
-    size_t n = 0;
-    rc = cats_vpx__webm_from_ivf(ivf.p, ivf.n, frames, c, fps_num, fps_den, 1, &p, &n, &st.coding.base);
-    ivf.p = NULL;
-    if (rc)goto fail;
-    ivf.p = p;
-    ivf.n = n;
-  }
-  *out = ivf.p;
-  *bytes = ivf.n;
-  if (stats) * stats = st;
-  if (reconstructed) * reconstructed = rec;
-  return 0;
-fail: cats_vpx__vp9_slots_free_v1602(slots);
-  free(rec);
-  free(ivf.p);
-  for (unsigned j = 0; j < 7; j++) {
-    cats_vpx__vp9_picture_free_v1604(a + j);
-    cats_vpx__vp9_picture_free_v1604(r + j);
-    cats_vpx__vp9_picture_free_v1604(s + j);
-  }
-  return rc;
-}
-static inline int cats_vpx_encode_vp9_window_v1606(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *quant, size_t quant_count, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, unsigned lookahead, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_stats_v1604 *stats, void **reconstructed)
-{
-  return cats_vpx__vp9_window_lf_v1607(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, quant, quant_count, lambda, webm, log2cols, log2rows, mode, lookahead, out, bytes, stats, reconstructed, 0);
-}
-/* Opt-in loop filter: level 0..63, sharpness 0..7; level 0 preserves
- * the v1606 stream. Effective lossless pictures force filter off.
- * Reconstruction and all reference slots contain filtered samples. */
-static inline int cats_vpx_encode_vp9_filter_v1607(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *quant, size_t quant_count, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, unsigned lookahead, unsigned level, unsigned sharpness, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_stats_v1604 *stats, void **reconstructed)
-{
-  if (level > 63 || sharpness > 7)return -1;
-  return cats_vpx__vp9_window_lf_v1607(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, quant, quant_count, lambda, webm, log2cols, log2rows, mode, lookahead, out, bytes, stats, reconstructed, level ? ((level << 4) | (sharpness << 1)) : 0);
-}
-static inline int cats_vpx_encode_vp9_adaptive_filter_v1608(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *quant, size_t quant_count, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, unsigned lookahead, unsigned level, unsigned sharpness, unsigned step, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_stats_v1604 *stats, void **reconstructed)
-{
-  if (level > 63 || sharpness > 7 || !step || step > 63)return -1;
-  return cats_vpx__vp9_window_lf_v1607(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, quant, quant_count, lambda, webm, log2cols, log2rows, mode, lookahead, out, bytes, stats, reconstructed, level ? (CATS_VPX__LF_AUTO_V1608 | (step << 10) | (level << 4) | (sharpness << 1)) : 0);
-}
-/* v1609: joint level and sharpness search; mask bit s enables sharpness s. */
-static inline int cats_vpx_encode_vp9_joint_filter_v1609(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *quant, size_t quant_count, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, unsigned lookahead, unsigned level, unsigned sharpness_mask, unsigned step, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_stats_v1604 *stats, void **reconstructed)
-{
-  if (level > 63 || !sharpness_mask || sharpness_mask > 255 || !step || step > 63)return -1;
-  return cats_vpx__vp9_window_lf_v1607(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, quant, quant_count, lambda, webm, log2cols, log2rows, mode, lookahead, out, bytes, stats, reconstructed, level ? (CATS_VPX__LF_AUTO_V1608 | (step << 10) | (level << 4) | (sharpness_mask << 17)) : 0);
-}
-/* Exact file-cap search, including the complete mux and multi-unit indexes. */
-static inline int cats_vpx__vp9_window_budget_lf_v1607(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, unsigned q_min, unsigned q_max, size_t max_bytes, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, unsigned lookahead, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_budget_stats_v1604 *stats, void **reconstructed, unsigned lf)
-{
-  if (!c || !source || !frames || frames > UINT32_MAX || !out || !bytes || !max_bytes || q_min > q_max || q_max > 255 || (delta ? delta_count != frames : delta_count != 0) || frames > SIZE_MAX / sizeof(cats_vpx_vp9_quant_v1503))return -1;
-  size_t fs = cats_vpx_vp9_frame_samples(c->width, c->height, chroma), sb = depth == 8 ? 1 : 2;
-  if (!cats_vpx__vp9_valid_depth(depth) || !fs || frames > SIZE_MAX / fs / sb || samples != fs * frames || !fps_num || !fps_den || !key_interval || !cats_vpx__valid_range(range, 1) || lambda > 65535 || mode > 2 || lookahead > CATS_VPX_VP9_MAX_LOOKAHEAD_V1606 || (webm != 0 && webm != 1) || !cats_vpx__vp9_grid_valid_v1601(c->width, c->height, log2cols, log2rows))return -1;
-  if (webm && (fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000ull * fps_den))return -1;
-  for (size_t i = 0; delta && i < frames; i++)if (!cats_vpx__vp9_delta_valid(delta + i))return -1;
-  cats_vpx_vp9_quant_v1503 *plan = NULL;
-  cats_vpx_config cfg = *c;
-  if (delta) {
-    plan = (cats_vpx_vp9_quant_v1503*)malloc(frames * sizeof(*plan));
-    if (!plan)return -2;
-    for (size_t i = 0; i < frames; i++)plan[i].delta = delta[i];
-  }
-  for (unsigned q = q_min; q <= q_max; q++) {
-    uint8_t *p = NULL;
-    void *rec = NULL;
-    size_t n = 0;
-    cats_vpx_vp9_lookahead_budget_stats_v1604 st;
-    memset(&st, 0, sizeof(st));
-    cfg.quant_index = q;
-    for (size_t i = 0; plan && i < frames; i++)plan[i].q = q;
-    int rc = cats_vpx__vp9_window_lf_v1607(source, samples, frames, &cfg, fps_num, fps_den, key_interval, range, depth, chroma, plan, plan ? frames : 0, lambda, webm, log2cols, log2rows, mode, lookahead, &p, &n, &st.coding, reconstructed ? &rec : NULL, lf);
-    if (rc) {
-      free(plan);
-      return rc;
-    }
-    if (n <= max_bytes) {
-      free(plan);
-      st.selected_q = q;
-      st.tested_q = q - q_min + 1;
-      st.budget_bytes = max_bytes;
-      *out = p;
-      *bytes = n;
-      if (stats) * stats = st;
-      if (reconstructed) * reconstructed = rec;
-      return 0;
-    }
-    free(p);
-    free(rec);
-  }
-  free(plan);
-  return -4;
-}
-static inline int cats_vpx_encode_vp9_window_budget_v1606(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, unsigned q_min, unsigned q_max, size_t max_bytes, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, unsigned lookahead, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_budget_stats_v1604 *stats, void **reconstructed)
-{
-  return cats_vpx__vp9_window_budget_lf_v1607(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, delta, delta_count, q_min, q_max, max_bytes, lambda, webm, log2cols, log2rows, mode, lookahead, out, bytes, stats, reconstructed, 0);
-}
-static inline int cats_vpx_encode_vp9_filter_budget_v1607(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, unsigned q_min, unsigned q_max, size_t max_bytes, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, unsigned lookahead, unsigned level, unsigned sharpness, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_budget_stats_v1604 *stats, void **reconstructed)
-{
-  if (level > 63 || sharpness > 7)return -1;
-  return cats_vpx__vp9_window_budget_lf_v1607(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, delta, delta_count, q_min, q_max, max_bytes, lambda, webm, log2cols, log2rows, mode, lookahead, out, bytes, stats, reconstructed, level ? ((level << 4) | (sharpness << 1)) : 0);
-}
-static inline int cats_vpx_encode_vp9_adaptive_filter_budget_v1608(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, unsigned q_min, unsigned q_max, size_t max_bytes, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, unsigned lookahead, unsigned level, unsigned sharpness, unsigned step, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_budget_stats_v1604 *stats, void **reconstructed)
-{
-  if (level > 63 || sharpness > 7 || !step || step > 63)return -1;
-  return cats_vpx__vp9_window_budget_lf_v1607(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, delta, delta_count, q_min, q_max, max_bytes, lambda, webm, log2cols, log2rows, mode, lookahead, out, bytes, stats, reconstructed, level ? (CATS_VPX__LF_AUTO_V1608 | (step << 10) | (level << 4) | (sharpness << 1)) : 0);
-}
-/* v1609: joint level and sharpness search; mask bit s enables sharpness s. */
-static inline int cats_vpx_encode_vp9_joint_filter_budget_v1609(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, unsigned q_min, unsigned q_max, size_t max_bytes, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned mode, unsigned lookahead, unsigned level, unsigned sharpness_mask, unsigned step, uint8_t **out, size_t *bytes, cats_vpx_vp9_lookahead_budget_stats_v1604 *stats, void **reconstructed)
-{
-  if (level > 63 || !sharpness_mask || sharpness_mask > 255 || !step || step > 63)return -1;
-  return cats_vpx__vp9_window_budget_lf_v1607(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, delta, delta_count, q_min, q_max, max_bytes, lambda, webm, log2cols, log2rows, mode, lookahead, out, bytes, stats, reconstructed, level ? (CATS_VPX__LF_AUTO_V1608 | (step << 10) | (level << 4) | (sharpness_mask << 17)) : 0);
-}
+
+
 /* v1610: chronological packet/rolling-window rate control. Bounds apply
  * to VP9 payload bytes, not container overhead. No future inputs are used
  * for mode decisions. This is greedy, not an offline feasibility proof. */
@@ -3568,11 +2368,7 @@ typedef struct {
   size_t payload_bytes, allowance_bytes, window_bytes;
   unsigned q, ref_slot; /* 8 = key; 0..7 = reference (including redisplay) */
 } cats_vpx_vp9_peak_trace_v1610;
-typedef struct {
-  cats_vpx_vp9_lookahead_stats_v1604 coding;
-  size_t payload_bytes, max_packet_bytes, max_window_bytes, q_trials;
-  unsigned min_q, max_q;
-} cats_vpx_vp9_peak_stats_v1610;
+
 /* First feasible Q is selected after trying every distinct reference at
  * that Q. Within the cap use the same RD objective as the window encoder.
  * An exact redisplay is optimal and is checked before running motion search.
@@ -3619,130 +2415,7 @@ static inline int cats_vpx__vp9_peak_pick_v1610(cats_vpx__vp9_picture_v1604 *bes
   }
   return best->p ? 0 : -4;
 }
-/* At least one cap must be nonzero; zero disables that cap. A rolling
- * window of W frames limits every trailing W-frame sum, including shorter
- * initial prefixes. Previous W-1 payload sizes are kept in a ring. No reset
- * at keyframes. Optional trace and reconstruction are malloc-owned.
- * Atomic outputs: -1 invalid, -2 allocation/encoding error, -4 impossible
- * with the already committed history and the specified Q interval. */
-static inline int cats_vpx_encode_vp9_peak_v1610(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, const cats_vpx_vp9_peak_config_v1610 *rate, unsigned lambda, int webm, unsigned log2cols, unsigned log2rows, unsigned level, unsigned sharpness_mask, unsigned step, uint8_t **out, size_t *bytes, cats_vpx_vp9_peak_stats_v1610 *stats, void **reconstructed, cats_vpx_vp9_peak_trace_v1610 **trace)
-{
-  if (!source || !c || !rate || !out || !bytes || !frames || frames > UINT32_MAX || !fps_num || !fps_den || !key_interval || !cats_vpx__valid_range(range, 1) || !cats_vpx__vp9_valid_depth(depth) || c->quant_index > 255 || lambda > 65535 || (webm != 0 && webm != 1) || !cats_vpx__vp9_grid_valid_v1601(c->width, c->height, log2cols, log2rows) || (delta ? delta_count != frames : delta_count != 0) || rate->q_min > rate->q_max || rate->q_max > 255 || (!rate->max_packet_bytes && !rate->max_window_bytes) || ((rate->window_frames != 0) != (rate->max_window_bytes != 0)) || level > 63 || !sharpness_mask || sharpness_mask > 255 || !step || step > 63)return -1;
-  if (webm && (fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000ull * fps_den))return -1;
-  size_t fs = cats_vpx_vp9_frame_samples(c->width, c->height, chroma), sb = depth == 8 ? 1 : 2;
-  if (!fs || frames > SIZE_MAX / fs / sb || samples != fs * frames || !cats_vpx__vp9_valid_samples(source, samples, depth) || (trace && frames > SIZE_MAX / sizeof(cats_vpx_vp9_peak_trace_v1610)))return -1;
-  for (size_t i = 0; delta && i < frames; i++)if (!cats_vpx__vp9_delta_valid(delta + i))return -1;
-  size_t fb = fs * sb, window = rate->window_frames, ring_n = window < frames ? window : frames, rolling = 0;
-  if (ring_n > SIZE_MAX / sizeof(size_t))return -1;
-  unsigned layout = log2cols | (log2rows << 3), lf = level ? (CATS_VPX__LF_AUTO_V1608 | (step << 10) | (level << 4) | (sharpness_mask << 17)) : 0;
-  int rc = -2;
-  cats_vpx_vp9_peak_stats_v1610 st;
-  memset(&st, 0, sizeof(st));
-  st.coding.coding.base.frames = frames;
-  st.min_q = 255;
-  cats_vpx__bool ivf = {NULL, 0, 0, 0, 0, 0, 0};
-  uint8_t ih[32] = {0},*rec = NULL,*slots[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-  size_t *ring = NULL;
-  cats_vpx_vp9_peak_trace_v1610 *tr = NULL;
-  cats_vpx__vp9_picture_v1604 best;
-  memset(&best, 0, sizeof(best));
-  if (ring_n) {
-    ring = (size_t*)calloc(ring_n, sizeof(*ring));
-    if (!ring)goto fail;
-  }
-  if (trace) {
-    tr = (cats_vpx_vp9_peak_trace_v1610*)malloc(frames * sizeof(*tr));
-    if (!tr)goto fail;
-  }
-  if (reconstructed) {
-    rec = (uint8_t*)malloc(samples * sb);
-    if (!rec)goto fail;
-  }
-  memcpy(ih, "DKIF", 4);
-  cats_vpx__le(ih + 6, 32, 2);
-  memcpy(ih + 8, "VP90", 4);
-  cats_vpx__le(ih + 12, c->width, 2);
-  cats_vpx__le(ih + 14, c->height, 2);
-  cats_vpx__le(ih + 16, fps_num, 4);
-  cats_vpx__le(ih + 20, fps_den, 4);
-  cats_vpx__le(ih + 24, frames, 4);
-  cats_vpx__eb_data(&ivf, ih, 32);
-  if (ivf.bad)goto fail;
-  for (size_t i = 0; i < frames; i++) {
-    const uint8_t *src = (const uint8_t*)source + i * fb;
-    size_t pos = i % key_interval;
-    unsigned refresh = pos ? 1u << cats_vpx__vp9_write_slot_v1605(pos) : 255, ref_slot = 8;
-    size_t cap = UINT32_MAX;
-    if (rate->max_packet_bytes && rate->max_packet_bytes < cap)cap = rate->max_packet_bytes;
-    if (window) {
-      if (i >= window)rolling -= ring[i % ring_n];
-      size_t left = rate->max_window_bytes - rolling;
-      if (left < cap)cap = left;
-    }
-    if (!cap) {
-      rc = -4;
-      goto fail;
-    }
-    cats_vpx_vp9_quant_v1503 q = {rate->q_min, {0, 0, 0}};
-    if (delta)q.delta = delta[i];
-    for (;;) {
-      st.q_trials++;
-      rc = cats_vpx__vp9_peak_pick_v1610(&best, src, slots, fs, fb, c, &q, range, depth, chroma, layout, refresh, lambda, cap, !pos, &st.coding.trials, &ref_slot, lf);
-      if (!rc)break;
-      cats_vpx__vp9_picture_free_v1604(&best);
-      if (rc != -4 || q.q == rate->q_max)goto fail;
-      q.q++;
-    }
-    rc = cats_vpx__vp9_append_v1604(&ivf, i, best.p, best.n, NULL, 0, NULL);
-    if (rc)goto fail;
-    st.payload_bytes += best.n;
-    if (best.n > st.max_packet_bytes)st.max_packet_bytes = best.n;
-    if (window) {
-      rolling += best.n;
-      ring[i % ring_n] = best.n;
-      if (rolling > st.max_window_bytes)st.max_window_bytes = rolling;
-    }
-    if (q.q < st.min_q)st.min_q = q.q;
-    if (q.q > st.max_q)st.max_q = q.q;
-    if (tr) {
-      tr[i].payload_bytes = best.n;
-      tr[i].allowance_bytes = cap;
-      tr[i].window_bytes = rolling;
-      tr[i].q = q.q;
-      tr[i].ref_slot = ref_slot;
-    }
-    cats_vpx__vp9_lookahead_count_v1604(&st.coding, &best);
-    if (rec)memcpy(rec + i * fb, best.rec, fb);
-    cats_vpx__vp9_commit_picture_v1605(slots, &best, refresh);
-    cats_vpx__vp9_picture_free_v1604(&best);
-  }
-  cats_vpx__vp9_slots_free_v1602(slots);
-  free(ring);
-  ring = NULL;
-  st.coding.coding.base.bytes = ivf.n;
-  if (webm) {
-    uint8_t *p = NULL;
-    size_t n = 0;
-    rc = cats_vpx__webm_from_ivf(ivf.p, ivf.n, frames, c, fps_num, fps_den, 1, &p, &n, &st.coding.coding.base);
-    ivf.p = NULL;
-    if (rc)goto fail;
-    ivf.p = p;
-    ivf.n = n;
-  }
-  *out = ivf.p;
-  *bytes = ivf.n;
-  if (stats) * stats = st;
-  if (reconstructed) * reconstructed = rec;
-  if (trace) * trace = tr;
-  return 0;
-fail: cats_vpx__vp9_picture_free_v1604(&best);
-  cats_vpx__vp9_slots_free_v1602(slots);
-  free(rec);
-  free(tr);
-  free(ring);
-  free(ivf.p);
-  return rc;
-}
+
 /* v1611: incremental native VP9 encoder. Retains reconstructed reference
  * slots and rolling payload history only, never the entire input/output. */
 typedef struct {
@@ -3797,31 +2470,8 @@ static inline void cats_vpx_vp9_stream_destroy_v1611(cats_vpx_vp9_stream_v1611 *
     free(s);
   }
 }
-/* Start a NEW independent stream. Outstanding owned packets remain valid. */
-static inline int cats_vpx_vp9_stream_reset_v1611(cats_vpx_vp9_stream_v1611 *s)
-{
-  if (!s)return -1;
-  cats_vpx__vp9_slots_free_v1602(s->slots);
-  s->rolling = 0;
-  s->gop_pos = 0;
-  memset(&s->stats, 0, sizeof(s->stats));
-  s->stats.min_q = 255;
-  return 0;
-}
-/* Change future Q bounds, e.g. retry an infeasible cap. Preserve history. */
-static inline int cats_vpx_vp9_stream_set_q_v1611(cats_vpx_vp9_stream_v1611 *s, unsigned lo, unsigned hi)
-{
-  if (!s || lo > hi || hi > 255)return -1;
-  s->cfg.rate.q_min = lo;
-  s->cfg.rate.q_max = hi;
-  return 0;
-}
-static inline int cats_vpx_vp9_stream_stats_get_v1611(const cats_vpx_vp9_stream_v1611 *s, cats_vpx_vp9_stream_stats_v1611 *out)
-{
-  if (!s || !out)return -1;
-  *out = s->stats;
-  return 0;
-}
+
+
 /* One displayed raw VP9 packet per successful push. Output and optional
  * tight reconstructed frame are malloc-owned, independent of the context.
  * Input remains alive only for this call; depth>8 uses aligned native-endian
@@ -3940,301 +2590,23 @@ static inline int cats_vpx_vp9_stream_push_v1611(cats_vpx_vp9_stream_v1611 *s, c
 {
   return cats_vpx__vp9_stream_push_v1612(s, source, samples, delta, force_key, 0, 0, out, bytes, reconstructed, trace);
 }
-static inline int cats_vpx_vp9_stream_push_adaptive_v1612(cats_vpx_vp9_stream_v1611 *s, const void *source, size_t samples, const cats_vpx_vp9_deltas_v1503 *delta, int force_key, unsigned min_key_interval, unsigned key_penalty, uint8_t **out, size_t *bytes, void **reconstructed, cats_vpx_vp9_peak_trace_v1610 *trace)
-{
-  return cats_vpx__vp9_stream_push_v1612(s, source, samples, delta, force_key, min_key_interval, key_penalty, out, bytes, reconstructed, trace);
-}
-/* IVF: zero frame count for unknown-length live output. PTS is expressed
- * in fps_den/fps_num units. Caller controls writing and packet lifetime. */
-static inline int cats_vpx_vp9_stream_ivf_header_v1611(const cats_vpx_vp9_stream_v1611 *s, uint32_t frame_count, uint8_t header[32])
-{
-  if (!s || !header)return -1;
-  memset(header, 0, 32);
-  memcpy(header, "DKIF", 4);
-  cats_vpx__le(header + 6, 32, 2);
-  memcpy(header + 8, "VP90", 4);
-  cats_vpx__le(header + 12, s->cfg.picture.width, 2);
-  cats_vpx__le(header + 14, s->cfg.picture.height, 2);
-  cats_vpx__le(header + 16, s->cfg.fps_num, 4);
-  cats_vpx__le(header + 20, s->cfg.fps_den, 4);
-  cats_vpx__le(header + 24, frame_count, 4);
-  return 0;
-}
-static inline int cats_vpx_vp9_stream_ivf_packet_header_v1611(size_t bytes, uint64_t pts, uint8_t header[12])
-{
-  if (!header || !bytes || bytes > UINT32_MAX)return -1;
-  cats_vpx__le(header, bytes, 4);
-  cats_vpx__le(header + 4, pts, 8);
-  return 0;
-}
-/* v1612 live video-only WebM: unknown-size Segment and finite per-frame
- * Clusters. No seek index or Duration. Header/prefix are malloc-owned;
- * write prefix then raw VP9 payload without copying it. CFR frame PTS. */
-static inline int cats_vpx__vp9_webm_valid_v1612(const cats_vpx_vp9_stream_v1611 *s)
-{
-  return s && s->cfg.fps_num && s->cfg.fps_den && s->cfg.fps_num <= 1000000 && s->cfg.fps_den <= 1000000&&(uint64_t)s->cfg.fps_num <= 1000ull * s->cfg.fps_den;
-}
-/* Optional native Hybrid Opus family-0 track (48 kHz, 120/480/960-sample pre-skip). */
-static inline int cats_vpx__vp9_stream_webm_header_scale_v1627(const cats_vpx_vp9_stream_v1611 *s, unsigned audio_channels, unsigned audio_preskip, unsigned scale_ns, uint8_t **out, size_t *bytes)
-{
-  if (!out || !bytes || audio_channels > 2 || (audio_channels && audio_preskip != 120 && audio_preskip != 240 && audio_preskip != 480 && audio_preskip != 960 && audio_preskip != 1920 && audio_preskip != 2880) || !cats_vpx__vp9_webm_valid_v1612(s))return -1;
-  cats_vpx__bool b = {NULL, 0, 0, 0, 0, 0, 0}, tmp = {NULL, 0, 0, 0, 0, 0, 0}, tr = {NULL, 0, 0, 0, 0, 0, 0}, vid = {NULL, 0, 0, 0, 0, 0, 0};
-  cats_vpx__eb_uint(&tmp, 0x4286, 1);
-  cats_vpx__eb_uint(&tmp, 0x42f7, 1);
-  cats_vpx__eb_uint(&tmp, 0x42f2, 4);
-  cats_vpx__eb_uint(&tmp, 0x42f3, 8);
-  cats_vpx__eb_str(&tmp, 0x4282, "webm");
-  cats_vpx__eb_uint(&tmp, 0x4287, 4);
-  cats_vpx__eb_uint(&tmp, 0x4285, 2);
-  cats_vpx__eb_master(&b, 0x1a45dfa3, &tmp);
-  cats_vpx__eb_be(&b, 0x18538067, 4);
-  cats_vpx__eb_be(&b, (UINT64_C(1) << 57) -1, 8);
-  cats_vpx__eb_uint(&tmp, 0x2ad7b1, scale_ns);
-  cats_vpx__eb_str(&tmp, 0x4d80, "cats_vpx");
-  cats_vpx__eb_str(&tmp, 0x5741, "cats_vpx");
-  cats_vpx__eb_master(&b, 0x1549a966, &tmp);
-  cats_vpx__eb_uint(&tr, 0xd7, 1);
-  cats_vpx__eb_uint(&tr, 0x73c5, 1);
-  cats_vpx__eb_uint(&tr, 0x83, 1);
-  cats_vpx__eb_uint(&tr, 0x9c, 0);
-  cats_vpx__eb_str(&tr, 0x86, "V_VP9");
-  cats_vpx__eb_uint(&tr, 0x23e383, ((uint64_t)s->cfg.fps_den * 1000000000 + s->cfg.fps_num / 2) / s->cfg.fps_num);
-  /* CodecPrivate feature TLVs for profile and depth. Do not invent level
-   * or chroma siting (4:4:0 has no WebM feature enum). */
-  uint8_t priv[6] = {1, 1, (uint8_t)((s->cfg.depth > 8 ? 2 : 0) + (s->cfg.chroma != CATS_VPX_420)), 3, 1, (uint8_t)s->cfg.depth};
-  cats_vpx__eb_element(&tr, 0x63a2, priv, sizeof(priv));
-  cats_vpx__eb_uint(&vid, 0xb0, s->cfg.picture.width);
-  cats_vpx__eb_uint(&vid, 0xba, s->cfg.picture.height);
-  cats_vpx__eb_master(&tr, 0xe0, &vid);
-  cats_vpx__eb_master(&tmp, 0xae, &tr);
-  if (audio_channels) {
-    uint8_t head[19] = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, (uint8_t)audio_channels, (uint8_t)audio_preskip, (uint8_t)(audio_preskip >> 8), 128, 187, 0, 0, 0, 0, 0};
-    uint8_t hz[4] = {0x47, 0x3b, 0x80, 0}; /* IEEE binary32 48000 */
-    cats_vpx__eb_uint(&tr, 0xd7, 2);
-    cats_vpx__eb_uint(&tr, 0x73c5, 2);
-    cats_vpx__eb_uint(&tr, 0x83, 2);
-    cats_vpx__eb_uint(&tr, 0x9c, 0);
-    cats_vpx__eb_str(&tr, 0x86, "A_OPUS");
-    cats_vpx__eb_element(&tr, 0x63a2, head, sizeof(head));
-    cats_vpx__eb_uint(&tr, 0x56aa, (uint64_t)audio_preskip * 1000000000u / 48000u);
-    cats_vpx__eb_uint(&tr, 0x56bb, 80000000);
-    cats_vpx__eb_element(&vid, 0xb5, hz, sizeof(hz));
-    cats_vpx__eb_uint(&vid, 0x9f, audio_channels);
-    cats_vpx__eb_master(&tr, 0xe1, &vid);
-    cats_vpx__eb_master(&tmp, 0xae, &tr);
-  }
-  cats_vpx__eb_master(&b, 0x1654ae6b, &tmp);
-  if (b.bad) {
-    free(b.p);
-    return -2;
-  }
-  *out = b.p;
-  *bytes = b.n;
-  return 0;
-}
-static inline int cats_vpx__vp9_stream_webm_header_scale_v1617(const cats_vpx_vp9_stream_v1611 *s, unsigned audio_channels, unsigned audio_preskip, unsigned scale_ns, uint8_t **out, size_t *bytes)
-{
-  if (audio_channels && audio_preskip != 120 && audio_preskip != 240 && audio_preskip != 480 && audio_preskip != 960)return -1;
-  return cats_vpx__vp9_stream_webm_header_scale_v1627(s, audio_channels, audio_preskip, scale_ns, out, bytes);
-}
-/* 1ms WebM clock; use with SILK cluster v1627. */
-static inline int cats_vpx_vp9_stream_webm_silk_header_v1627(const cats_vpx_vp9_stream_v1611 *s, unsigned audio_channels, unsigned audio_preskip, uint8_t **out, size_t *bytes)
-{
-  if (!audio_channels || (audio_preskip != 480 && audio_preskip != 960 && audio_preskip != 1920 && audio_preskip != 2880))return -1;
-  return cats_vpx__vp9_stream_webm_header_scale_v1627(s, audio_channels, audio_preskip, 1000000, out, bytes);
-}
-static inline int cats_vpx__vp9_stream_webm_header_v1613(const cats_vpx_vp9_stream_v1611 *s, unsigned audio_channels, unsigned audio_preskip, uint8_t **out, size_t *bytes)
-{
-  return cats_vpx__vp9_stream_webm_header_scale_v1617(s, audio_channels, audio_preskip, 1000000, out, bytes);
-}
-static inline int cats_vpx_vp9_stream_webm_av_header_v1617(const cats_vpx_vp9_stream_v1611 *s, unsigned audio_channels, unsigned audio_preskip, uint8_t **out, size_t *bytes)
-{
-  if (!audio_channels)return -1;
-  return cats_vpx__vp9_stream_webm_header_scale_v1617(s, audio_channels, audio_preskip, 500000, out, bytes);
-}
-static inline int cats_vpx_vp9_stream_webm_header_v1612(const cats_vpx_vp9_stream_v1611 *s, uint8_t **out, size_t *bytes)
-{
-  return cats_vpx__vp9_stream_webm_header_v1613(s, 0, 0, out, bytes);
-}
-static inline int cats_vpx_vp9_stream_webm_av_header_v1613(const cats_vpx_vp9_stream_v1611 *s, unsigned audio_channels, unsigned audio_preskip, uint8_t **out, size_t *bytes)
-{
-  if (!audio_channels || audio_preskip == 240)return -1;
-  return cats_vpx__vp9_stream_webm_header_v1613(s, audio_channels, audio_preskip, out, bytes);
-}
-static inline int cats_vpx_vp9_stream_webm_av_header_v1616(const cats_vpx_vp9_stream_v1611 *s, unsigned audio_channels, unsigned audio_preskip, uint8_t **out, size_t *bytes)
-{
-  if (!audio_channels)return -1;
-  return cats_vpx__vp9_stream_webm_header_v1613(s, audio_channels, audio_preskip, out, bytes);
-}
+
+
 /* Native Hybrid Opus single-frame payload. start_sample is the untrimmed
  * 48 kHz timestamp, a multiple of 480; discard_samples is positive only
  * on the last packet. Complete small audio Cluster is malloc-owned. */
-/* Shared native WebM audio cluster body. Callers validate Opus framing. */
-static inline int cats_vpx__webm_opus_cluster_scale_v1617(const uint8_t*packet, size_t n, uint64_t start_sample, unsigned discard_samples, unsigned tick_samples, uint8_t**out, size_t*bytes)
-{
-  cats_vpx__bool b = {NULL, 0, 0, 0, 0, 0, 0}, cl = {NULL, 0, 0, 0, 0, 0, 0}, group = {NULL, 0, 0, 0, 0, 0, 0}, block = {NULL, 0, 0, 0, 0, 0, 0};
-  cats_vpx__eb_uint(&cl, 0xe7, start_sample / tick_samples);
-  cats_vpx__byte(&block, 0x82);
-  cats_vpx__eb_be(&block, 0, 2);
-  cats_vpx__byte(&block, discard_samples ? 0 : 0x80);
-  cats_vpx__eb_data(&block, packet, n);
-  if (discard_samples) {
-    uint64_t ns = ((uint64_t)discard_samples * 1000000000u+24000u) / 48000u;
-    cats_vpx__eb_master(&group, 0xa1, &block);
-    cats_vpx__eb_be(&group, 0x75a2, 2);
-    cats_vpx__eb_size(&group, 8);
-    cats_vpx__eb_be(&group, ns, 8);
-    cats_vpx__eb_master(&cl, 0xa0, &group);
-  } else cats_vpx__eb_master(&cl, 0xa3, &block);
-  cats_vpx__eb_master(&b, 0x1f43b675, &cl);
-  if (b.bad) {
-    free(b.p);
-    return -2;
-  }
-  *out = b.p;
-  *bytes = b.n;
-  return 0;
-}
-static inline int cats_vpx__webm_opus_cluster_body_v1615(const uint8_t*packet, size_t n, uint64_t start_sample, unsigned discard_samples, uint8_t**out, size_t*bytes)
-{
-  return cats_vpx__webm_opus_cluster_scale_v1617(packet, n, start_sample, discard_samples, 48, out, bytes);
-}
-static inline int cats_vpx_webm_opus_cluster_v1613(const uint8_t*packet, size_t n, uint64_t start_sample, unsigned discard_samples, uint8_t**out, size_t*bytes)
-{
-  if (!packet || n < 2 || n > 480 || !out || !bytes || (packet[0] & 3) || packet[0] >> 3 < 12||packet[0]>>3 > 15 || start_sample % 480u)return -1;
-  unsigned per = (packet[0] & 8) ? 960u : 480u;
-  if (discard_samples >= per)return -1;
-  return cats_vpx__webm_opus_cluster_body_v1615(packet, n, start_sample, discard_samples, out, bytes);
-}
-/* Family-0 CELT-only, one true 10/20 ms frame, RFC 6716 configurations
- * 18/19,22/23,26/27,30/31. Existing Hybrid API is intentionally unchanged. */
-static inline int cats_vpx_webm_opus_celt_cluster_v1615(const uint8_t*packet, size_t n, uint64_t start_sample, unsigned discard_samples, uint8_t**out, size_t*bytes)
-{
-  if (!packet || n < 3 || n > 1276 || !out || !bytes || (packet[0] & 3) || packet[0] >> 3 < 16||((packet[0]>>3) & 3u) < 2 || start_sample % 480u)return -1;
-  unsigned per = (packet[0] & 8) ? 960u : 480u;
-  if (discard_samples >= per)return -1;
-  return cats_vpx__webm_opus_cluster_body_v1615(packet, n, start_sample, discard_samples, out, bytes);
-}
-/* v1616: true single-frame CELT 5/10/20 ms, on a 5 ms clock. */
-static inline int cats_vpx_webm_opus_celt_cluster_v1616(const uint8_t*packet, size_t n, uint64_t start_sample, unsigned discard_samples, uint8_t**out, size_t*bytes)
-{
-  if (!packet || n < 3 || n > 1276 || !out || !bytes || (packet[0] & 3) || packet[0] >> 3 < 16||((packet[0]>>3) & 3u) == 0 || start_sample % 240u)return -1;
-  unsigned per = 120u << ((packet[0]>>3) & 3u);
-  if (discard_samples >= per)return -1;
-  return cats_vpx__webm_opus_cluster_body_v1615(packet, n, start_sample, discard_samples, out, bytes);
-}
-static inline int cats_vpx__vp9_stream_webm_cluster_scale_v1617(const cats_vpx_vp9_stream_v1611 *s, size_t payload_bytes, uint64_t pts, int key, unsigned ticks_per_second, uint8_t **out, size_t *bytes)
-{
-  if (!out || !bytes || !payload_bytes || payload_bytes > UINT32_MAX || pts >= UINT32_MAX || (key != 0 && key != 1) || !cats_vpx__vp9_webm_valid_v1612(s))return -1;
-  cats_vpx__bool b = {NULL, 0, 0, 0, 0, 0, 0}, tmp = {NULL, 0, 0, 0, 0, 0, 0};
-  uint64_t ts = (pts * ticks_per_second * s->cfg.fps_den + s->cfg.fps_num / 2) / s->cfg.fps_num;
-  cats_vpx__eb_uint(&tmp, 0xe7, ts);
-  cats_vpx__byte(&tmp, 0xa3);
-  cats_vpx__eb_size(&tmp, (uint64_t)payload_bytes + 4);
-  cats_vpx__byte(&tmp, 0x81);
-  cats_vpx__eb_be(&tmp, 0, 2);
-  cats_vpx__byte(&tmp, key ? 0x80 : 0);
-  if (!tmp.bad) {
-    cats_vpx__eb_be(&b, 0x1f43b675, 4);
-    cats_vpx__eb_size(&b, (uint64_t)tmp.n + payload_bytes);
-    cats_vpx__eb_data(&b, tmp.p, tmp.n);
-  } else b.bad = 1;
-  free(tmp.p);
-  if (b.bad) {
-    free(b.p);
-    return -2;
-  }
-  *out = b.p;
-  *bytes = b.n;
-  return 0;
-}
-static inline int cats_vpx_vp9_stream_webm_cluster_prefix_v1612(const cats_vpx_vp9_stream_v1611 *s, size_t payload_bytes, uint64_t pts, int key, uint8_t **out, size_t *bytes)
-{
-  return cats_vpx__vp9_stream_webm_cluster_scale_v1617(s, payload_bytes, pts, key, 1000, out, bytes);
-}
-/* Use these three v1617 helpers together: 500000 ns TimestampScale. */
-static inline int cats_vpx_vp9_stream_webm_cluster_prefix_v1617(const cats_vpx_vp9_stream_v1611 *s, size_t payload_bytes, uint64_t pts, int key, uint8_t **out, size_t *bytes)
-{
-  return cats_vpx__vp9_stream_webm_cluster_scale_v1617(s, payload_bytes, pts, key, 2000, out, bytes);
-}
-static inline int cats_vpx_webm_opus_celt_cluster_v1617(const uint8_t*packet, size_t n, uint64_t start_sample, unsigned discard_samples, uint8_t**out, size_t*bytes)
-{
-  if (!packet || n < 3 || n > 1276 || !out || !bytes || (packet[0] & 3) || packet[0] >> 3 < 16 || start_sample % 120u)return -1;
-  unsigned per = 120u << ((packet[0]>>3) & 3u);
-  if (discard_samples >= per)return -1;
-  return cats_vpx__webm_opus_cluster_scale_v1617(packet, n, start_sample, discard_samples, 24, out, bytes);
-}
-/* v1625: admit TOC-only CELT PLC/DTX frames; legacy helper unchanged.
- * The v1617 timebase (500000 ns) and end padding rules are retained. */
-static inline int cats_vpx_webm_opus_celt_cluster_v1625(const uint8_t*packet, size_t n, uint64_t start_sample, unsigned discard_samples, uint8_t**out, size_t*bytes)
-{
-  if (n != 1)return cats_vpx_webm_opus_celt_cluster_v1617(packet, n, start_sample, discard_samples, out, bytes);
-  if (!packet || !out || !bytes || (packet[0] & 3) || packet[0] >> 3 < 16 || start_sample % 120u || discard_samples >= (120u << ((packet[0] >> 3) & 3u)))return -1;
-  return cats_vpx__webm_opus_cluster_scale_v1617(packet, n, start_sample, discard_samples, 24, out, bytes);
-}
-/* v1626: SILK-only single-frame 10/20ms Opus (including in-band LBRR).
- * Same 1ms timestamp scale as v1613 and whole-packet pre-skip. */
-static inline int cats_vpx_webm_opus_silk_cluster_v1626(const uint8_t*packet, size_t n, uint64_t start_sample, unsigned discard_samples, uint8_t**out, size_t*bytes)
-{
-  if (!packet || n < 3 || n > 1276 || !out || !bytes || (packet[0] & 3) || packet[0] >> 3 >= 12 || ((packet[0] >> 3) & 3u) > 1 || start_sample % 480u)return -1;
-  unsigned per = (packet[0] & 8) ? 960u : 480u;
-  if (discard_samples >= per)return -1;
-  return cats_vpx__webm_opus_cluster_body_v1615(packet, n, start_sample, discard_samples, out, bytes);
-}
-static inline int cats_vpx_webm_opus_silk_cluster_v1627(const uint8_t*packet, size_t n, uint64_t start_sample, unsigned discard_samples, uint8_t**out, size_t*bytes)
-{
-  if (!packet || n < 3 || n > 1276 || !out || !bytes || (packet[0] & 3) || packet[0] >> 3 >= 12 || start_sample % 480u)return -1;
-  unsigned per = 480u << ((packet[0]>>3) & 3u);
-  if (per == 3840u)per = 2880u;
-  if (discard_samples >= per)return -1;
-  return cats_vpx__webm_opus_cluster_body_v1615(packet, n, start_sample, discard_samples, out, bytes);
-}
-static inline int cats_vpx_encode_vp9_quant_v1503(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, const cats_vpx_vp9_quant_v1503 *plan, size_t plan_count, int webm, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *stats, void **reconstructed)
-{
-  if (!plan)return -1;
-  return cats_vpx_encode_vp9_tiles_v1600(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, plan, plan_count, webm, 0, out, bytes, stats, reconstructed);
-}
+
+
 static inline int cats_vpx__vp9_ivf_ip_depth(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *stats)
 {
   return cats_vpx__vp9_ivf_ip_format(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, CATS_VPX_420, out, bytes, stats);
 }
-static inline int cats_vpx_encode_vp9_format_ivf_ip(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *stats)
-{
-  return cats_vpx__vp9_ivf_ip_format(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, out, bytes, stats);
-}
-static inline int cats_vpx_encode_vp9_format_webm_ip(const void *source, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *stats)
-{
-  if (!out || !bytes || !fps_num || !fps_den || fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000 * (uint64_t)fps_den)return -1;
-  uint8_t *ivf = NULL;
-  size_t n = 0;
-  cats_vpx_vp9_ip_stats st;
-  int rc = cats_vpx__vp9_ivf_ip_format(source, samples, frames, c, fps_num, fps_den, key_interval, range, depth, chroma, &ivf, &n, &st);
-  if (rc)return rc;
-  rc = cats_vpx__webm_from_ivf(ivf, n, frames, c, fps_num, fps_den, 1, out, bytes, &st.base);
-  if (!rc && stats) * stats = st;
-  return rc;
-}
+
 static inline int cats_vpx_encode_vp9_ivf_ip(const uint8_t *yuv, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *stats)
 {
   return cats_vpx__vp9_ivf_ip_depth(yuv, samples, frames, c, fps_num, fps_den, key_interval, range, 8, out, bytes, stats);
 }
-static inline int cats_vpx_encode_vp9_highbd_ivf_ip(const uint16_t *yuv, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *stats)
-{
-  if (depth != 10 && depth != 12)return -1;
-  return cats_vpx__vp9_ivf_ip_depth(yuv, samples, frames, c, fps_num, fps_den, key_interval, range, depth, out, bytes, stats);
-}
-static inline int cats_vpx_encode_vp9_highbd_webm_ip(const uint16_t *yuv, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, unsigned depth, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *stats)
-{
-  if (!out || !bytes || !fps_num || !fps_den || fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000 * (uint64_t)fps_den)return -1;
-  uint8_t *ivf = NULL;
-  size_t n = 0;
-  cats_vpx_vp9_ip_stats st;
-  int rc = cats_vpx_encode_vp9_highbd_ivf_ip(yuv, samples, frames, c, fps_num, fps_den, key_interval, range, depth, &ivf, &n, &st);
-  if (rc)return rc;
-  rc = cats_vpx__webm_from_ivf(ivf, n, frames, c, fps_num, fps_den, 1, out, bytes, &st.base);
-  if (!rc && stats) * stats = st;
-  return rc;
-}
+
 static inline int cats_vpx_encode_vp9_webm_ip(const uint8_t *yuv, size_t samples, size_t frames, const cats_vpx_config *c, unsigned fps_num, unsigned fps_den, unsigned key_interval, unsigned range, uint8_t **out, size_t *bytes, cats_vpx_vp9_ip_stats *stats)
 {
   if (!out || !bytes || !fps_num || !fps_den || fps_num > 1000000 || fps_den > 1000000 || (uint64_t)fps_num > 1000 * (uint64_t)fps_den)return -1;
@@ -4575,21 +2947,7 @@ done: free(r);
   free(tok.p);
   return rc;
 }
-/* v1701: internal VP8 references use macroblock-aligned plane strides.
- * Export only visible samples, including ceil-rounded chroma dimensions. */
-static inline void cats_vpx__vp8_copy_visible_v1701(uint8_t *dst, const uint8_t *ref, unsigned w, unsigned h)
-{
-  unsigned sw = (w + 15u) / 16u * 16u, sh = (h + 15u) / 16u * 16u;
-  size_t ps = (size_t)sw * sh;
-  for (unsigned k = 0; k < 3; k++) {
-    unsigned ww = k ? (w + 1u) / 2u : w, hh = k ? (h + 1u) / 2u : h, stride = k ? sw / 2u : sw;
-    const uint8_t *r = ref + (k ? ps + (k - 1u) * ps / 4u : 0);
-    for (unsigned j = 0; j < hh; j++) {
-      memcpy(dst, r + (size_t)j * stride, ww);
-      dst += ww;
-    }
-  }
-}
+
 /* Compare tight source with the visible part of the padded VP8 reference.
  * A uint64_t accumulator covers even 4096x4096 YUV420 at full contrast. */
 static inline uint64_t cats_vpx__vp8_visible_sse_v1701(const uint8_t *src, const uint8_t *ref, unsigned w, unsigned h)
@@ -4607,90 +2965,8 @@ static inline uint64_t cats_vpx__vp8_visible_sse_v1701(const uint8_t *src, const
   }
   return sum;
 }
-/* Optional tight reconstruction buffer is for independent testing; public
- * APIs allocate only the output bitstream. Failure leaves outputs untouched. */
-static inline int cats_vpx__vp8_mc_ivf(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_config *c, unsigned num, unsigned den, unsigned key, unsigned range, uint8_t **out, size_t *bytes, cats_vpx_vp8_mc_stats *stats, uint8_t *recon)
-{
-  if (!src || !c || !out || !bytes || !frames || frames > UINT32_MAX || !num || !den || !key || !cats_vpx__valid_range(range, 0) || c->quant_index > 127)return -1;
-  size_t fs = cats_vpx_frame_samples(c->width, c->height);
-  if (!fs || frames > SIZE_MAX / fs || samples != fs * frames)return -1;
-  size_t len = 32;
-  uint8_t *p = (uint8_t*)calloc(32, 1),*ref = NULL;
-  cats_vpx_vp8_mc_stats st = {{frames, 0, 0, 0, 0, 0}, 0, 0, 0};
-  if (!p)return -2;
-  memcpy(p, "DKIF", 4);
-  cats_vpx__le(p + 6, 32, 2);
-  memcpy(p + 8, "VP80", 4);
-  cats_vpx__le(p + 12, c->width, 2);
-  cats_vpx__le(p + 14, c->height, 2);
-  cats_vpx__le(p + 16, num, 4);
-  cats_vpx__le(p + 20, den, 4);
-  cats_vpx__le(p + 24, frames, 4);
-  for (size_t i = 0; i < frames; i++) {
-    uint8_t *f = NULL,*newref = NULL;
-    size_t n = 0;
-    cats_vpx_vp8_mc_stats s = {{0, 0, 0, 0, 0, 0}, 0, 0, 0};
-    int rc = i % key ? cats_vpx__vp8_inter(src + i * fs, c, ref, range, &newref, &f, &n, &s) : cats_vpx__encode_frame(src + i * fs, fs, c, NULL, NULL, &newref, &f, &n, &s.base);
-    free(ref);
-    ref = newref;
-    if (rc) {
-      free(p);
-      return rc;
-    }
-    if (n > UINT32_MAX || len > SIZE_MAX - 12 || n > SIZE_MAX - 12 - len) {
-      free(f);
-      free(p);
-      free(ref);
-      return -2;
-    }
-    uint8_t *np = (uint8_t*)realloc(p, len + 12 + n);
-    if (!np) {
-      free(f);
-      free(p);
-      free(ref);
-      return -2;
-    }
-    p = np;
-    cats_vpx__le(p + len, n, 4);
-    cats_vpx__le(p + len + 4, i, 8);
-    memcpy(p + len + 12, f, n);
-    len += 12 + n;
-    free(f);
-    st.base.nonzero_coefficients += s.base.nonzero_coefficients;
-    st.base.key_frames += s.base.key_frames;
-    st.base.inter_frames += s.base.inter_frames;
-    st.base.skipped_macroblocks += s.base.skipped_macroblocks;
-    st.motion_blocks += s.motion_blocks;
-    st.residual_blocks += s.residual_blocks;
-    st.zero_motion_blocks += s.zero_motion_blocks;
-    if (recon) {
-      cats_vpx__vp8_copy_visible_v1701(recon, ref, c->width, c->height);
-      recon += fs;
-    }
-  }
-  free(ref);
-  st.base.bytes = len;
-  *out = p;
-  *bytes = len;
-  if (stats) * stats = st;
-  return 0;
-}
-static inline int cats_vpx_encode_vp8_ivf_mc(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_config *c, unsigned num, unsigned den, unsigned key, unsigned range, uint8_t **out, size_t *bytes, cats_vpx_vp8_mc_stats *stats)
-{
-  return cats_vpx__vp8_mc_ivf(src, samples, frames, c, num, den, key, range, out, bytes, stats, NULL);
-}
-static inline int cats_vpx_encode_vp8_webm_mc(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_config *c, unsigned num, unsigned den, unsigned key, unsigned range, uint8_t **out, size_t *bytes, cats_vpx_vp8_mc_stats *stats)
-{
-  if (!out || !bytes || !num || !den || num > 1000000 || den > 1000000 || (uint64_t)num > 1000 * (uint64_t)den)return -1;
-  uint8_t *ivf = NULL;
-  size_t n = 0;
-  cats_vpx_vp8_mc_stats st;
-  int rc = cats_vpx_encode_vp8_ivf_mc(src, samples, frames, c, num, den, key, range, &ivf, &n, &st);
-  if (rc)return rc;
-  rc = cats_vpx__webm_from_ivf(ivf, n, frames, c, num, den, 0, out, bytes, &st.base);
-  if (!rc && stats) * stats = st;
-  return rc;
-}
+
+
 /* v1434: shared VP8/VP9 measured, container-inclusive rate controller.
  * RFC 6386 and VP9 uncompressed/compressed quantizer syntax is emitted by
  * the existing motion-compensated encoders; no new external codec calls.
@@ -4706,15 +2982,7 @@ typedef struct {
   unsigned min_q, max_q;
   uint64_t budget_bytes;
 } cats_vpx_rate_stats;
-/* floor(frames*den*bitrate/(8*num)), saturating only beyond UINT64_MAX.
- * Caller validates the frame and rate bounds before entering the search. */
-static inline uint64_t cats_vpx__rate_budget(const cats_vpx_rate_config *c, size_t frames)
-{
-  uint64_t t = (uint64_t)frames * c->fps_den, d = 8ull * c->fps_num;
-  if (!d || !c->bitrate)return 0;
-  uint64_t a = t / d, b = (t % d) * c->bitrate / d;
-  return a > (UINT64_MAX - b) / c->bitrate ? UINT64_MAX : a * c->bitrate + b;
-}
+
 static inline unsigned cats_vpx__rate_vint(uint64_t n)
 {
   unsigned k = 1;
@@ -4776,476 +3044,8 @@ static inline int cats_vpx__rate_try(const uint8_t *src, size_t fs, const uint8_
   a->wire = cats_vpx__rate_wire(a->n, i, c, webm);
   return 0;
 }
-/* At each measured Q, select the smallest actual packet across permitted
- * reconstructed reference slots; equal packet sizes favor lower SSE. The
- * existing rate search then chooses Q using exact soft/hard byte budgets. */
-static inline int cats_vpx__rate_try_refs_v1602(const uint8_t *src, size_t fs, const uint8_t *ref, const cats_vpx_rate_config *c, unsigned q, size_t i, int vp9, int webm, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, unsigned layout, const cats_vpx_vp9_ref_v1602 *rp, uint8_t *const *slots, size_t *trials, cats_vpx__rate_candidate *best)
-{
-  if (!rp || i % c->key_interval == 0) {
-    (*trials)++;
-    return cats_vpx__rate_try(src, fs, ref, c, q, i, vp9, webm, chroma, delta, layout, 0, rp ? 255u : 1u, best);
-  }
-  unsigned depth = (unsigned)vp9;
-  uint64_t dist = UINT64_MAX;
-  memset(best, 0, sizeof(*best));
-  for (unsigned j = 0; j < 8; j++) {
-    if (rp->slot != 255 && rp->slot != j)continue;
-    if (rp->slot == 255) {
-      unsigned k = 0;
-      while (k < j && slots[k] != slots[j])k++;
-      if (k < j)continue;
-    }
-    cats_vpx__rate_candidate a;
-    (*trials)++;
-    int rc = cats_vpx__rate_try(src, fs, slots[j], c, q, i, vp9, webm, chroma, delta, layout, j, rp->refresh, &a);
-    if (rc) {
-      cats_vpx__rate_clear(best);
-      return rc;
-    }
-    uint64_t d = cats_vpx__vp9_dist_v1602(src, a.ref, fs / (depth > 8 ? 2 : 1), depth);
-    if (!best->packet || a.n < best->n || (a.n == best->n && d < dist)) {
-      cats_vpx__rate_clear(best);
-      *best = a;
-      dist = d;
-    } else cats_vpx__rate_clear(&a);
-  }
-  return best->packet ? 0 : -2;
-}
-/* Prefer the finest measured Q meeting the soft allocation. If that is
- * impossible, prefer the smallest measured packet meeting the hard cap.
- * Quantized motion/entropy sizes need not be monotonic, so the search is
- * bounded and does not promise a globally optimal schedule. */
-static inline int cats_vpx__rate_pick(const uint8_t *src, size_t fs, const uint8_t *ref, const cats_vpx_rate_config *c, size_t i, int vp9, int webm, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, unsigned layout, unsigned floor_q, uint64_t soft, uint64_t hard, const cats_vpx_vp9_ref_v1602 *rp, uint8_t *const *slots, size_t *trials, cats_vpx__rate_candidate *best)
-{
-  unsigned lo = floor_q, hi = c->q_max, q = lo, seen[256] = {0};
-  int first = 1;
-  memset(best, 0, sizeof(*best));
-  for (;;) {
-    cats_vpx__rate_candidate a;
-    int rc = cats_vpx__rate_try_refs_v1602(src, fs, ref, c, q, i, vp9, webm, chroma, delta, layout, rp, slots, trials, &a);
-    if (rc) {
-      cats_vpx__rate_clear(best);
-      return rc;
-    }
-    seen[q] = 1;
-    int fit = a.wire <= hard && (!c->max_payload_bytes || a.n <= c->max_payload_bytes);
-    int good = fit && a.wire <= soft;
-    int best_good = best->packet && best->wire <= soft;
-    if (fit && (!best->packet || (good && (!best_good || q < best->q)) || (!good && !best_good && (a.wire < best->wire||(a.wire==best->wire && q < best->q))))) {
-      cats_vpx__rate_clear(best);
-      *best = a;
-      memset(&a, 0, sizeof(a));
-    }
-    cats_vpx__rate_clear(&a);
-    if (first) {
-      first = 0;
-      if (good || lo == hi)break;
-      lo++;
-      q = hi;
-      continue;
-    }
-    if (good) {
-      if (q == 0)break;
-      hi = q - 1;
-    } else lo = q + 1;
-    if (lo > hi)break;
-    q = lo + (hi - lo) / 2;
-    if (seen[q])break;
-  }
-  /* Upper endpoint may be larger than a nearby lower Q. Sparse fallback
-   * samples are useful when a nominal maximum-Q trial cannot fit at all. */
-  if (!best->packet || best->wire > soft) {
-    for (unsigned j = 1; j < 8; j++) {
-      q = floor_q + (c->q_max - floor_q) * j / 8;
-      if (seen[q])continue;
-      seen[q] = 1;
-      cats_vpx__rate_candidate a;
-      int rc = cats_vpx__rate_try_refs_v1602(src, fs, ref, c, q, i, vp9, webm, chroma, delta, layout, rp, slots, trials, &a);
-      if (rc) {
-        cats_vpx__rate_clear(best);
-        return rc;
-      }
-      int good = a.wire <= soft, best_good = best->packet && best->wire <= soft;
-      if (a.wire <= hard && (!c->max_payload_bytes || a.n <= c->max_payload_bytes)&&(!best->packet||(good&&(!best_good||q<best->q))||(!good&&!best_good&&(a.wire<best->wire || (a.wire == best->wire && q < best->q))))) {
-        cats_vpx__rate_clear(best);
-        *best = a;
-        memset(&a, 0, sizeof(a));
-      }
-      cats_vpx__rate_clear(&a);
-    }
-  }
-  return best->packet ? 0 : -4;
-}
-/* recon and trace are optional internal test-only buffers (one tight
- * reconstructed frame per input frame, and one byte Q per frame). They
- * may be partially written on failure; all public outputs are atomic. */
-static inline int cats_vpx__rate_validate(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, int vp9, unsigned chroma, size_t *frame_bytes)
-{
-  if (!src || !c || !frames || frames > 1000000 || !c->bitrate || c->bitrate > 1000000000u || !c->fps_num || !c->fps_den || c->fps_num > 1000000 || c->fps_den > 1000000 || (uint64_t)c->fps_num > 1000ull * c->fps_den || !c->key_interval || !cats_vpx__valid_range(c->motion_range, vp9) || c->q_min > c->q_max || c->q_max > (vp9 ? 255u : 127u))return -1;
-  size_t fs = cats_vpx_vp9_frame_samples(c->width, c->height, chroma);
-  if (!vp9 && chroma != CATS_VPX_420)return -1;
-  unsigned depth = vp9 == 0 || vp9 == 1 ? 8u : (unsigned)vp9, sb = depth == 8 ? 1 : 2;
-  if (!cats_vpx__vp9_valid_depth(depth) || !fs || frames > SIZE_MAX / fs / sb || samples != fs * frames || !cats_vpx__vp9_valid_samples(src, samples, depth))return -1;
-  *frame_bytes = fs * sb;
-  return 0;
-}
-static inline int cats_vpx__rate_deltas_valid(const cats_vpx_vp9_deltas_v1503 *d, size_t n, size_t frames, int vp9)
-{
-  if (!d)return n == 0;
-  if (!vp9 || (n != 1 && n != frames))return 0;
-  for (size_t i = 0; i < n; i++)if (!cats_vpx__vp9_delta_valid(d + i))return 0;
-  return 1;
-}
-static inline int cats_vpx__rate_encode_refs_v1603(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, int vp9, int webm, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, uint8_t *recon, uint8_t *trace, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, unsigned layout, int use_refs, const cats_vpx_vp9_ref_v1602 *refplan, cats_vpx_vp9_ref_v1602 *reftrace, int show_existing, size_t *shown_existing)
-{
-  size_t fs = 0;
-  if (!out || !bytes || cats_vpx__rate_validate(src, samples, frames, c, vp9, chroma, &fs) || !cats_vpx__rate_deltas_valid(delta, delta_count, frames, vp9) || (!vp9 && layout) || !cats_vpx__vp9_layout_valid_v1601(c->width, c->height, layout))return -1;
-  cats_vpx_config cfg = {c->width, c->height, c->q_min};
-  uint64_t total = cats_vpx__rate_budget(c, frames), header = 32;
-  if (webm) {
-    uint8_t *dummy = (uint8_t*)calloc(32, 1),*head = NULL;
-    size_t n = 0;
-    cats_vpx_stats hs = {0, 0, 0, 0, 0, 0};
-    if (!dummy)return -2;
-    int rc = cats_vpx__webm_from_ivf(dummy, 32, 0, &cfg, c->fps_num, c->fps_den, vp9, &head, &n, &hs);
-    if (rc)return rc;
-    header = n;
-    free(head);
-  }
-  if (total <= header)return -4;
-  size_t trials = 0, passes = 0;
-  unsigned previous_floor = 256;
-  for (unsigned pass = 0; pass <= 4; pass++) {
-    unsigned floor_q = c->q_min + ((c->q_max - c->q_min) * pass + 3) / 4;
-    if (floor_q == previous_floor)continue;
-    previous_floor = floor_q;
-    passes++;
-    cats_vpx_rate_stats st;
-    memset(&st, 0, sizeof(st));
-    st.base.frames = frames;
-    st.min_q = 256;
-    st.budget_bytes = total;
-    cats_vpx__bool ivf = {NULL, 0, 0, 0, 0, 0, 0};
-    uint8_t ih[32] = {0},*ref = NULL,*slots[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-    uint64_t wire = header;
-    int rc = 0;
-    size_t shown = 0;
-    memcpy(ih, "DKIF", 4);
-    cats_vpx__le(ih + 6, 32, 2);
-    memcpy(ih + 8, vp9 ? "VP90" : "VP80", 4);
-    cats_vpx__le(ih + 12, c->width, 2);
-    cats_vpx__le(ih + 14, c->height, 2);
-    cats_vpx__le(ih + 16, c->fps_num, 4);
-    cats_vpx__le(ih + 20, c->fps_den, 4);
-    cats_vpx__le(ih + 24, frames, 4);
-    cats_vpx__eb_data(&ivf, ih, 32);
-    if (ivf.bad)return -2;
-    for (size_t i = 0; i < frames; i++) {
-      uint64_t cap = cats_vpx__rate_budget(c, i + 1);
-      if (i + 1 < frames) {
-        cap = c->burst_bytes > UINT64_MAX - cap ? UINT64_MAX : cap + c->burst_bytes;
-        if (cap > total)cap = total;
-      } else cap = total;
-      if (wire >= cap) {
-        rc = -4;
-        break;
-      }
-      uint64_t hard = cap - wire, left = total - wire;
-      size_t keys = (frames - 1) / c->key_interval + 1 - (i ? (i - 1) / c->key_interval + 1 : 0), weight = i % c->key_interval == 0 ? 3 : 1, weights = frames - i + 2 * keys;
-      uint64_t soft = (left / weights) * weight + (left % weights) * weight / weights;
-      if (soft > hard)soft = hard;
-      size_t pos = i % c->key_interval;
-      cats_vpx_vp9_ref_v1602 rp = {255, (uint8_t)(pos ? 1u | (pos % 4 == 0 ? 2u : 0u) | (pos % 8 == 0 ? 4u : 0u) : 255u)};
-      if (refplan)rp = refplan[i];
-      if (show_existing && use_refs && pos && (!refplan || !rp.refresh)) {
-        unsigned j = cats_vpx__vp9_show_match_v1603(src + i * fs, fs, slots, rp.slot);
-        if (j < 8) {
-          uint8_t packet[2], fh[12];
-          size_t pn = cats_vpx__vp9_show_packet_v1603(packet, (unsigned)vp9, chroma, j);
-          uint64_t nw = cats_vpx__rate_wire(pn, i, c, webm);
-          if (nw > hard || (c->max_payload_bytes && pn > c->max_payload_bytes)) {
-            rc = -4;
-            break;
-          }
-          cats_vpx__le(fh, pn, 4);
-          cats_vpx__le(fh + 4, i, 8);
-          cats_vpx__eb_data(&ivf, fh, 12);
-          cats_vpx__eb_data(&ivf, packet, pn);
-          if (ivf.bad) {
-            rc = -2;
-            break;
-          }
-          wire += nw;
-          st.payload_bytes += pn;
-          if (pn > st.max_payload_bytes)st.max_payload_bytes = pn;
-          st.base.inter_frames++;
-          shown++;
-          /* No Q is signaled. Use the current floor as a reproducible trace value. */
-          if (floor_q < st.min_q)st.min_q = floor_q;
-          if (floor_q > st.max_q)st.max_q = floor_q;
-          if (trace)trace[i] = (uint8_t)floor_q;
-          if (recon)memcpy(recon + i * fs, slots[j], fs);
-          if (reftrace) {
-            reftrace[i].slot = (uint8_t)j;
-            reftrace[i].refresh = 0;
-          }
-          continue;
-        }
-      }
-      cats_vpx__rate_candidate best;
-      rc = cats_vpx__rate_pick(src + i * fs, fs, ref, c, i, vp9, webm, chroma, delta_count > 1 ? delta + i : delta, layout, floor_q, soft, hard, use_refs ? &rp : NULL, slots, &trials, &best);
-      if (rc)break;
-      uint8_t fh[12];
-      cats_vpx__le(fh, best.n, 4);
-      cats_vpx__le(fh + 4, i, 8);
-      cats_vpx__eb_data(&ivf, fh, 12);
-      cats_vpx__eb_data(&ivf, best.packet, best.n);
-      if (ivf.bad) {
-        cats_vpx__rate_clear(&best);
-        rc = -2;
-        break;
-      }
-      wire += best.wire;
-      st.payload_bytes += best.n;
-      if (best.n > st.max_payload_bytes)st.max_payload_bytes = best.n;
-      st.base.key_frames += best.st.base.key_frames;
-      st.base.inter_frames += best.st.base.inter_frames;
-      st.base.skipped_macroblocks += best.st.base.skipped_macroblocks;
-      st.base.nonzero_coefficients += best.st.base.nonzero_coefficients;
-      st.motion_blocks += best.st.motion_blocks;
-      st.residual_blocks += best.st.residual_blocks;
-      st.zero_motion_blocks += best.st.zero_motion_blocks;
-      if (best.q < st.min_q)st.min_q = best.q;
-      if (best.q > st.max_q)st.max_q = best.q;
-      if (trace)trace[i] = (uint8_t)best.q;
-      if (!use_refs) {
-        free(ref);
-      }
-      ref = best.ref;
-      best.ref = NULL;
-      if (recon) {
-        uint8_t *dst = recon + i * fs;
-        if (vp9)memcpy(dst, ref, fs);
-        else {
-          unsigned w = c->width, h = c->height, sw = (w + 15) / 16 * 16, sh = (h + 15) / 16 * 16;
-          size_t ps = (size_t)sw * sh;
-          for (unsigned k = 0; k < 3; k++) {
-            unsigned ww = k ? (w + 1) / 2 : w, hh = k ? (h + 1) / 2 : h, stride = k ? sw / 2 : sw;
-            const uint8_t *r = ref + (k ? ps + (k - 1) * ps / 4 : 0);
-            for (unsigned j = 0; j < hh; j++) {
-              memcpy(dst, r + (size_t)j * stride, ww);
-              dst += ww;
-            }
-          }
-        }
-      }
-      if (use_refs) {
-        if (reftrace) {
-          reftrace[i].slot = (uint8_t)best.slot;
-          reftrace[i].refresh = rp.refresh;
-        }
-        cats_vpx__vp9_slots_commit_v1602(slots, ref, rp.refresh);
-        ref = NULL;
-      }
-      cats_vpx__rate_clear(&best);
-    }
-    free(ref);
-    cats_vpx__vp9_slots_free_v1602(slots);
-    if (rc) {
-      free(ivf.p);
-      if (rc != -4)return rc;
-      continue;
-    }
-    uint8_t *p = ivf.p;
-    size_t n = ivf.n;
-    if (webm) {
-      p = NULL;
-      n = 0;
-      rc = cats_vpx__webm_from_ivf(ivf.p, ivf.n, frames, &cfg, c->fps_num, c->fps_den, vp9, &p, &n, &st.base);
-      if (rc)return rc;
-    }
-    if (n != wire || n > total) {
-      free(p);
-      return -2;
-    }
-    st.base.bytes = n;
-    st.trials = trials;
-    st.passes = passes;
-    *out = p;
-    *bytes = n;
-    if (stats) * stats = st;
-    if (shown_existing) * shown_existing = shown;
-    return 0;
-  }
-  return -4;
-}
-static inline int cats_vpx__rate_encode_refs_v1602(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, int vp9, int webm, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, uint8_t *recon, uint8_t *trace, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, unsigned layout, int use_refs, const cats_vpx_vp9_ref_v1602 *refplan, cats_vpx_vp9_ref_v1602 *reftrace)
-{
-  return cats_vpx__rate_encode_refs_v1603(src, samples, frames, c, vp9, webm, chroma, out, bytes, stats, recon, trace, delta, delta_count, layout, use_refs, refplan, reftrace, 0, NULL);
-}
-static inline int cats_vpx__rate_encode_format_tiles_plan(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, int vp9, int webm, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, uint8_t *recon, uint8_t *trace, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, unsigned layout)
-{
-  return cats_vpx__rate_encode_refs_v1602(src, samples, frames, c, vp9, webm, chroma, out, bytes, stats, recon, trace, delta, delta_count, layout, 0, NULL, NULL);
-}
-static inline int cats_vpx__rate_encode_format_plan(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, int vp9, int webm, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, uint8_t *recon, uint8_t *trace, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count)
-{
-  return cats_vpx__rate_encode_format_tiles_plan(src, samples, frames, c, vp9, webm, chroma, out, bytes, stats, recon, trace, delta, delta_count, 0);
-}
-static inline int cats_vpx__rate_encode_format_q(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, int vp9, int webm, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, uint8_t *recon, uint8_t *trace, const cats_vpx_vp9_deltas_v1503 *delta)
-{
-  return cats_vpx__rate_encode_format_plan(src, samples, frames, c, vp9, webm, chroma, out, bytes, stats, recon, trace, delta, delta ? 1 : 0);
-}
-static inline int cats_vpx__rate_encode_format(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, int vp9, int webm, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, uint8_t *recon, uint8_t *trace)
-{
-  return cats_vpx__rate_encode_format_q(src, samples, frames, c, vp9, webm, chroma, out, bytes, stats, recon, trace, NULL);
-}
-/* Rate control uses the actual syntax, quantization and reconstructed
- * reference for each measured Q trial. Same deltas throughout the clip. */
-static inline int cats_vpx_encode_vp9_rate_quant_v1503(const void *source, size_t samples, size_t frames, const cats_vpx_rate_config *c, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, int webm, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats)
-{
-  if (!cats_vpx__vp9_valid_depth(depth) || (webm != 0 && webm != 1))return -1;
-  return cats_vpx__rate_encode_format_q((const uint8_t*)source, samples, frames, c, (int)depth, webm, chroma, out, bytes, stats, NULL, NULL, delta);
-}
-/* Measured rate with zero, one, or one delta record per frame. Optional
- * reconstruction and Q trace are separately malloc-owned and published only
- * on success, like the bitstream. No partial results on exhausted budget. */
-static inline int cats_vpx__encode_vp9_layout_rate_v1601(const void *source, size_t samples, size_t frames, const cats_vpx_rate_config *c, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, int webm, unsigned layout, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, void **reconstructed, uint8_t **q_trace)
-{
-  size_t fs = 0;
-  if (!out || !bytes || !cats_vpx__vp9_valid_depth(depth) || (webm != 0 && webm != 1) || cats_vpx__rate_validate((const uint8_t *)source, samples, frames, c, (int)depth, chroma, &fs) || !cats_vpx__rate_deltas_valid(delta, delta_count, frames, 1) || !cats_vpx__vp9_layout_valid_v1601(c->width, c->height, layout))return -1;
-  if (cats_vpx__rate_budget(c, frames) <= 32)return -4;
-  uint8_t *rec = NULL,*trace = NULL,*p = NULL;
-  size_t n = 0;
-  cats_vpx_rate_stats st;
-  if (reconstructed) {
-    rec = (uint8_t*)malloc(fs * frames);
-    if (!rec)return -2;
-  }
-  if (q_trace) {
-    trace = (uint8_t*)malloc(frames);
-    if (!trace) {
-      free(rec);
-      return -2;
-    }
-  }
-  int rc = cats_vpx__rate_encode_format_tiles_plan((const uint8_t*)source, samples, frames, c, (int)depth, webm, chroma, &p, &n, &st, rec, trace, delta, delta_count, layout);
-  if (rc) {
-    free(rec);
-    free(trace);
-    free(p);
-    return rc;
-  }
-  *out = p;
-  *bytes = n;
-  if (stats) * stats = st;
-  if (reconstructed) * reconstructed = rec;
-  if (q_trace) * q_trace = trace;
-  return 0;
-}
-static inline int cats_vpx_encode_vp9_grid_rate_v1601(const void *source, size_t samples, size_t frames, const cats_vpx_rate_config *c, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, int webm, unsigned log2cols, unsigned log2rows, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, void **reconstructed, uint8_t **q_trace)
-{
-  if (!c || !cats_vpx__vp9_grid_valid_v1601(c->width, c->height, log2cols, log2rows))return -1;
-  return cats_vpx__encode_vp9_layout_rate_v1601(source, samples, frames, c, depth, chroma, delta, delta_count, webm, log2cols | (log2rows << 3), out, bytes, stats, reconstructed, q_trace);
-}
-/* Rate-controlled reference-slot encoding. Actual Q and reference trace
- * are optional owned outputs. All public outputs remain atomic on failure.
- * Unlike fixed-Q RDO, each trial Q minimizes packet bytes first. */
-static inline int cats_vpx__encode_vp9_refs_rate_v1603(const void *source, size_t samples, size_t frames, const cats_vpx_rate_config *c, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, const cats_vpx_vp9_ref_v1602 *plan, size_t plan_count, int webm, unsigned log2cols, unsigned log2rows, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, void **reconstructed, uint8_t **q_trace, cats_vpx_vp9_ref_v1602 **ref_trace, int show_existing, size_t *shown_existing)
-{
-  size_t fs = 0;
-  if (!out || !bytes || !cats_vpx__vp9_valid_depth(depth) || (webm != 0 && webm != 1) || cats_vpx__rate_validate((const uint8_t *)source, samples, frames, c, (int)depth, chroma, &fs) || !cats_vpx__rate_deltas_valid(delta, delta_count, frames, 1) || !cats_vpx__vp9_grid_valid_v1601(c->width, c->height, log2cols, log2rows) || (plan ? plan_count != frames : plan_count != 0))return -1;
-  for (size_t i = 0; plan && i < frames; i++)if (i % c->key_interval ? (plan[i].slot > 7 && plan[i].slot != 255) : (plan[i].slot != 255 || plan[i].refresh != 255))return -1;
-  if (cats_vpx__rate_budget(c, frames) <= 32)return -4;
-  uint8_t *rec = NULL,*qt = NULL,*p = NULL;
-  cats_vpx_vp9_ref_v1602 *rt = NULL;
-  size_t n = 0;
-  cats_vpx_rate_stats st;
-  int rc = -2;
-  if (reconstructed) {
-    rec = (uint8_t*)malloc(fs * frames);
-    if (!rec)goto fail;
-  }
-  if (q_trace) {
-    qt = (uint8_t*)malloc(frames);
-    if (!qt)goto fail;
-  }
-  if (ref_trace) {
-    rt = (cats_vpx_vp9_ref_v1602*)malloc(frames * sizeof(*rt));
-    if (!rt)goto fail;
-  }
-  rc = cats_vpx__rate_encode_refs_v1603((const uint8_t*)source, samples, frames, c, (int)depth, webm, chroma, &p, &n, &st, rec, qt, delta, delta_count, log2cols | (log2rows << 3), 1, plan, rt, show_existing, shown_existing);
-  if (rc)goto fail;
-  *out = p;
-  *bytes = n;
-  if (stats) * stats = st;
-  if (reconstructed) * reconstructed = rec;
-  if (q_trace) * q_trace = qt;
-  if (ref_trace) * ref_trace = rt;
-  return 0;
-fail: free(rec);
-  free(qt);
-  free(rt);
-  free(p);
-  return rc;
-}
-static inline int cats_vpx_encode_vp9_refs_rate_v1602(const void *source, size_t samples, size_t frames, const cats_vpx_rate_config *c, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, const cats_vpx_vp9_ref_v1602 *plan, size_t plan_count, int webm, unsigned log2cols, unsigned log2rows, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, void **reconstructed, uint8_t **q_trace, cats_vpx_vp9_ref_v1602 **ref_trace)
-{
-  return cats_vpx__encode_vp9_refs_rate_v1603(source, samples, frames, c, depth, chroma, delta, delta_count, plan, plan_count, webm, log2cols, log2rows, out, bytes, stats, reconstructed, q_trace, ref_trace, 0, NULL);
-}
-static inline int cats_vpx_encode_vp9_show_rate_v1603(const void *source, size_t samples, size_t frames, const cats_vpx_rate_config *c, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, const cats_vpx_vp9_ref_v1602 *plan, size_t plan_count, int webm, unsigned log2cols, unsigned log2rows, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, void **reconstructed, uint8_t **q_trace, cats_vpx_vp9_ref_v1602 **ref_trace, size_t *shown_existing)
-{
-  return cats_vpx__encode_vp9_refs_rate_v1603(source, samples, frames, c, depth, chroma, delta, delta_count, plan, plan_count, webm, log2cols, log2rows, out, bytes, stats, reconstructed, q_trace, ref_trace, 1, shown_existing);
-}
-static inline int cats_vpx_encode_vp9_tiles_rate_v1600(const void *source, size_t samples, size_t frames, const cats_vpx_rate_config *c, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, int webm, unsigned log2cols, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, void **reconstructed, uint8_t **q_trace)
-{
-  return cats_vpx_encode_vp9_grid_rate_v1601(source, samples, frames, c, depth, chroma, delta, delta_count, webm, log2cols, 0, out, bytes, stats, reconstructed, q_trace);
-}
-static inline int cats_vpx_encode_vp9_rate_plan_v1503(const void *source, size_t samples, size_t frames, const cats_vpx_rate_config *c, unsigned depth, unsigned chroma, const cats_vpx_vp9_deltas_v1503 *delta, size_t delta_count, int webm, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, void **reconstructed, uint8_t **q_trace)
-{
-  return cats_vpx_encode_vp9_tiles_rate_v1600(source, samples, frames, c, depth, chroma, delta, delta_count, webm, 0, out, bytes, stats, reconstructed, q_trace);
-}
-static inline int cats_vpx__rate_encode(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, int vp9, int webm, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats, uint8_t *recon, uint8_t *trace)
-{
-  return cats_vpx__rate_encode_format(src, samples, frames, c, vp9, webm, CATS_VPX_420, out, bytes, stats, recon, trace);
-}
-static inline int cats_vpx_encode_vp9_format_rate_ivf(const void *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, unsigned depth, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats)
-{
-  if (!cats_vpx__vp9_valid_depth(depth))return -1;
-  return cats_vpx__rate_encode_format((const uint8_t*)src, samples, frames, c, (int)depth, 0, chroma, out, bytes, stats, NULL, NULL);
-}
-static inline int cats_vpx_encode_vp9_format_rate_webm(const void *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, unsigned depth, unsigned chroma, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats)
-{
-  if (!cats_vpx__vp9_valid_depth(depth))return -1;
-  return cats_vpx__rate_encode_format((const uint8_t*)src, samples, frames, c, (int)depth, 1, chroma, out, bytes, stats, NULL, NULL);
-}
-static inline int cats_vpx_encode_vp8_rate_ivf(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats)
-{
-  return cats_vpx__rate_encode(src, samples, frames, c, 0, 0, out, bytes, stats, NULL, NULL);
-}
-static inline int cats_vpx_encode_vp8_rate_webm(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats)
-{
-  return cats_vpx__rate_encode(src, samples, frames, c, 0, 1, out, bytes, stats, NULL, NULL);
-}
-static inline int cats_vpx_encode_vp9_rate_ivf(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats)
-{
-  return cats_vpx__rate_encode(src, samples, frames, c, 1, 0, out, bytes, stats, NULL, NULL);
-}
-static inline int cats_vpx_encode_vp9_rate_webm(const uint8_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats)
-{
-  return cats_vpx__rate_encode(src, samples, frames, c, 1, 1, out, bytes, stats, NULL, NULL);
-}
-/* Profile 2 APIs: native-endian uint16_t, values 0..1023/4095, sample count (not bytes).
- * Rate caps include container overhead, just as in the 8-bit API. */
-static inline int cats_vpx_encode_vp9_highbd_rate_ivf(const uint16_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, unsigned depth, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats)
-{
-  if (depth != 10 && depth != 12)return -1;
-  return cats_vpx__rate_encode((const uint8_t*)src, samples, frames, c, (int)depth, 0, out, bytes, stats, NULL, NULL);
-}
-static inline int cats_vpx_encode_vp9_highbd_rate_webm(const uint16_t *src, size_t samples, size_t frames, const cats_vpx_rate_config *c, unsigned depth, uint8_t **out, size_t *bytes, cats_vpx_rate_stats *stats)
-{
-  if (depth != 10 && depth != 12)return -1;
-  return cats_vpx__rate_encode((const uint8_t*)src, samples, frames, c, (int)depth, 1, out, bytes, stats, NULL, NULL);
-}
+
+
 /* v1646: genuine one-frame VP8 encoder, retaining the reconstructed LAST
  * picture rather than re-encoding independent chunks. IVF/WebM output.
  * Token bucket charges per-frame wire bytes excluding the global header.
@@ -5442,697 +3242,6 @@ static inline int cats_vpx_vp8_stream_push_v1646(cats_vpx_vp8_stream_v1646 *s, c
   return 0;
 }
 
-/* v1700: shared VP8/VP9 streaming measured-size soft ABR. The native
- * picture encoder runs on committed references without mutating them.
- * Only the selected candidate is committed, after mux/allocation succeed. */
-typedef struct cats_vpx_abr_control_v1700 {
-  unsigned q_min, q_max, target_bps, balance_limit_bytes;
-  size_t max_payload_bytes, max_wire_bytes;
-} cats_vpx_abr_control_v1700;
-typedef struct cats_vpx_abr_config_v1700 {
-  unsigned codec, width, height, depth, chroma, fps_num, fps_den, key_interval, range, webm;
-  unsigned lambda, log2cols, log2rows, level, sharpness_mask, step, min_key_interval, key_penalty;
-  unsigned window_frames;
-  size_t max_window_bytes;
-  cats_vpx_abr_control_v1700 control;
-} cats_vpx_abr_config_v1700;
-/* v1786: same-state motion/interpolation portfolio for measured VPx ABR.
- * Mask bits: integer, quarter, bilinear eighth, regular eighth, smooth
- * eighth, sharp eighth, switchable eighth. VP8 accepts the first two. */
-typedef struct cats_vpx_motion_report_v1786 {
-  unsigned trials, feasible_mask, selected_range, baseline_valid;
-  size_t baseline_bytes;
-  uint64_t baseline_sse, sse;
-} cats_vpx_motion_report_v1786;
-typedef struct cats_vpx_abr_stream_v1700 {
-  cats_vpx_abr_config_v1700 cfg;
-  cats_vpx_vp9_stream_v1611 *vp9;
-  uint8_t *ref8;
-  size_t *ring, rolling, frame_samples, frame_bytes;
-  uint64_t frames, bytes, payload, grants, phase;
-  int64_t balance;
-  unsigned pos, last_q, active;
-  /* v1726 opt-in measured refinement; zero preserves legacy decisions. */
-  unsigned refine_trials, refine_budget, refine_deltas;
-  /* v1762: source history, three 16x16 sample grids; no heap allocation. */
-  unsigned scene_threshold, scene_min_interval, scene_fallback, scene_history;
-  uint16_t scene_previous[3 * 256];
-  unsigned motion_mask, motion_radius, motion_policy, motion_lambda;
-} cats_vpx_abr_stream_v1700;
-typedef struct cats_vpx_abr_packet_v1700 {
-  size_t bytes, wire_bytes, payload_bytes, window_bytes;
-  uint64_t frame_index, total_bytes, total_payload, total_grants, grant_bytes, budget_bytes;
-  int64_t balance_bytes;
-  unsigned q, key, shown_existing, ref_slot, trials, over_budget;
-  size_t refine_baseline_bytes, refine_cap;
-  uint64_t refine_baseline_sse, refine_sse;
-  unsigned refine_trials, refine_accepted, refine_baseline_q;
-  cats_vpx_vp9_deltas_v1503 selected_delta;
-  unsigned scene_score[3], scene_compared, scene_requested, scene_retried, scene_deferred;
-  cats_vpx_motion_report_v1786 motion;
-} cats_vpx_abr_packet_v1700;
-static inline int cats_vpx__abr_control_v1700(unsigned codec, const cats_vpx_abr_control_v1700 *c)
-{
-  return c && c->target_bps && c->target_bps <= 1000000000u && c->q_min <= c->q_max && c->q_max <= (codec == 8 ? 127u : 255u);
-}
-static inline int64_t cats_vpx__abr_clip_v1700(int64_t balance, const cats_vpx_abr_control_v1700 *c)
-{
-  int64_t limit = c->balance_limit_bytes ? c->balance_limit_bytes : c->target_bps / 8u;
-  if (!limit)limit = 1;
-  return balance > limit ? limit : balance < -limit ? -limit : balance;
-}
-static inline int cats_vpx_abr_init_v1700(cats_vpx_abr_stream_v1700 *s, const cats_vpx_abr_config_v1700 *c)
-{
-  cats_vpx_abr_stream_v1700 t;
-  memset(&t, 0, sizeof(t));
-  if (!s || !c || (c->codec != 8 && c->codec != 9) || !c->fps_num || !c->fps_den || c->fps_num > 1000000u || c->fps_den > 1000000u || !c->key_interval || c->webm > 1u || (c->webm && (uint64_t)c->fps_num > 1000ull * c->fps_den) || !cats_vpx__abr_control_v1700(c->codec, &c->control) || !cats_vpx__valid_range(c->range, c->codec == 9) || ((c->window_frames != 0) != (c->max_window_bytes != 0)) || c->window_frames > 1000000u || c->min_key_interval > c->key_interval)return -1;
-  if (c->codec == 8) {
-    if (c->depth != 8 || c->chroma != CATS_VPX_420 || c->log2cols || c->log2rows || c->level || (c->min_key_interval && c->lambda > 65535u) || (!c->min_key_interval && c->key_penalty))return -1;
-    t.frame_samples = cats_vpx_frame_samples(c->width, c->height);
-  } else {
-    cats_vpx_vp9_stream_config_v1611 v;
-    memset(&v, 0, sizeof(v));
-    v.picture.width = c->width;
-    v.picture.height = c->height;
-    v.picture.quant_index = c->control.q_min;
-    v.fps_num = c->fps_num;
-    v.fps_den = c->fps_den;
-    v.key_interval = c->key_interval;
-    v.range = c->range;
-    v.depth = c->depth;
-    v.chroma = c->chroma;
-    v.lambda = c->lambda;
-    v.log2cols = c->log2cols;
-    v.log2rows = c->log2rows;
-    v.level = c->level;
-    v.sharpness_mask = c->sharpness_mask;
-    v.step = c->step;
-    v.rate.q_min = c->control.q_min;
-    v.rate.q_max = c->control.q_max;
-    int rc = cats_vpx_vp9_stream_create_v1611(&v, &t.vp9);
-    if (rc)return rc;
-    t.frame_samples = t.vp9->fs;
-  }
-  if (!t.frame_samples) {
-    cats_vpx_vp9_stream_destroy_v1611(t.vp9);
-    return -1;
-  }
-  t.frame_bytes = t.frame_samples * (c->depth == 8 ? 1u : 2u);
-  if (c->window_frames) {
-    t.ring = (size_t*)calloc(c->window_frames, sizeof(size_t));
-    if (!t.ring) {
-      cats_vpx_vp9_stream_destroy_v1611(t.vp9);
-      return -2;
-    }
-  }
-  t.cfg = *c;
-  t.last_q = c->control.q_min;
-  t.active = 1;
-  *s = t;
-  return 0;
-}
-static inline void cats_vpx_abr_destroy_v1700(cats_vpx_abr_stream_v1700 *s)
-{
-  if (s) {
-    cats_vpx_vp9_stream_destroy_v1611(s->vp9);
-    free(s->ref8);
-    free(s->ring);
-    memset(s, 0, sizeof(*s));
-  }
-}
-static inline int cats_vpx_abr_set_control_v1700(cats_vpx_abr_stream_v1700 *s, const cats_vpx_abr_control_v1700 *c)
-{
-  if (!s || !s->active || !cats_vpx__abr_control_v1700(s->cfg.codec, c))return -1;
-  s->balance = cats_vpx__abr_clip_v1700(s->balance, c);
-  s->cfg.control = *c;
-  return 0;
-}
-/* Configure measured local quantizer search. Explicit caller deltas are
- * respected unchanged. Automatic deltas are VP9-only and never modify a
- * lossless Q=0 candidate. (0,0,0) restores the legacy ABR selection. */
-static inline int cats_vpx_abr_set_refinement_v1726(cats_vpx_abr_stream_v1700 *s, unsigned trials, unsigned use_budget, unsigned auto_deltas)
-{
-  if (!s || !s->active || trials > 32u || use_budget > 1u || auto_deltas > 1u || (!trials && (use_budget || auto_deltas)) || (auto_deltas && !s->vp9))return -1;
-  s->refine_trials = trials;
-  s->refine_budget = use_budget;
-  s->refine_deltas = auto_deltas;
-  return 0;
-}
-static inline int cats_vpx_abr_set_motion_v1786(cats_vpx_abr_stream_v1700 *s, unsigned mask, unsigned radius, unsigned policy, unsigned lambda)
-{
-  if (!s || !s->active || mask > (s->vp9 ? 127u : 3u) || policy > 2u || lambda > 1000000u || (!mask && (radius || policy || lambda)) || (mask && (!radius || radius > 16u || !policy || (policy == 1u && lambda))))return -1;
-  s->motion_mask = mask;
-  s->motion_radius = radius;
-  s->motion_policy = policy;
-  s->motion_lambda = lambda;
-  return 0;
-}
-typedef struct cats_vpx__abr_candidate_v1700 {
-  uint8_t *packet,*rec;
-  size_t n;
-  uint64_t wire;
-  unsigned q, pos, refresh, shown, slot;
-  cats_vpx_motion_report_v1786 motion;
-} cats_vpx__abr_candidate_v1700;
-static inline void cats_vpx__abr_clear_v1700(cats_vpx__abr_candidate_v1700 *a)
-{
-  free(a->packet);
-  free(a->rec);
-  memset(a, 0, sizeof(*a));
-}
-static inline uint64_t cats_vpx__abr_wire_v1700(const cats_vpx_abr_stream_v1700 *s, size_t n)
-{
-  cats_vpx_rate_config r;
-  memset(&r, 0, sizeof(r));
-  r.fps_num = s->cfg.fps_num;
-  r.fps_den = s->cfg.fps_den;
-  return cats_vpx__rate_wire(n, (size_t)s->frames, &r, (int)s->cfg.webm);
-}
-/* Native payload cap incorporates the rolling window. Wire caps are
- * monotone in payload length, so fold them into that cap BEFORE reference
- * selection, not after a lower-distortion but oversized candidate wins. */
-static inline size_t cats_vpx__abr_cap_v1700(const cats_vpx_abr_stream_v1700 *s, size_t rolling)
-{
-  size_t cap = UINT32_MAX;
-  const cats_vpx_abr_config_v1700 *c = &s->cfg;
-  if (c->control.max_payload_bytes && c->control.max_payload_bytes < cap)cap = c->control.max_payload_bytes;
-  if (c->window_frames && c->max_window_bytes - rolling < cap)cap = c->max_window_bytes - rolling;
-  if (c->control.max_wire_bytes) {
-    size_t lo = 0, hi = cap;
-    while (lo < hi) {
-      size_t mid = lo + (hi - lo) / 2 + (hi - lo) % 2;
-      if (cats_vpx__abr_wire_v1700(s, mid) <= c->control.max_wire_bytes)lo = mid;
-      else hi = mid - 1;
-    }
-    cap = lo;
-  }
-  return cap;
-}
-static inline int cats_vpx__abr_try_range_v1786(const cats_vpx_abr_stream_v1700 *s, const void *source, unsigned pos, unsigned q, const cats_vpx_vp9_deltas_v1503 *delta, size_t cap, unsigned range, cats_vpx__abr_candidate_v1700 *a)
-{
-  const cats_vpx_abr_config_v1700 *c = &s->cfg;
-  memset(a, 0, sizeof(*a));
-  a->q = q;
-  a->pos = pos;
-  a->slot = 8;
-  if (c->codec == 8) {
-    cats_vpx_rate_config r;
-    memset(&r, 0, sizeof(r));
-    r.width = c->width;
-    r.height = c->height;
-    r.fps_num = c->fps_num;
-    r.fps_den = c->fps_den;
-    r.key_interval = c->key_interval;
-    r.motion_range = range;
-    cats_vpx__rate_candidate v;
-    int rc = cats_vpx__rate_try((const uint8_t*)source, s->frame_samples, s->ref8, &r, q, pos, 0, 0, CATS_VPX_420, NULL, 0, 0, 1, &v);
-    if (rc)return rc;
-    /* v1701: opt-in real intra/inter competition at each measured Q.
-     * Both candidates are encoded from the same committed state. A hard-valid
-     * key may rescue an oversized inter; otherwise use visible SSE + byte cost.
-     * Ties keep inter. Only the finally selected ABR candidate refreshes LAST. */
-    if (pos && c->min_key_interval && pos >= c->min_key_interval) {
-      cats_vpx__rate_candidate intra;
-      rc = cats_vpx__rate_try((const uint8_t*)source, s->frame_samples, NULL, &r, q, 0, 0, 0, CATS_VPX_420, NULL, 0, 0, 1, &intra);
-      if (rc) {
-        cats_vpx__rate_clear(&v);
-        return rc;
-      }
-      if (intra.n <= cap && (v.n > cap ||
-                             cats_vpx__vp8_visible_sse_v1701((const uint8_t *)source, intra.ref, c->width, c->height) + (uint64_t)c->lambda * intra.n + c->key_penalty <
-                             cats_vpx__vp8_visible_sse_v1701((const uint8_t *)source, v.ref, c->width, c->height) + (uint64_t)c->lambda * v.n)) {
-        cats_vpx__rate_clear(&v);
-        v = intra;
-        memset(&intra, 0, sizeof(intra));
-        a->pos = 0;
-      }
-      cats_vpx__rate_clear(&intra);
-    }
-    a->packet = v.packet;
-    a->rec = v.ref;
-    a->n = v.n;
-    a->slot = a->pos ? 0u : 8u;
-  } else {
-    const cats_vpx_vp9_stream_v1611 *v = s->vp9;
-    cats_vpx_vp9_quant_v1503 quant = {q, {0, 0, 0}};
-    if (delta)quant.delta = *delta;
-    cats_vpx__vp9_picture_v1604 best;
-    memset(&best, 0, sizeof(best));
-    unsigned refresh = pos ? 1u << cats_vpx__vp9_write_slot_v1605(pos) : 255u, slot = 8;
-    size_t trials = 0;
-    int rc = cats_vpx__vp9_peak_pick_v1610(&best, (const uint8_t*)source, v->slots, v->fs, v->fb, &v->cfg.picture, &quant, range, c->depth, c->chroma, v->layout, refresh, c->lambda, cap, !pos, &trials, &slot, v->lf);
-    if (pos && c->min_key_interval && pos >= c->min_key_interval && (rc == -4 || (!rc && !best.shown))) {
-      cats_vpx__vp9_picture_v1604 intra;
-      memset(&intra, 0, sizeof(intra));
-      unsigned kslot = 8;
-      int kr = cats_vpx__vp9_peak_pick_v1610(&intra, (const uint8_t*)source, v->slots, v->fs, v->fb, &v->cfg.picture, &quant, range, c->depth, c->chroma, v->layout, 255, c->lambda, cap, 1, &trials, &kslot, v->lf);
-      if (kr && kr != -4) {
-        cats_vpx__vp9_picture_free_v1604(&intra);
-        cats_vpx__vp9_picture_free_v1604(&best);
-        return kr;
-      }
-      if (!kr) {
-        uint64_t ki = cats_vpx__vp9_dist_v1602(source, intra.rec, v->fs, c->depth) + (uint64_t)c->lambda * intra.n + c->key_penalty;
-        uint64_t ip = rc ? UINT64_MAX : cats_vpx__vp9_dist_v1602(source, best.rec, v->fs, c->depth) + (uint64_t)c->lambda * best.n;
-        if (rc || ki < ip) {
-          cats_vpx__vp9_picture_free_v1604(&best);
-          best = intra;
-          memset(&intra, 0, sizeof(intra));
-          pos = 0;
-          refresh = 255;
-          slot = 8;
-          rc = 0;
-        }
-      }
-      cats_vpx__vp9_picture_free_v1604(&intra);
-    }
-    if (rc) {
-      cats_vpx__vp9_picture_free_v1604(&best);
-      return rc;
-    }
-    a->packet = best.p;
-    a->rec = best.rec;
-    a->n = best.n;
-    a->shown = (unsigned)best.shown;
-    a->pos = pos;
-    a->refresh = refresh;
-    a->slot = slot;
-  }
-  if (!a->packet || !a->rec || !a->n || a->n > UINT32_MAX) {
-    cats_vpx__abr_clear_v1700(a);
-    return -2;
-  }
-  a->wire = cats_vpx__abr_wire_v1700(s, a->n);
-  if (a->n > cap || a->wire > SIZE_MAX) {
-    cats_vpx__abr_clear_v1700(a);
-    return -4;
-  }
-  return 0;
-}
-static inline int cats_vpx__abr_try_v1700(const cats_vpx_abr_stream_v1700 *s, const void *source, unsigned pos, unsigned q, const cats_vpx_vp9_deltas_v1503 *delta, size_t cap, cats_vpx__abr_candidate_v1700 *a)
-{
-  return cats_vpx__abr_try_range_v1786(s, source, pos, q, delta, cap, s->cfg.range, a);
-}
-static inline int cats_vpx__abr_mux_v1700(const cats_vpx_abr_stream_v1700 *s, const cats_vpx__abr_candidate_v1700 *a, uint8_t **out, size_t *bytes)
-{
-  const cats_vpx_abr_config_v1700 *c = &s->cfg;
-  cats_vpx__bool b = {NULL, 0, 0, 0, 0, 0, 0}, cl = {NULL, 0, 0, 0, 0, 0, 0};
-  if (!s->frames) {
-    if (c->webm) {
-      if (c->codec == 9) {
-        uint8_t *p = NULL;
-        size_t n = 0;
-        int rc = cats_vpx_vp9_stream_webm_header_v1612(s->vp9, &p, &n);
-        if (rc)return rc;
-        cats_vpx__eb_data(&b, p, n);
-        free(p);
-      } else {
-        cats_vpx_vp8_config_v1646 v;
-        memset(&v, 0, sizeof(v));
-        v.width = c->width;
-        v.height = c->height;
-        v.fps_num = c->fps_num;
-        v.fps_den = c->fps_den;
-        cats_vpx__vp8_stream_webm_header_v1646(&v, &b);
-      }
-    } else {
-      uint8_t h[32] = {0};
-      memcpy(h, "DKIF", 4);
-      cats_vpx__le(h + 6, 32, 2);
-      memcpy(h + 8, c->codec == 9 ? "VP90" : "VP80", 4);
-      cats_vpx__le(h + 12, c->width, 2);
-      cats_vpx__le(h + 14, c->height, 2);
-      cats_vpx__le(h + 16, c->fps_num, 4);
-      cats_vpx__le(h + 20, c->fps_den, 4);
-      cats_vpx__eb_data(&b, h, 32);
-    }
-  }
-  size_t hn = b.n;
-  if (c->webm) {
-    uint64_t ts = (s->frames * 1000u * c->fps_den + c->fps_num / 2) / c->fps_num;
-    cats_vpx__eb_uint(&cl, 0xe7, ts);
-    cats_vpx__byte(&cl, 0xa3);
-    cats_vpx__eb_size(&cl, (uint64_t)a->n + 4);
-    cats_vpx__byte(&cl, 0x81);
-    cats_vpx__eb_be(&cl, 0, 2);
-    cats_vpx__byte(&cl, a->pos ? 0 : 128);
-    cats_vpx__eb_data(&cl, a->packet, a->n);
-    cats_vpx__eb_master(&b, 0x1f43b675, &cl);
-  } else {
-    uint8_t h[12];
-    cats_vpx__le(h, a->n, 4);
-    cats_vpx__le(h + 4, s->frames, 8);
-    cats_vpx__eb_data(&b, h, 12);
-    cats_vpx__eb_data(&b, a->packet, a->n);
-  }
-  if (b.bad || b.n - hn != a->wire) {
-    free(b.p);
-    return -2;
-  }
-  *out = b.p;
-  *bytes = b.n;
-  return 0;
-}
-/* Exact visible sample SSE (not depth-normalized or rounded). */
-static inline uint64_t cats_vpx__abr_sse_v1726(const cats_vpx_abr_stream_v1700 *s, const void *src, const cats_vpx__abr_candidate_v1700 *a)
-{
-  if (!s->vp9)return cats_vpx__vp8_visible_sse_v1701((const uint8_t *)src, a->rec, s->cfg.width, s->cfg.height);
-  uint64_t sum = 0;
-  for (size_t i = 0; i < s->frame_samples; i++) {
-    int d = (int)cats_vpx__vp9_get(src, i, s->cfg.depth) - (int)cats_vpx__vp9_get(a->rec, i, s->cfg.depth);
-    sum += (uint64_t)(d * d);
-  }
-  return sum;
-}
-/* Choose from real encodes at the same Q and committed reference state.
- * Mode 1 is Pareto conservative relative to the configured range; mode 2
- * uses depth-scaled byte cost within the soft budget, with size priority
- * outside it. Hard caps apply to every candidate. If the original range
- * fails the hard cap, the portfolio can rescue the picture. */
-static inline int cats_vpx__abr_motion_try_v1786(const cats_vpx_abr_stream_v1700 *s, const void *src, unsigned pos, unsigned q, const cats_vpx_vp9_deltas_v1503 *delta, size_t cap, uint64_t budget, cats_vpx__abr_candidate_v1700 *best)
-{
-  int rc = cats_vpx__abr_try_v1700(s, src, pos, q, delta, cap, best);
-  if (!s->motion_mask || !pos || (rc && rc != -4))return rc;
-  if (!rc && best->shown)return 0; /* Exact redisplay cannot be improved. */
-  cats_vpx_motion_report_v1786 m;
-  memset(&m, 0, sizeof(m));
-  m.selected_range = s->cfg.range;
-  m.baseline_valid = !rc;
-  if (!rc) {
-    m.baseline_bytes = best->n;
-    m.baseline_sse = m.sse = cats_vpx__abr_sse_v1726(s, src, best);
-  }
-  unsigned rad = s->motion_radius;
-  unsigned ranges[7] = {s->vp9 ? (rad & ~1u) : rad, 32u | rad, 64u | rad, 128u | rad, 256u | rad, 512u | rad, 1024u | rad};
-  uint64_t weight = (uint64_t)s->motion_lambda << (2u * (s->cfg.depth - 8u));
-  for (unsigned k = 0; k < 7; k++) {
-    unsigned r = ranges[k];
-    if (!(s->motion_mask & (1u << k)) || r == s->cfg.range)continue;
-    cats_vpx__abr_candidate_v1700 a;
-    int ar = cats_vpx__abr_try_range_v1786(s, src, pos, q, delta, cap, r, &a);
-    m.trials++;
-    if (ar == -4)continue;
-    if (ar) {
-      cats_vpx__abr_clear_v1700(best);
-      return ar;
-    }
-    m.feasible_mask |= 1u << k;
-    uint64_t e = cats_vpx__abr_sse_v1726(s, src, &a);
-    int take = !best->packet;
-    if (best->packet) {
-      if (s->motion_policy == 1u && m.baseline_valid) {
-        take = a.n <= m.baseline_bytes && e <= m.baseline_sse && (e < m.sse || (e == m.sse && a.n < best->n));
-      } else {
-        int fit = a.n <= budget, bfit = best->n <= budget;
-        if (fit != bfit)take = fit;
-        else if (!fit || s->motion_policy == 1u)take = a.n < best->n || (a.n == best->n && e < m.sse);
-        else {
-          uint64_t j = e + weight * a.n, bj = m.sse + weight * best->n;
-          take = j < bj || (j == bj && a.n < best->n);
-        }
-      }
-    }
-    if (take) {
-      cats_vpx__abr_clear_v1700(best);
-      *best = a;
-      memset(&a, 0, sizeof(a));
-      m.sse = e;
-      m.selected_range = r;
-    }
-    cats_vpx__abr_clear_v1700(&a);
-  }
-  if (!best->packet)return -4;
-  best->motion = m;
-  return 0;
-}
-static inline int cats_vpx__delta_equal_v1726(cats_vpx_vp9_deltas_v1503 a, cats_vpx_vp9_deltas_v1503 b)
-{
-  return a.y_dc == b.y_dc && a.uv_dc == b.uv_dc && a.uv_ac == b.uv_ac;
-}
-static inline int cats_vpx__delta_clip_v1726(int a)
-{
-  return a < -15 ? -15 : a > 15 ? 15 : a;
-}
-/* Candidate trials see identical committed references, caps and key request.
- * Only the winning picture is committed by the original push routine.
- * Strict SSE improvement, or equal SSE and fewer payload bytes, is required.
- * Search is local and bounded, not a global quantizer optimum. */
-static inline int cats_vpx__abr_refine_v1726(const cats_vpx_abr_stream_v1700 *s, const void *src, unsigned pos, const cats_vpx_vp9_deltas_v1503 *delta, size_t hard, uint64_t budget, cats_vpx__abr_candidate_v1700 *best, cats_vpx_abr_packet_v1700 *m)
-{
-  static const int qstep[12] = {-1, 1, -4, 4, -12, 12, -24, 24, -2, 2, -8, 8};
-  static const int offsets[20][3] = {{0, -8, -8}, {0, 8, 8}, {-8, 0, 0}, {8, 0, 0}, {0, 0, -8}, {0, 0, 8}, {0, -8, 0}, {0, 8, 0}, {-8, 8, 8}, {8, -8, -8}, {-4, -4, -4}, {4, 4, 4}, {0, -15, -15}, {0, 15, 15}, {-15, 0, 0}, {15, 0, 0}, {0, -4, -4}, {0, 4, 4}, {-4, 0, 0}, {4, 0, 0}};
-  cats_vpx_vp9_deltas_v1503 initial = {0, 0, 0};
-  if (delta)initial = *delta;
-  m->selected_delta = initial;
-  if (!s->refine_trials)return 0;
-  m->refine_baseline_bytes = best->n;
-  m->refine_baseline_q = best->q;
-  m->refine_baseline_sse = m->refine_sse = cats_vpx__abr_sse_v1726(s, src, best);
-  size_t cap = best->n;
-  if (s->refine_budget && budget >= best->n)cap = budget < hard ? (size_t)budget : hard;
-  m->refine_cap = cap;
-  /* Exact displayed references and true VP9 lossless are not re-quantized. */
-  if (best->shown || (s->vp9 && cats_vpx__vp9_lossless(best->q, &initial)))return 0;
-  unsigned seen_q[33];
-  cats_vpx_vp9_deltas_v1503 seen_d[33];
-  unsigned seen = 1;
-  seen_q[0] = best->q;
-  seen_d[0] = initial;
-  unsigned auto_d = (unsigned)(s->vp9 && s->refine_deltas && !delta && best->q != 0);
-  unsigned limit = auto_d ? 32u : 12u;
-  for (unsigned i = 0; i < limit && m->refine_trials < s->refine_trials; i++) {
-    int q = (int)m->refine_baseline_q;
-    cats_vpx_vp9_deltas_v1503 d = initial;
-    if (auto_d && i < 24u) {
-      /* Interleave Q moves and color/DC alternatives so small budgets exercise both. */
-      if (i % 3u == 2u)q += qstep[i / 3u];
-      else {
-        unsigned j = i - i / 3u;
-        d.y_dc = offsets[j][0];
-        d.uv_dc = offsets[j][1];
-        d.uv_ac = offsets[j][2];
-      }
-    } else if (auto_d) {
-      /* Fine Q moves around the best delta, then small delta refinements. */
-      q = (int)best->q;
-      d = m->selected_delta;
-      if (i < 28u)q += qstep[i - 24u];
-      else {
-        unsigned j = i - 28u;
-        d.y_dc = cats_vpx__delta_clip_v1726(d.y_dc + offsets[j][0] / 2);
-        d.uv_dc = cats_vpx__delta_clip_v1726(d.uv_dc + offsets[j][1] / 2);
-        d.uv_ac = cats_vpx__delta_clip_v1726(d.uv_ac + offsets[j][2] / 2);
-      }
-    } else q += qstep[i];
-    if (q < (int)s->cfg.control.q_min || q > (int)s->cfg.control.q_max)continue;
-    if (auto_d && q == 0 && (d.y_dc || d.uv_dc || d.uv_ac))continue;
-    unsigned j = 0;
-    while (j < seen && (seen_q[j] != (unsigned)q || !cats_vpx__delta_equal_v1726(seen_d[j], d)))j++;
-    if (j < seen)continue;
-    seen_q[seen] = (unsigned)q;
-    seen_d[seen++] = d;
-    cats_vpx__abr_candidate_v1700 a;
-    int rc = cats_vpx__abr_motion_try_v1786(s, src, pos, (unsigned)q, s->vp9 ? &d : NULL, cap, cap, &a);
-    m->refine_trials++;
-    if (rc == -4)continue;
-    if (rc)return rc;
-    uint64_t error = cats_vpx__abr_sse_v1726(s, src, &a);
-    if (error < m->refine_sse || (error == m->refine_sse && a.n < best->n)) {
-      cats_vpx__abr_clear_v1700(best);
-      *best = a;
-      memset(&a, 0, sizeof(a));
-      m->refine_sse = error;
-      m->refine_accepted++;
-      m->selected_delta = d;
-    }
-    cats_vpx__abr_clear_v1700(&a);
-  }
-  return 0;
-}
-/* One complete container packet per picture; first includes init. Optional
- * reconstruction is a separate malloc-owned tight native-endian frame.
- * Soft budget charges codec payload only; caps are hard. On any failure
- * outputs, reference slots, rolling history and clock remain unchanged. */
-static inline int cats_vpx__abr_push_core_v1762(cats_vpx_abr_stream_v1700 *s, const void *source, size_t samples, unsigned force_key, const cats_vpx_vp9_deltas_v1503 *delta, uint8_t **out, cats_vpx_abr_packet_v1700 *meta, void **reconstructed)
-{
-  if (!s || !s->active || !source || !out || !meta || samples != s->frame_samples || force_key > 1 || s->frames >= UINT32_MAX || (!s->vp9 && delta) || !cats_vpx__vp9_delta_valid(delta) || !cats_vpx__vp9_valid_samples(source, samples, s->cfg.depth))return -1;
-  const cats_vpx_abr_config_v1700 *c = &s->cfg;
-  const cats_vpx_abr_control_v1700 *ctl = &c->control;
-  size_t rolling = s->rolling, index = 0;
-  if (c->window_frames) {
-    index = (size_t)(s->frames % c->window_frames);
-    if (s->frames >= c->window_frames)rolling -= s->ring[index];
-  }
-  size_t cap = cats_vpx__abr_cap_v1700(s, rolling);
-  if (!cap)return -4;
-  uint64_t clock = s->phase + (uint64_t)ctl->target_bps * c->fps_den, div = 8ull * c->fps_num, grant = clock / div;
-  int64_t soft = (int64_t)grant + s->balance;
-  uint64_t budget = soft > 0 ? (uint64_t)soft : 0;
-  if (s->grants > UINT64_MAX - grant)return -2;
-  cats_vpx__abr_candidate_v1700 best;
-  memset(&best, 0, sizeof(best));
-  unsigned lo = ctl->q_min, hi = ctl->q_max, q = s->last_q, attempts = 0, pos = force_key ? 0 : s->pos;
-  if (q < lo)q = lo;
-  if (q > hi)q = hi;
-  for (;;) {
-    cats_vpx__abr_candidate_v1700 a;
-    int rc = cats_vpx__abr_motion_try_v1786(s, source, pos, q, delta, cap, budget, &a);
-    attempts++;
-    if (rc && rc != -4) {
-      cats_vpx__abr_clear_v1700(&best);
-      return rc;
-    }
-    int fit = !rc && a.n <= budget, oldfit = best.packet && best.n <= budget;
-    if (!rc && (!best.packet || (fit && (!oldfit || q < best.q)) || (!fit && !oldfit && (a.n < best.n || (a.n == best.n && q < best.q))))) {
-      cats_vpx__abr_clear_v1700(&best);
-      best = a;
-      memset(&a, 0, sizeof(a));
-    }
-    cats_vpx__abr_clear_v1700(&a);
-    if (fit) {
-      if (q == lo)break;
-      hi = q - 1;
-    } else {
-      if (q == hi)break;
-      lo = q + 1;
-    }
-    if (lo > hi)break;
-    q = lo + (hi - lo) / 2;
-  }
-  if (!best.packet)return -4;
-  cats_vpx_abr_packet_v1700 m;
-  memset(&m, 0, sizeof(m));
-  int refine_rc = cats_vpx__abr_refine_v1726(s, source, pos, delta, cap, budget, &best, &m);
-  if (refine_rc) {
-    cats_vpx__abr_clear_v1700(&best);
-    return refine_rc;
-  }
-  uint8_t *p = NULL,*rec = NULL;
-  size_t n = 0;
-  int rc = cats_vpx__abr_mux_v1700(s, &best, &p, &n);
-  if (rc || s->bytes > UINT64_MAX - n || s->payload > UINT64_MAX - best.n) {
-    free(p);
-    cats_vpx__abr_clear_v1700(&best);
-    return rc ? rc : -2;
-  }
-  if (reconstructed) {
-    rec = (uint8_t*)malloc(s->frame_bytes);
-    if (!rec) {
-      free(p);
-      cats_vpx__abr_clear_v1700(&best);
-      return -2;
-    }
-    if (c->codec == 8)cats_vpx__vp8_copy_visible_v1701(rec, best.rec, c->width, c->height);
-    else memcpy(rec, best.rec, s->frame_bytes);
-  }
-  m.motion = best.motion;
-  m.bytes = n;
-  m.wire_bytes = (size_t)best.wire;
-  m.payload_bytes = best.n;
-  m.frame_index = s->frames;
-  m.q = best.q;
-  m.key = !best.pos;
-  m.shown_existing = best.shown;
-  m.ref_slot = best.slot;
-  m.trials = attempts;
-  m.grant_bytes = grant;
-  m.budget_bytes = budget;
-  m.over_budget = best.n > budget;
-  s->balance = cats_vpx__abr_clip_v1700(soft - (int64_t)best.n, ctl);
-  s->grants += grant;
-  s->phase = clock % div;
-  s->bytes += n;
-  s->payload += best.n;
-  s->frames++;
-  s->last_q = best.q;
-  s->pos = best.pos + 1;
-  if (s->pos == c->key_interval)s->pos = 0;
-  if (c->window_frames) {
-    s->rolling = rolling + best.n;
-    s->ring[index] = best.n;
-    m.window_bytes = s->rolling;
-  }
-  if (s->vp9) {
-    if (!best.shown) {
-      cats_vpx__vp9_slots_commit_v1602(s->vp9->slots, best.rec, best.refresh);
-      best.rec = NULL;
-    }
-  } else {
-    free(s->ref8);
-    s->ref8 = best.rec;
-    best.rec = NULL;
-  }
-  m.total_bytes = s->bytes;
-  m.total_payload = s->payload;
-  m.total_grants = s->grants;
-  m.balance_bytes = s->balance;
-  cats_vpx__abr_clear_v1700(&best);
-  *out = p;
-  *meta = m;
-  if (reconstructed) * reconstructed = rec;
-  return 0;
-}
-
-/* v1762: opt-in source-domain scene cuts for both codecs. Threshold is
- * mean absolute sample change in per mille of full code range, using the
- * largest of the three plane scores. No extra full-frame storage. Setting
- * threshold=0, min_interval=0, fallback=0 restores legacy operation.
- * Fallback permits a normal ABR retry only on hard-cap rejection (-4).
- * Explicit key requests and fixed maximum GOP remain non-deferrable. */
-static inline int cats_vpx_abr_set_scene_v1762(cats_vpx_abr_stream_v1700 *s, unsigned threshold, unsigned min_interval, unsigned fallback)
-{
-  if (!s || !s->active || threshold > 1000u || fallback > 1u || (!threshold && (min_interval || fallback)) || (threshold && (!min_interval || min_interval > s->cfg.key_interval)))return -1;
-  if (!threshold || !s->scene_threshold)s->scene_history = 0;
-  s->scene_threshold = threshold;
-  s->scene_min_interval = min_interval;
-  s->scene_fallback = fallback;
-  return 0;
-}
-static inline void cats_vpx__scene_grid_v1762(const cats_vpx_abr_stream_v1700 *s, const void *src, uint16_t grid[768], unsigned scores[3])
-{
-  unsigned w = s->cfg.width, h = s->cfg.height, d = s->cfg.depth, range = (1u << d) -1u;
-  unsigned sx = cats_vpx__sx(s->cfg.chroma), sy = cats_vpx__sy(s->cfg.chroma);
-  size_t offset = 0;
-  for (unsigned k = 0; k < 3; k++) {
-    unsigned pw = k ? (w + sx) >> sx : w, ph = k ? (h + sy) >> sy : h, nx = pw < 16u ? pw : 16u, ny = ph < 16u ? ph : 16u;
-    uint64_t diff = 0;
-    unsigned n = nx * ny;
-    for (unsigned y = 0; y < ny; y++)for (unsigned x = 0; x < nx; x++) {
-        unsigned xx = (2u * x + 1u) * pw / (2u * nx), yy = (2u * y + 1u) * ph / (2u * ny), idx = k * 256u+y * nx + x;
-        unsigned v = cats_vpx__vp9_get(src, offset + (size_t)yy * pw + xx, d), old = s->scene_previous[idx];
-        grid[idx] = (uint16_t)v;
-        diff += v > old ? v - old : old - v;
-      }
-    scores[k] = s->scene_history ? (unsigned)((diff * 1000u+(uint64_t)n * range / 2u) / ((uint64_t)n * range)) : 0;
-    offset += (size_t)pw * ph;
-  }
-}
-static inline int cats_vpx_abr_push_v1700(cats_vpx_abr_stream_v1700 *s, const void *source, size_t samples, unsigned force_key, const cats_vpx_vp9_deltas_v1503 *delta, uint8_t **out, cats_vpx_abr_packet_v1700 *meta, void **reconstructed)
-{
-  if (!s || !s->active || !s->scene_threshold)return cats_vpx__abr_push_core_v1762(s, source, samples, force_key, delta, out, meta, reconstructed);
-  if (!source || !out || !meta || samples != s->frame_samples || force_key > 1u || !cats_vpx__vp9_valid_samples(source, samples, s->cfg.depth))return -1;
-  uint16_t grid[768] = {0};
-  unsigned scores[3], compared = s->scene_history, requested = 0, retried = 0, deferred = 0;
-  cats_vpx__scene_grid_v1762(s, source, grid, scores);
-  if (compared && !force_key && s->pos && s->pos >= s->scene_min_interval && (scores[0] >= s->scene_threshold || scores[1] >= s->scene_threshold || scores[2] >= s->scene_threshold))requested = 1;
-  int rc = cats_vpx__abr_push_core_v1762(s, source, samples, force_key || requested, delta, out, meta, reconstructed);
-  if (rc == -4 && requested && s->scene_fallback) {
-    rc = cats_vpx__abr_push_core_v1762(s, source, samples, 0, delta, out, meta, reconstructed);
-    if (!rc) {
-      retried = 1;
-      deferred = !meta->key;
-    }
-  }
-  if (rc)return rc;
-  memcpy(s->scene_previous, grid, sizeof(grid));
-  s->scene_history = 1;
-  memcpy(meta->scene_score, scores, sizeof(scores));
-  meta->scene_compared = compared;
-  meta->scene_requested = requested;
-  meta->scene_retried = retried;
-  meta->scene_deferred = deferred;
-  return 0;
-}
 
 /* v1734: native lossy RGB/RGBA WebP still and full-canvas animation.
  * RFC 9649 VP8X/ALPH/ANIM/ANMF; existing VP8 key-frame encoder supplies
@@ -6622,14 +3731,7 @@ static inline int cats_vpx__webp_frame_aq_v1787(const uint8_t *src, size_t strid
   if (reconstructed) * reconstructed = bestrec;
   return 0;
 }
-static inline int cats_vpx__webp_frame_recon_v1735(const uint8_t *src, size_t stride, const cats_vpx_webp_config_v1734 *c, unsigned alpha, size_t limit, uint8_t **out, size_t *bytes, cats_vpx_webp_stats_v1734 *report, uint8_t **reconstructed)
-{
-  return cats_vpx__webp_frame_aq_v1787(src, stride, c, alpha, limit, out, bytes, report, reconstructed, NULL, NULL, NULL, 0, NULL);
-}
-static inline int cats_vpx__webp_frame_v1734(const uint8_t *src, size_t stride, const cats_vpx_webp_config_v1734 *c, unsigned alpha, size_t limit, uint8_t **out, size_t *bytes, cats_vpx_webp_stats_v1734 *report)
-{
-  return cats_vpx__webp_frame_recon_v1735(src, stride, c, alpha, limit, out, bytes, report, NULL);
-}
+
 static inline void cats_vpx__webp_vp8x_v1734(uint8_t *p, unsigned w, unsigned h, unsigned flags)
 {
   uint8_t x[10] = {0};
@@ -6690,361 +3792,12 @@ static inline int cats_vpx_webp_encode_rgb_aq_v1787(const uint8_t *src, size_t s
 {
   return cats_vpx__webp_encode_rgb_v1787(src, source_bytes, row_stride, c, out, bytes, stats, aq, report, NULL, 0, NULL);
 }
-/* Explicit ROI map, four absolute Q indices; c specifies one base Q trial.
- * The actual VP8 Q values are qs[map[mb]], not the nominal base Q. */
-static inline int cats_vpx_webp_encode_rgb_segment_v1787(const uint8_t *src, size_t source_bytes, size_t row_stride, const cats_vpx_webp_config_v1734 *c, const uint8_t *map, size_t count, const unsigned qs[4], uint8_t **out, size_t *bytes, cats_vpx_webp_stats_v1734 *stats)
-{
-  if (!map || !qs)return -1;
-  return cats_vpx__webp_encode_rgb_v1787(src, source_bytes, row_stride, c, out, bytes, stats, NULL, NULL, map, count, qs);
-}
+
 static inline int cats_vpx_webp_encode_rgb_v1734(const uint8_t *src, size_t source_bytes, size_t row_stride, const cats_vpx_webp_config_v1734 *c, uint8_t **out, size_t *bytes, cats_vpx_webp_stats_v1734 *stats)
 {
   return cats_vpx_webp_encode_rgb_aq_v1787(src, source_bytes, row_stride, c, out, bytes, stats, NULL, NULL);
 }
-/* Full-canvas independent VP8 frames; no blend, no disposal. Frame duration
- * is 1..0xffffff ms; loop 0 means infinite. Background is straight RGBA.
- * max_frame_bytes bounds each ALPH/VP8 subchunk set; max_file_bytes bounds
- * all RIFF bytes. A cap failure is atomic, but greedy per-frame Q selection
- * is not a global allocation search across frames. No external dependency.
- * Frame stride may include padding; duration_count must equal frame_count.
- */
-static inline int cats_vpx_webp_encode_animation_aq_v1787(const uint8_t *src, size_t source_bytes, size_t row_stride, size_t frame_stride, size_t frame_count, const unsigned *duration_ms, size_t duration_count, unsigned loop, const uint8_t background_rgba[4], const cats_vpx_webp_config_v1734 *c, uint8_t **out, size_t *bytes, cats_vpx_webp_stats_v1734 *stats, const cats_vpx_webp_aq_options_v1787 *aq, cats_vpx_webp_aq_report_v1787 *report)
-{
-  size_t span = 0;
-  if (!cats_vpx__webp_aq_valid_v1787(aq) || !src || !duration_ms || !background_rgba || !out || !bytes || !frame_count || duration_count != frame_count || loop > 65535u || cats_vpx__webp_input_v1734(c, row_stride, &span) || frame_stride < span || frame_count - 1u > (SIZE_MAX - span) / frame_stride || source_bytes < (frame_count - 1u) * frame_stride + span)return -1;
-  size_t limit = cats_vpx__webp_limit_v1734(c->max_file_bytes);
-  if (limit < 44u || frame_count > (limit - 44u) / 32u)return -4;
-  for (size_t i = 0; i < frame_count; i++)if (!duration_ms[i] || duration_ms[i] > 0xffffffu)return -1;
-  uint8_t *p = (uint8_t*)calloc(44, 1);
-  if (!p)return -2;
-  size_t len = 44, capacity = 44;
-  unsigned any = 0;
-  cats_vpx_webp_stats_v1734 s;
-  memset(&s, 0, sizeof(s));
-  s.min_q = 127;
-  cats_vpx_webp_aq_report_v1787 ar = {0, 0, 0, 0, 0, 0};
-  for (size_t i = 0; i < frame_count; i++) {
-    const uint8_t *frame = src + i * frame_stride;
-    unsigned alpha = cats_vpx__webp_alpha_v1734(frame, row_stride, c);
-    any |= alpha;
-    if (limit - len < 24u) {
-      free(p);
-      return -4;
-    }
-    size_t room = limit - len - 24u;
-    if (c->max_frame_bytes && c->max_frame_bytes < room)room = c->max_frame_bytes;
-    uint8_t *f = NULL;
-    size_t n = 0;
-    cats_vpx_webp_stats_v1734 r;
-    cats_vpx_webp_aq_report_v1787 fr;
-    int rc = cats_vpx__webp_frame_aq_v1787(frame, row_stride, c, alpha, room, &f, &n, &r, NULL, aq, &fr, NULL, 0, NULL);
-    if (rc) {
-      free(p);
-      return rc;
-    }
-    size_t want = len + 24u+n;
-    if (want > capacity) {
-      size_t next = capacity > limit / 2u ? limit : capacity * 2u;
-      if (next < want)next = want;
-      uint8_t *np = (uint8_t*)realloc(p, next);
-      if (!np) {
-        free(p);
-        free(f);
-        return -2;
-      }
-      p = np;
-      capacity = next;
-    }
-    memcpy(p + len, "ANMF", 4);
-    cats_vpx__le(p + len + 4, 16u+n, 4);
-    uint8_t *h = p + len + 8;
-    memset(h, 0, 16);
-    cats_vpx__le(h + 6, c->width - 1u, 3);
-    cats_vpx__le(h + 9, c->height - 1u, 3);
-    cats_vpx__le(h + 12, duration_ms[i], 3);
-    h[15] = 2; /* B=1 (replace), D=0 */
-    memcpy(h + 16, f, n);
-    free(f);
-    len = want;
-    if (s.yuv_sse > UINT64_MAX - r.yuv_sse || s.trials > SIZE_MAX - r.trials) {
-      free(p);
-      return -2;
-    }
-    ar.trials += fr.trials;
-    ar.segmented_frames += fr.segmented_frames;
-    s.frames++;
-    s.alpha_frames += r.alpha_frames;
-    s.compressed_alpha_frames += r.compressed_alpha_frames;
-    s.alpha_payload_bytes += r.alpha_payload_bytes;
-    s.vp8_payload_bytes += r.vp8_payload_bytes;
-    s.trials += r.trials;
-    s.yuv_sse += r.yuv_sse;
-    if (r.min_q < s.min_q)s.min_q = r.min_q;
-    if (r.max_q > s.max_q)s.max_q = r.max_q;
-  }
-  cats_vpx__webp_riff_v1734(p, len);
-  cats_vpx__webp_vp8x_v1734(p + 12, c->width, c->height, 2u | (any ? 0x10u : 0));
-  uint8_t anim[6] = {background_rgba[2], background_rgba[1], background_rgba[0], background_rgba[3], 0, 0};
-  cats_vpx__le(anim + 4, loop, 2);
-  cats_vpx__webp_chunk_v1734(p + 30, "ANIM", anim, 6);
-  s.bytes = len;
-  *out = p;
-  *bytes = len;
-  if (stats) * stats = s;
-  if (report) * report = ar;
-  return 0;
-}
 
-static inline int cats_vpx_webp_encode_animation_v1734(const uint8_t *src, size_t source_bytes, size_t row_stride, size_t frame_stride, size_t frame_count, const unsigned *duration_ms, size_t duration_count, unsigned loop, const uint8_t background_rgba[4], const cats_vpx_webp_config_v1734 *c, uint8_t **out, size_t *bytes, cats_vpx_webp_stats_v1734 *stats)
-{
-  return cats_vpx_webp_encode_animation_aq_v1787(src, source_bytes, row_stride, frame_stride, frame_count, duration_ms, duration_count, loop, background_rgba, c, out, bytes, stats, NULL, NULL);
-}
-
-/* v1735: native rectangle animation. The first frame replaces the entire
- * canvas. Subsequent frames compare independent full and cropped VP8
- * candidates; crop origins are even, and right/bottom are even or canvas
- * edges. Exact source RGBA differences (including hidden RGB) are covered.
- * No blend/dispose: unchanged alpha remains exact. Reconstruction scoring
- * is on composited YUV420, not RGB after chroma interpolation. */
-typedef struct {
-  cats_vpx_webp_stats_v1734 base;
-  size_t cropped_frames, full_frames, encoded_pixels, candidate_trials;
-  uint64_t full_candidate_sse; /* sum over frames with feasible full candidate */
-  size_t full_candidates;
-} cats_vpx_webp_delta_stats_v1735;
-typedef struct {
-  unsigned x, y, w, h;
-} cats_vpx__webp_rect_v1735;
-static inline cats_vpx__webp_rect_v1735 cats_vpx__webp_bounds_v1735(const uint8_t *src, const uint8_t *prev, size_t stride, const cats_vpx_webp_config_v1734 *c, unsigned align)
-{
-  unsigned x0 = c->width, y0 = c->height, x1 = 0, y1 = 0, ch = c->channels;
-  for (unsigned y = 0; y < c->height; y++) {
-    const uint8_t *a = src + (size_t)y * stride,*b = prev + (size_t)y * stride;
-    if (!memcmp(a, b, (size_t)c->width * ch))continue;
-    for (unsigned x = 0; x < c->width; x++)if (memcmp(a + (size_t)x * ch, b + (size_t)x * ch, ch)) {
-        if (x < x0)x0 = x;
-        if (y < y0)y0 = y;
-        if (x + 1u > x1)x1 = x + 1u;
-        if (y + 1u > y1)y1 = y + 1u;
-      }
-  }
-  if (!x1) {
-    x0 = y0 = 0;
-    x1 = y1 = 1;
-  }
-  x0 = x0 / align * align;
-  y0 = y0 / align * align;
-  x1 = (x1 + align - 1u) / align * align;
-  y1 = (y1 + align - 1u) / align * align;
-  if (x1 > c->width)x1 = c->width;
-  if (y1 > c->height)y1 = c->height;
-  cats_vpx__webp_rect_v1735 r = {x0, y0, x1 - x0, y1 - y0};
-  return r;
-}
-/* Sum old canvas error outside rectangle, with the same chroma sample grid
- * as the full image. No hidden padding samples are read by the score. */
-static inline uint64_t cats_vpx__webp_outside_v1735(const uint8_t *target, const uint8_t *canvas, unsigned w, unsigned h, cats_vpx__webp_rect_v1735 r)
-{
-  unsigned sw = (w + 15u) / 16u * 16u, sh = (h + 15u) / 16u * 16u;
-  size_t ps = (size_t)sw * sh;
-  uint64_t sum = 0;
-  for (unsigned k = 0; k < 3; k++) {
-    unsigned ww = k ? (w + 1u) / 2u : w, hh = k ? (h + 1u) / 2u : h, st = k ? sw / 2u : sw;
-    unsigned x = k ? r.x / 2u : r.x, y = k ? r.y / 2u : r.y, rw = k ? (r.w + 1u) / 2u : r.w, rh = k ? (r.h + 1u) / 2u : r.h;
-    const uint8_t *a = canvas + (k ? ps + (k - 1u) * ps / 4u : 0);
-    for (unsigned j = 0; j < hh; j++)for (unsigned i = 0; i < ww; i++)if (j<y || j >= y + rh || i < x || i >= x + rw) {
-          int d = (int)target[(size_t)j * ww + i] - (int)a[(size_t)j * st + i];
-          sum += (unsigned)(d * d);
-        }
-    target += (size_t)ww * hh;
-  }
-  return sum;
-}
-static inline void cats_vpx__webp_commit_v1735(uint8_t *canvas, unsigned w, unsigned h, const uint8_t *crop, cats_vpx__webp_rect_v1735 r)
-{
-  unsigned sw = (w + 15u) / 16u * 16u, sh = (h + 15u) / 16u * 16u, cw = (r.w + 15u) / 16u * 16u, ch = (r.h + 15u) / 16u * 16u;
-  size_t ps = (size_t)sw * sh, cs = (size_t)cw * ch;
-  for (unsigned k = 0; k < 3; k++) {
-    unsigned x = k ? r.x / 2u : r.x, y = k ? r.y / 2u : r.y, rw = k ? (r.w + 1u) / 2u : r.w, rh = k ? (r.h + 1u) / 2u : r.h, st = k ? sw / 2u : sw, ct = k ? cw / 2u : cw;
-    uint8_t *a = canvas + (k ? ps + (k - 1u) * ps / 4u : 0) + (size_t)y * st + x;
-    const uint8_t *b = crop + (k ? cs + (k - 1u) * cs / 4u : 0);
-    for (unsigned j = 0; j < rh; j++)memcpy(a + (size_t)j * st, b + (size_t)j * ct, rw);
-  }
-}
-/* max_extra_mse is the allowed increase in full-canvas YUV SSE per sample
- * relative to a feasible full candidate (0 = no increase). With a cap that
- * rules out the full candidate, choose the smallest fitting crop (ties
- * by lower error) to leave space for later frames.
- * Every frame preserves the input alpha and its original duration. The
- * size/quality comparison is local, not a globally optimized animation. */
-static inline int cats_vpx_webp_encode_delta_animation_v1735(const uint8_t *src, size_t source_bytes, size_t row_stride, size_t frame_stride, size_t frame_count, const unsigned *duration_ms, size_t duration_count, unsigned loop, const uint8_t background_rgba[4], const cats_vpx_webp_config_v1734 *c, unsigned max_extra_mse, uint8_t **out, size_t *bytes, cats_vpx_webp_delta_stats_v1735 *stats)
-{
-  size_t span = 0;
-  if (!src || !duration_ms || !background_rgba || !out || !bytes || !frame_count || duration_count != frame_count || loop > 65535u || max_extra_mse > 65535u || cats_vpx__webp_input_v1734(c, row_stride, &span) || frame_stride < span || frame_count - 1u > (SIZE_MAX - span) / frame_stride || source_bytes < (frame_count - 1u) * frame_stride + span)return -1;
-  size_t limit = cats_vpx__webp_limit_v1734(c->max_file_bytes), fs = cats_vpx_frame_samples(c->width, c->height);
-  if (limit < 44u || frame_count > (limit - 44u) / 32u)return -4;
-  for (size_t i = 0; i < frame_count; i++)if (!duration_ms[i] || duration_ms[i] > 0xffffffu)return -1;
-  uint8_t *p = (uint8_t*)calloc(44, 1),*target = (uint8_t*)malloc(fs),*canvas = NULL,*best = NULL,*bestrec = NULL;
-  int rc = -2;
-  size_t len = 44, capacity = 44;
-  unsigned any = 0;
-  cats_vpx_webp_delta_stats_v1735 st;
-  memset(&st, 0, sizeof(st));
-  st.base.min_q = 127;
-  if (!p || !target)goto done;
-  for (size_t i = 0; i < frame_count; i++) {
-    const uint8_t *frame = src + i * frame_stride;
-    cats_vpx__webp_rect_v1735 full = {0, 0, c->width, c->height}, selected = full;
-    if (limit - len < 24u) {
-      rc = -4;
-      goto done;
-    }
-    size_t room = limit - len - 24u;
-    if (c->max_frame_bytes && c->max_frame_bytes < room)room = c->max_frame_bytes;
-    cats_vpx_webp_stats_v1734 bs;
-    size_t bn = 0;
-    uint64_t threshold = 0;
-    int fullok = 0;
-    rc = cats_vpx__webp_frame_recon_v1735(frame, row_stride, c, cats_vpx__webp_alpha_v1734(frame, row_stride, c), room, &best, &bn, &bs, &bestrec);
-    if (rc && rc != -4)goto done;
-    if (!rc) {
-      fullok = 1;
-      threshold = bs.yuv_sse + (uint64_t)max_extra_mse * fs;
-      if (st.full_candidate_sse > UINT64_MAX - bs.yuv_sse) {
-        rc = -2;
-        goto done;
-      }
-      st.full_candidate_sse += bs.yuv_sse;
-      st.full_candidates++;
-    }
-    unsigned trials = c->q_max - c->q_min + 1u;
-    if (trials > c->q_trials)trials = c->q_trials;
-    if (st.candidate_trials > SIZE_MAX - trials) {
-      rc = -2;
-      goto done;
-    }
-    st.candidate_trials += trials;
-    if (i) {
-      cats_vpx__webp_rgb_yuv_v1734(frame, row_stride, c, target);
-      cats_vpx__webp_rect_v1735 prevrect = full;
-      for (unsigned align = 2; align <= 16; align *= 8) {
-        cats_vpx__webp_rect_v1735 r = cats_vpx__webp_bounds_v1735(frame, frame - frame_stride, row_stride, c, align);
-        if ((r.w == full.w && r.h == full.h) || (r.x == prevrect.x && r.y == prevrect.y && r.w == prevrect.w && r.h == prevrect.h))continue;
-        prevrect = r;
-        cats_vpx_webp_config_v1734 sub = *c;
-        sub.width = r.w;
-        sub.height = r.h;
-        const uint8_t *srcsub = frame + (size_t)r.y * row_stride + (size_t)r.x * c->channels;
-        uint8_t *f = NULL,*rec = NULL;
-        size_t n = 0;
-        cats_vpx_webp_stats_v1734 ss;
-        rc = cats_vpx__webp_frame_recon_v1735(srcsub, row_stride, &sub, cats_vpx__webp_alpha_v1734(srcsub, row_stride, &sub), room, &f, &n, &ss, &rec);
-        if (st.candidate_trials > SIZE_MAX - trials) {
-          free(f);
-          free(rec);
-          rc = -2;
-          goto done;
-        }
-        st.candidate_trials += trials;
-        if (rc == -4)continue;
-        if (rc) {
-          free(f);
-          free(rec);
-          goto done;
-        }
-        ss.yuv_sse += cats_vpx__webp_outside_v1735(target, canvas, c->width, c->height, r);
-        if ((fullok && ss.yuv_sse <= threshold && (n < bn || (n == bn && ss.yuv_sse < bs.yuv_sse))) || (!fullok && (!best || n < bn || (n == bn && ss.yuv_sse < bs.yuv_sse)))) {
-          free(best);
-          free(bestrec);
-          best = f;
-          bestrec = rec;
-          bn = n;
-          bs = ss;
-          selected = r;
-          f = rec = NULL;
-        }
-        free(f);
-        free(rec);
-      }
-    }
-    if (!best) {
-      rc = -4;
-      goto done;
-    }
-    size_t want = len + 24u+bn;
-    if (want > capacity) {
-      size_t next = capacity > limit / 2u ? limit : capacity * 2u;
-      if (next < want)next = want;
-      uint8_t *np = (uint8_t*)realloc(p, next);
-      if (!np) {
-        rc = -2;
-        goto done;
-      }
-      p = np;
-      capacity = next;
-    }
-    memcpy(p + len, "ANMF", 4);
-    cats_vpx__le(p + len + 4, 16u+bn, 4);
-    uint8_t *hd = p + len + 8;
-    memset(hd, 0, 16);
-    cats_vpx__le(hd, selected.x / 2u, 3);
-    cats_vpx__le(hd + 3, selected.y / 2u, 3);
-    cats_vpx__le(hd + 6, selected.w - 1u, 3);
-    cats_vpx__le(hd + 9, selected.h - 1u, 3);
-    cats_vpx__le(hd + 12, duration_ms[i], 3);
-    hd[15] = 2;
-    memcpy(hd + 16, best, bn);
-    free(best);
-    best = NULL;
-    len = want;
-    if (selected.w == full.w && selected.h == full.h) {
-      free(canvas);
-      canvas = bestrec;
-      bestrec = NULL;
-      st.full_frames++;
-    } else {
-      cats_vpx__webp_commit_v1735(canvas, c->width, c->height, bestrec, selected);
-      free(bestrec);
-      bestrec = NULL;
-      st.cropped_frames++;
-    }
-    size_t pixels = (size_t)selected.w * selected.h;
-    if (st.base.yuv_sse > UINT64_MAX - bs.yuv_sse || st.base.trials > SIZE_MAX - bs.trials || st.encoded_pixels > SIZE_MAX - pixels) {
-      rc = -2;
-      goto done;
-    }
-    st.encoded_pixels += pixels;
-    any |= (unsigned)bs.alpha_frames;
-    st.base.frames++;
-    st.base.alpha_frames += bs.alpha_frames;
-    st.base.compressed_alpha_frames += bs.compressed_alpha_frames;
-    st.base.alpha_payload_bytes += bs.alpha_payload_bytes;
-    st.base.vp8_payload_bytes += bs.vp8_payload_bytes;
-    st.base.trials += bs.trials;
-    st.base.yuv_sse += bs.yuv_sse;
-    if (bs.min_q < st.base.min_q)st.base.min_q = bs.min_q;
-    if (bs.max_q > st.base.max_q)st.base.max_q = bs.max_q;
-  }
-  cats_vpx__webp_riff_v1734(p, len);
-  cats_vpx__webp_vp8x_v1734(p + 12, c->width, c->height, 2u | (any ? 0x10u : 0));
-  {
-    uint8_t anim[6] = {background_rgba[2], background_rgba[1], background_rgba[0], background_rgba[3], 0, 0};
-    cats_vpx__le(anim + 4, loop, 2);
-    cats_vpx__webp_chunk_v1734(p + 30, "ANIM", anim, 6);
-  }
-  st.base.bytes = len;
-  *out = p;
-  *bytes = len;
-  if (stats) * stats = st;
-  p = NULL;
-  rc = 0;
-done: free(p);
-  free(target);
-  free(canvas);
-  free(best);
-  free(bestrec);
-  return rc;
-}
 
 /* WebP VP8L implementation moved intact from cats_webp.h in v1737. */
 #define CATS_WEBP_MAX_PIXELS 16777216u
@@ -7523,10 +4276,7 @@ static inline int cats_webp_encode_pass_v1133(const uint8_t *src, size_t stride,
 {
   return cats_webp_encode_stream_v1134(src, stride, w, h, ch, alpha, green, lz, b, table, cache_bits, near_dist, 0u);
 }
-static inline int cats_webp_encode_pass(const uint8_t *src, size_t stride, unsigned w, unsigned h, unsigned ch, unsigned alpha, unsigned green, unsigned lz, cats_webp_bw *b, uint32_t *table)
-{
-  return cats_webp_encode_pass_v1133(src, stride, w, h, ch, alpha, green, lz, b, table, 0u, 0u);
-}
+
 static inline void cats_webp_le32(uint8_t *p, uint32_t n)
 {
   for (unsigned i = 0; i < 4u; i++)p[i] = (uint8_t)(n >> (8u * i));
@@ -7955,10 +4705,7 @@ static inline int cats_webp_color_prediction_groups_v1141(const uint8_t *res, co
   cats_webp_put(b, 0, 1);
   return cats_webp_groups_cache_stream_v1141(res, 4u * w, w, h, 4u, alpha, 0u, group_bits, b, table, cache_bits, 1u);
 }
-static inline int cats_webp_groups_pass_v1137(const uint8_t *src, size_t stride, unsigned w, unsigned h, unsigned ch, unsigned alpha, unsigned green, unsigned bits, cats_webp_bw *b, uint32_t *table)
-{
-  return cats_webp_groups_cache_pass_v1138(src, stride, w, h, ch, alpha, green, bits, b, table, 0u);
-}
+
 /* Allocated RIFF/VP8L output. RGB/RGBA 8-bit, padded input strides.
  * Compare literal/copy x direct/subtract-green using actual bit lengths.
  * Caller frees output. No changes to source; outputs cleared on error. */
@@ -8378,16 +5125,8 @@ fail: for (unsigned k = 0; k < 4u; k++)free(transforms[k].map);
   return rc;
 
 }
-/* v1736: RFC 9649 lossless VP8L animation, with measured rectangle selection.
- * Only replacement frames (no blend, no disposal), preserving hidden RGB.
- * New APIs publish output only after complete success. No external SDK. */
-typedef struct {
-  unsigned width, height, channels, delta; /* delta=0 full canvas, 1 measured rectangles */
-  size_t max_frame_bytes, max_file_bytes; /* 0: no additional user limit; frame cap includes VP8L chunk */
-} cats_webp_anim_config_v1736;
-typedef struct {
-  size_t frames, full_frames, cropped_frames, unchanged_frames, bytes, encoded_pixels, candidates;
-} cats_webp_anim_stats_v1736;
+
+
 typedef struct {
   unsigned width, height, loop, has_alpha;
   uint8_t background_rgba[4];
@@ -8395,9 +5134,7 @@ typedef struct {
   uint8_t *rgba; /* packed RGBA canvases, including hidden RGB */
   unsigned *duration_ms;
 } cats_webp_anim_result_v1736;
-typedef struct {
-  unsigned x, y, w, h;
-} cats_webp_anim_rect_v1736;
+
 static inline void cats_webp_anim_le24_v1736(uint8_t *p, unsigned n)
 {
   p[0] = (uint8_t)n;
@@ -8412,458 +5149,7 @@ static inline int cats_webp_anim_dims_v1736(unsigned w, unsigned h)
 {
   return w && h && w <= 16384u && h <= 16384u && h <= CATS_WEBP_MAX_PIXELS / w;
 }
-static inline int cats_webp_anim_same_v1736(cats_webp_anim_rect_v1736 a, cats_webp_anim_rect_v1736 b)
-{
-  return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
-}
-static inline cats_webp_anim_rect_v1736 cats_webp_anim_align_v1736(cats_webp_anim_rect_v1736 r, unsigned w, unsigned h, unsigned a)
-{
-  unsigned x0 = r.x & ~(a - 1u), y0 = r.y & ~(a - 1u), x1 = (r.x + r.w + a - 1u) & ~(a - 1u), y1 = (r.y + r.h + a - 1u) & ~(a - 1u);
-  if (x1 > w)x1 = w;
-  if (y1 > h)y1 = h;
-  cats_webp_anim_rect_v1736 v = {x0, y0, x1 - x0, y1 - y0};
-  return v;
-}
-static inline cats_webp_anim_rect_v1736 cats_webp_anim_bounds_v1736(const uint8_t *a, const uint8_t *b, size_t stride, unsigned w, unsigned h, unsigned ch, unsigned *unchanged)
-{
-  unsigned x0 = w, y0 = h, x1 = 0, y1 = 0;
-  for (unsigned y = 0; y < h; y++)for (unsigned x = 0; x < w; x++)if (memcmp(a + (size_t)y * stride + (size_t)x * ch, b + (size_t)y * stride + (size_t)x * ch, ch)) {
-        if (x < x0)x0 = x;
-        if (y < y0)y0 = y;
-        if (x >= x1)x1 = x + 1u;
-        if (y >= y1)y1 = y + 1u;
-      }
-  *unchanged = (x0 == w);
-  if (*unchanged) {
-    cats_webp_anim_rect_v1736 r = {0, 0, 1, 1};
-    return r;
-  }
-  cats_webp_anim_rect_v1736 r = {x0, y0, x1 - x0, y1 - y0};
-  return r;
-}
-/* Output cap is the complete RIFF length; no external encode/decode calls.
- * -1 bad input, -2 allocation/codec failure, -4 size limit. */
-static inline int cats_webp_encode_animation_v1736(const uint8_t *src, size_t source_bytes, size_t row_stride, size_t frame_stride, size_t frame_count, const unsigned *duration_ms, size_t duration_count, unsigned loop, const uint8_t background_rgba[4], const cats_webp_anim_config_v1736 *c, uint8_t **out, size_t *bytes, cats_webp_anim_stats_v1736 *stats)
-{
-  if (!src || !duration_ms || !background_rgba || !c || !out || !bytes || !frame_count || duration_count != frame_count || loop > 65535u || c->delta > 1u || !cats_webp_anim_dims_v1736(c->width, c->height) || (c->channels != 3u && c->channels != 4u))return -1;
-  size_t row = (size_t)c->width * c->channels, span, pixels = (size_t)c->width * c->height;
-  if (row_stride < row || (c->height - 1u) > (SIZE_MAX - row) / row_stride)return -1;
-  span = (c->height - 1u) * row_stride + row;
-  if (frame_stride < span || frame_count - 1u > (SIZE_MAX - span) / frame_stride || source_bytes < (frame_count-1u) * frame_stride+span||frame_count>SIZE_MAX / pixels || frame_count > SIZE_MAX / 3u)return -1;
-  size_t limit = (size_t)UINT32_MAX - 1u; /* conservative RIFF bound, even length */
-  if (c->max_file_bytes && c->max_file_bytes < limit)limit = c->max_file_bytes;
-  if (limit < 44u || frame_count > (limit - 44u) / 38u)return -4;
-  for (size_t i = 0; i < frame_count; i++)if (!duration_ms[i] || duration_ms[i] > 0xffffffu)return -1;
-  uint8_t *p = (uint8_t*)calloc(44, 1);
-  if (!p)return -2;
-  size_t len = 44, capacity = 44;
-  unsigned any_alpha = 0;
-  int rc = -2;
-  cats_webp_anim_stats_v1736 st;
-  memset(&st, 0, sizeof(st));
-  for (size_t i = 0; i < frame_count; i++) {
-    const uint8_t *frame = src + i * frame_stride;
-    unsigned unchanged = 0;
-    cats_webp_anim_rect_v1736 full = {0, 0, c->width, c->height}, rect[3], selected = full;
-    unsigned count = 1;
-    rect[0] = full;
-    if (i && c->delta) {
-      cats_webp_anim_rect_v1736 raw = cats_webp_anim_bounds_v1736(frame, frame - frame_stride, row_stride, c->width, c->height, c->channels, &unchanged);
-      if (unchanged) {
-        if (!cats_webp_anim_same_v1736(raw, full))rect[count++] = raw;
-      } else for (unsigned align = 2; align <= 16; align *= 8) {
-          cats_webp_anim_rect_v1736 r = cats_webp_anim_align_v1736(raw, c->width, c->height, align);
-          if (!cats_webp_anim_same_v1736(r, full) && (count == 1u || !cats_webp_anim_same_v1736(r, rect[count - 1u])))rect[count++] = r;
-        }
-    }
-    if (limit - len < 24u) {
-      rc = -4;
-      goto fail;
-    }
-    size_t room = limit - len - 24u;
-    if (c->max_frame_bytes && room > c->max_frame_bytes)room = c->max_frame_bytes;
-    uint8_t *best = NULL;
-    size_t bestn = 0;
-    for (unsigned j = 0; j < count; j++) {
-      cats_webp_anim_rect_v1736 r = rect[j];
-      size_t offset = (size_t)r.y * row_stride + (size_t)r.x * c->channels;
-      uint8_t *candidate = NULL;
-      size_t n = 0;
-      st.candidates++;
-      if (cats_webp_encode(frame + offset, span - offset, r.w, r.h, c->channels, row_stride, &candidate, &n)) {
-        free(candidate);
-        free(best);
-        goto fail;
-      }
-      /* Still writer always returns RIFF + exactly one padded VP8L chunk. */
-      if (n < 26u || memcmp(candidate + 12, "VP8L", 4)) {
-        free(candidate);
-        free(best);
-        goto fail;
-      }
-      if (n - 12u <= room && (!best || n < bestn || (n == bestn && (size_t)r.w * r.h < (size_t)selected.w * selected.h))) {
-        free(best);
-        best = candidate;
-        bestn = n;
-        selected = r;
-      } else free(candidate);
-    }
-    if (!best) {
-      rc = -4;
-      goto fail;
-    }
-    size_t chunk = bestn - 12u, need = len + 24u+chunk;
-    if (need > capacity) {
-      size_t next = capacity;
-      while (next < need) {
-        if (next > limit / 2u) {
-          next = limit;
-          break;
-        }
-        next *= 2u;
-      }
-      uint8_t *q = (uint8_t*)realloc(p, next);
-      if (!q) {
-        free(best);
-        goto fail;
-      }
-      p = q;
-      capacity = next;
-    }
-    uint8_t *d = p + len;
-    memcpy(d, "ANMF", 4);
-    cats_webp_le32(d + 4, (uint32_t)(16u+chunk));
-    cats_webp_anim_le24_v1736(d + 8, selected.x / 2u);
-    cats_webp_anim_le24_v1736(d + 11, selected.y / 2u);
-    cats_webp_anim_le24_v1736(d + 14, selected.w - 1u);
-    cats_webp_anim_le24_v1736(d + 17, selected.h - 1u);
-    cats_webp_anim_le24_v1736(d + 20, duration_ms[i]);
-    d[23] = 2u;
-    memcpy(d + 24, best + 12, chunk);
-    any_alpha |= (best[24] >> 4) & 1u;
-    free(best);
-    len = need;
-    st.encoded_pixels += (size_t)selected.w * selected.h;
-    st.frames++;
-    st.unchanged_frames += unchanged;
-    if (cats_webp_anim_same_v1736(selected, full))st.full_frames++;
-    else st.cropped_frames++;
-  }
-  memcpy(p, "RIFF", 4);
-  cats_webp_le32(p + 4, (uint32_t)(len - 8u));
-  memcpy(p + 8, "WEBPVP8X", 8);
-  cats_webp_le32(p + 16, 10u);
-  p[20] = (uint8_t)(2u | (any_alpha ? 16u : 0u));
-  cats_webp_anim_le24_v1736(p + 24, c->width - 1u);
-  cats_webp_anim_le24_v1736(p + 27, c->height - 1u);
-  memcpy(p + 30, "ANIM", 4);
-  cats_webp_le32(p + 34, 6u);
-  p[38] = background_rgba[2];
-  p[39] = background_rgba[1];
-  p[40] = background_rgba[0];
-  p[41] = background_rgba[3];
-  p[42] = (uint8_t)loop;
-  p[43] = (uint8_t)(loop >> 8);
-  st.bytes = len;
-  *out = p;
-  *bytes = len;
-  if (stats) * stats = st;
-  return 0;
-fail: free(p);
-  return rc;
-}
-/* v1737: unified VP8/VP8L animation. A frame may be exact (0), lossy (1),
- * or size-selected (2). Lossy candidates are subject to an absolute visible
- * YUV420 MSE ceiling; alpha is exact. Delta rectangles are only considered
- * after a provably exact previous canvas, preventing lossy drift in VP8L.
- * Full first frame, no blend/dispose. All outputs transactional. */
-typedef struct {
-  cats_vpx_webp_config_v1734 base;
-  unsigned delta, max_yuv_mse;
-} cats_webp_mixed_config_v1737;
-typedef struct {
-  size_t bytes, frames, lossless_frames, lossy_frames, cropped_frames, exact_refreshes, encoded_pixels, lossless_trials, lossy_trials;
-  uint64_t lossy_yuv_sse;
-} cats_webp_mixed_stats_v1737;
-/* Select minimum byte count, not merely highest quality under a byte cap. */
-static inline int cats_webp__mixed_lossy_v1737(const uint8_t *src, size_t stride, const cats_vpx_webp_config_v1734 *c, unsigned mse, size_t room, uint8_t **out, size_t *bytes, uint64_t *error, unsigned *alpha, size_t *trials)
-{
-  size_t fs = cats_vpx_frame_samples(c->width, c->height), an = 0, alph = 0, bn = 0;
-  uint8_t *ab = NULL,*yuv = NULL,*best = NULL;
-  unsigned has = cats_vpx__webp_alpha_v1734(src, stride, c), span = c->q_max - c->q_min + 1u, count = c->q_trials < span ? c->q_trials : span;
-  uint64_t be = UINT64_MAX;
-  int rc = -2;
-  if (has) {
-    rc = cats_vpx__alpha_encode_v1734(src, stride, c, &ab, &an);
-    if (rc)return rc;
-    alph = cats_vpx__webp_chunk_size_v1734(an);
-  }
-  if (room < alph + 8u) {
-    rc = -4;
-    goto done;
-  }
-  yuv = (uint8_t*)malloc(fs);
-  if (!yuv) {
-    rc = -2;
-    goto done;
-  }
-  cats_vpx__webp_rgb_yuv_v1734(src, stride, c, yuv);
-  for (unsigned k = 0; k < count; k++) {
-    unsigned q = c->q_min + (count == 1 ? 0 : k * (span - 1u) / (count - 1u));
-    cats_vpx_config cfg = {c->width, c->height, q};
-    uint8_t *f = NULL,*rec = NULL;
-    size_t n = 0;
-    rc = cats_vpx__encode_frame(yuv, fs, &cfg, NULL, NULL, &rec, &f, &n, NULL);
-    (*trials)++;
-    if (rc) {
-      free(f);
-      free(rec);
-      goto done;
-    }
-    uint64_t e = cats_vpx__vp8_visible_sse_v1701(yuv, rec, c->width, c->height);
-    free(rec);
-    if (n <= UINT32_MAX - 16u && cats_vpx__webp_chunk_size_v1734(n) <= room - alph && e <= (uint64_t)mse * fs && (!best || cats_vpx__webp_chunk_size_v1734(n) < cats_vpx__webp_chunk_size_v1734(bn) || (cats_vpx__webp_chunk_size_v1734(n) == cats_vpx__webp_chunk_size_v1734(bn) && e < be))) {
-      free(best);
-      best = f;
-      bn = n;
-      be = e;
-      f = NULL;
-    }
-    free(f);
-  }
-  if (!best) {
-    rc = -4;
-    goto done;
-  }
-  {
-    size_t n = alph + cats_vpx__webp_chunk_size_v1734(bn);
-    uint8_t *p = (uint8_t*)malloc(n);
-    if (!p) {
-      rc = -2;
-      goto done;
-    }
-    if (has)cats_vpx__webp_chunk_v1734(p, "ALPH", ab, an);
-    cats_vpx__webp_chunk_v1734(p + alph, "VP8 ", best, bn);
-    *out = p;
-    *bytes = n;
-    *error = be;
-    *alpha = has;
-    rc = 0;
-  }
-done: free(ab);
-  free(yuv);
-  free(best);
-  return rc;
-}
-static inline int cats_webp__encode_mixed_greedy_v1737(const uint8_t *src, size_t source_bytes, size_t row_stride, size_t frame_stride, size_t frame_count, const unsigned *duration_ms, size_t duration_count, const uint8_t *mode, size_t mode_count, unsigned loop, const uint8_t background_rgba[4], const cats_webp_mixed_config_v1737 *c, uint8_t **out, size_t *bytes, cats_webp_mixed_stats_v1737 *stats)
-{
-  size_t span = 0;
-  if (!c || !src || !duration_ms || !mode || !background_rgba || !out || !bytes || !frame_count || duration_count != frame_count || (mode_count != 1u && mode_count != frame_count) || loop > 65535u || c->delta > 1u || c->max_yuv_mse > 65025u || cats_vpx__webp_input_v1734(&c->base, row_stride, &span) || frame_stride < span || frame_count - 1u > (SIZE_MAX - span) / frame_stride || source_bytes < (frame_count - 1u) * frame_stride + span)return -1;
-  const cats_vpx_webp_config_v1734 *cfg = &c->base;
-  size_t pixels = (size_t)cfg->width * cfg->height;
-  if (frame_count > SIZE_MAX / pixels || frame_count > SIZE_MAX / 384u || frame_count > UINT64_MAX / ((uint64_t)cats_vpx_frame_samples(cfg->width, cfg->height) * 65025u))return -1;
-  size_t limit = cats_vpx__webp_limit_v1734(cfg->max_file_bytes);
-  if (limit < 44u || frame_count > (limit - 44u) / 32u)return -4;
-  for (size_t i = 0; i < frame_count; i++)if (!duration_ms[i] || duration_ms[i] > 0xffffffu || mode[mode_count == 1u ? 0 : i] > 2u)return -1;
-  uint8_t *p = (uint8_t*)calloc(44, 1),*best = NULL;
-  size_t len = 44, capacity = 44;
-  unsigned any = 0, prev_exact = 0;
-  int rc = -2;
-  cats_webp_mixed_stats_v1737 st;
-  memset(&st, 0, sizeof(st));
-  if (!p)return -2;
-  for (size_t i = 0; i < frame_count; i++) {
-    const uint8_t *frame = src + i * frame_stride;
-    unsigned m = mode[mode_count == 1u ? 0 : i], unchanged = 0, ct = 1, btype = 0, ba = 0;
-    size_t bn = 0;
-    uint64_t be = 0;
-    cats_webp_anim_rect_v1736 full = {0, 0, cfg->width, cfg->height}, rect[3], chosen = full;
-    rect[0] = full;
-    if (i && prev_exact && c->delta) {
-      cats_webp_anim_rect_v1736 raw = cats_webp_anim_bounds_v1736(frame, frame - frame_stride, row_stride, cfg->width, cfg->height, cfg->channels, &unchanged);
-      if (unchanged) {
-        if (!cats_webp_anim_same_v1736(raw, full))rect[ct++] = raw;
-      } else for (unsigned a = 2; a <= 16; a *= 8) {
-          cats_webp_anim_rect_v1736 r = cats_webp_anim_align_v1736(raw, cfg->width, cfg->height, a);
-          if (!cats_webp_anim_same_v1736(r, full) && (ct == 1u || !cats_webp_anim_same_v1736(r, rect[ct - 1u])))rect[ct++] = r;
-        }
-    }
-    if (limit - len < 24u) {
-      rc = -4;
-      goto done;
-    }
-    size_t room = limit - len - 24u;
-    if (cfg->max_frame_bytes && room > cfg->max_frame_bytes)room = cfg->max_frame_bytes;
-    for (unsigned j = 0; j < ct; j++) {
-      cats_webp_anim_rect_v1736 r = rect[j];
-      size_t offset = (size_t)r.y * row_stride + (size_t)r.x * cfg->channels;
-      const uint8_t *sub = frame + offset;
-      for (unsigned type = 0; type < 2; type++) {
-        if (m != 2u && m != type)continue;
-        uint8_t *f = NULL;
-        size_t n = 0;
-        uint64_t e = 0;
-        unsigned alpha = 0;
-        if (!type) {
-          st.lossless_trials++;
-          rc = cats_webp_encode(sub, span - offset, r.w, r.h, cfg->channels, row_stride, &f, &n);
-          if (rc) {
-            free(f);
-            rc = -2;
-            goto done;
-          }
-          if (n < 26u || memcmp(f + 12, "VP8L", 4)) {
-            free(f);
-            rc = -2;
-            goto done;
-          }
-          alpha = (f[24] >> 4) & 1u;
-          n -= 12u;
-          memmove(f, f + 12u, n);
-        } else {
-          cats_vpx_webp_config_v1734 v = *cfg;
-          v.width = r.w;
-          v.height = r.h;
-          rc = cats_webp__mixed_lossy_v1737(sub, row_stride, &v, c->max_yuv_mse, room, &f, &n, &e, &alpha, &st.lossy_trials);
-          if (rc == -4)continue;
-          if (rc) {
-            free(f);
-            goto done;
-          }
-        }
-        if (n <= room && (!best || n < bn || (n == bn && (type < btype || (type == btype && (e < be || (e == be && (size_t)r.w * r.h < (size_t)chosen.w * chosen.h))))))) {
-          free(best);
-          best = f;
-          bn = n;
-          be = e;
-          ba = alpha;
-          btype = type;
-          chosen = r;
-          f = NULL;
-        }
-        free(f);
-      }
-    }
-    if (!best) {
-      rc = -4;
-      goto done;
-    }
-    size_t need = len + 24u+bn;
-    if (need > capacity) {
-      size_t next = capacity > limit / 2u ? limit : capacity * 2u;
-      if (next < need)next = need;
-      uint8_t *q = (uint8_t*)realloc(p, next);
-      if (!q) {
-        rc = -2;
-        goto done;
-      }
-      p = q;
-      capacity = next;
-    }
-    uint8_t *d = p + len;
-    memcpy(d, "ANMF", 4);
-    cats_webp_le32(d + 4, (uint32_t)(16u+bn));
-    cats_webp_anim_le24_v1736(d + 8, chosen.x / 2u);
-    cats_webp_anim_le24_v1736(d + 11, chosen.y / 2u);
-    cats_webp_anim_le24_v1736(d + 14, chosen.w - 1u);
-    cats_webp_anim_le24_v1736(d + 17, chosen.h - 1u);
-    cats_webp_anim_le24_v1736(d + 20, duration_ms[i]);
-    d[23] = 2u;
-    memcpy(d + 24, best, bn);
-    free(best);
-    best = NULL;
-    len = need;
-    st.frames++;
-    st.encoded_pixels += (size_t)chosen.w * chosen.h;
-    st.cropped_frames += !cats_webp_anim_same_v1736(chosen, full);
-    any |= ba;
-    if (btype) {
-      st.lossy_frames++;
-      st.lossy_yuv_sse += be;
-      prev_exact = 0;
-    } else {
-      st.lossless_frames++;
-      st.exact_refreshes += (i && !prev_exact);
-      prev_exact = 1;
-    }
-  }
-  cats_vpx__webp_riff_v1734(p, len);
-  cats_vpx__webp_vp8x_v1734(p + 12, cfg->width, cfg->height, 2u | (any ? 16u : 0u));
-  {
-    uint8_t a[6] = {background_rgba[2], background_rgba[1], background_rgba[0], background_rgba[3], 0, 0};
-    cats_vpx__le(a + 4, loop, 2);
-    cats_vpx__webp_chunk_v1734(p + 30, "ANIM", a, 6);
-  }
-  st.bytes = len;
-  *out = p;
-  *bytes = len;
-  if (stats) * stats = st;
-  return 0;
-done: free(best);
-  free(p);
-  return rc;
-}
 
-/* Guard the greedy result against a complete all-exact animation when the
- * policy permits it. The comparison is whole-file, not a global search
- * over every mixed plan. Preserve caller outputs on all failures. */
-static inline int cats_webp_encode_mixed_animation_v1737(const uint8_t *src, size_t source_bytes, size_t row_stride, size_t frame_stride, size_t frame_count, const unsigned *duration_ms, size_t duration_count, const uint8_t *mode, size_t mode_count, unsigned loop, const uint8_t background_rgba[4], const cats_webp_mixed_config_v1737 *c, uint8_t **out, size_t *bytes, cats_webp_mixed_stats_v1737 *stats)
-{
-  if (!out || !bytes)return -1;
-  uint8_t *p = NULL;
-  size_t n = 0;
-  cats_webp_mixed_stats_v1737 st;
-  memset(&st, 0, sizeof(st));
-  int rc = cats_webp__encode_mixed_greedy_v1737(src, source_bytes, row_stride, frame_stride, frame_count, duration_ms, duration_count, mode, mode_count, loop, background_rgba, c, &p, &n, &st);
-  if (rc && rc != -4)return rc;
-  unsigned auto_mode = 0, forced = 0;
-  for (size_t i = 0; i < mode_count; i++) {
-    if (mode[i] > 2u) {
-      free(p);
-      return -1;
-    }
-    auto_mode |= mode[i] == 2u;
-    forced |= mode[i] == 1u;
-  }
-  if (auto_mode && !forced && (rc == -4 || st.lossy_frames)) {
-    cats_webp_anim_config_v1736 lc = {c->base.width, c->base.height, c->base.channels, c->delta, c->base.max_frame_bytes, c->base.max_file_bytes};
-    cats_webp_anim_stats_v1736 ls;
-    uint8_t *exact = NULL;
-    size_t en = 0;
-    int er = cats_webp_encode_animation_v1736(src, source_bytes, row_stride, frame_stride, frame_count, duration_ms, duration_count, loop, background_rgba, &lc, &exact, &en, &ls);
-    if (er && er != -4) {
-      free(p);
-      return er;
-    }
-    if (!er) {
-      st.lossless_trials += ls.candidates;
-      if (rc || en <= n) {
-        free(p);
-        p = exact;
-        n = en;
-        exact = NULL;
-        st.bytes = en;
-        st.frames = ls.frames;
-        st.lossless_frames = ls.frames;
-        st.lossy_frames = 0;
-        st.cropped_frames = ls.cropped_frames;
-        st.encoded_pixels = ls.encoded_pixels;
-        st.exact_refreshes = 0;
-        st.lossy_yuv_sse = 0;
-        rc = 0;
-      }
-      free(exact);
-    }
-  }
-  if (rc) {
-    free(p);
-    return rc;
-  }
-  *out = p;
-  *bytes = n;
-  if (stats) * stats = st;
-  return 0;
-}
 
 static const uint8_t cats_vp8d_kf_bmode[10][10][9] = {
  {
@@ -10311,7 +6597,6 @@ static const uint8_t cats_vp9d_b_height_log2_lookup[13] = {0,1,0,1,2,1,2,3,2,3,4
 
 static const uint8_t cats_vp9d_b_width_log2_lookup[13] = {0,0,1,1,1,2,2,2,3,3,3,4,4};
 
-static const int8_t cats_vp9d_binary_tree[2] = {0,-1};
 
 static const uint8_t cats_vp9d_cat_probs[7][14] = {
  {0,0,0,0,0,0,0,0,0,0,0,0,0,0},
@@ -10333,7 +6618,6 @@ static const uint8_t cats_vp9d_col_scan_4x4[16] = {0,4,8,1,12,5,9,2,13,6,10,3,7,
 
 static const uint8_t cats_vp9d_col_scan_8x8[64] = {0,8,16,1,24,9,32,17,2,40,25,10,33,18,48,3,26,41,11,56,19,34,4,49,27,42,12,35,20,57,50,28,5,43,13,36,58,51,21,44,6,29,59,37,14,52,22,7,45,60,30,15,38,53,23,46,31,61,39,54,47,62,55,63};
 
-static const int8_t cats_vp9d_cols_partition_tree[2] = {-CV9_PARTITION_HORZ,-CV9_PARTITION_SPLIT};
 
 static const uint16_t cats_vp9d_cos64_lookup[33] = {16384,16364,16305,16207,16069,15893,15679,15426,15137,14811,14449,14053,13623,13160,12665,12140,11585,11003,10394,9760,9102,8423,7723,7005,6270,5520,4756,3981,3196,2404,1606,804,0};
 
@@ -11330,11 +7614,6 @@ static const uint8_t cats_vp9d_idx_n_column_to_subblock[4][2] = {
  {3,3}
 };
 
-static const int8_t cats_vp9d_inter_mode_tree[10] = {CV9_ZEROMV,-CV9_NEARESTMV,2,CV9_NEARESTMV,-CV9_NEARESTMV,4,CV9_NEARMV,-CV9_NEARESTMV,CV9_NEWMV,-CV9_NEARESTMV};
-
-static const int8_t cats_vp9d_interp_filter_tree[4] = {-CV9_EIGHTTAP,2,-CV9_EIGHTTAP_SMOOTH,-CV9_EIGHTTAP_SHARP};
-
-static const int8_t cats_vp9d_intra_mode_tree[18] = {-CV9_DC_PRED,2,-CV9_TM_PRED,4,-CV9_V_PRED,6,8,12,-CV9_H_PRED,10,-CV9_D135_PRED,-CV9_D117_PRED,-CV9_D45_PRED,14,-CV9_D63_PRED,16,-CV9_D153_PRED,-CV9_D207_PRED};
 
 static const uint8_t cats_vp9d_inv_map_table[255] = {7,20,33,46,59,72,85,98,111,124,137,150,163,176,189,202,215,228,241,254,1,2,3,4,5,6,8,9,10,11,12,13,14,15,16,17,18,19,21,22,23,24,25,26,27,28,29,30,31,32,34,35,36,37,38,39,40,41,42,43,44,45,47,48,49,50,51,52,53,54,55,56,57,58,60,61,62,63,64,65,66,67,68,69,70,71,73,74,75,76,77,78,79,80,81,82,83,84,86,87,88,89,90,91,92,93,94,95,96,97,99,100,101,102,103,104,105,106,107,108,109,110,112,113,114,115,116,117,118,119,120,121,122,123,125,126,127,128,129,130,131,132,133,134,135,136,138,139,140,141,142,143,144,145,146,147,148,149,151,152,153,154,155,156,157,158,159,160,161,162,164,165,166,167,168,169,170,171,172,173,174,175,177,178,179,180,181,182,183,184,185,186,187,188,190,191,192,193,194,195,196,197,198,199,200,201,203,204,205,206,207,208,209,210,211,212,213,214,216,217,218,219,220,221,222,223,224,225,226,227,229,230,231,232,233,234,235,236,237,238,239,240,242,243,244,245,246,247,248,249,250,251,252,253,253};
 
@@ -11497,7 +7776,6 @@ static const uint8_t cats_vp9d_literal_to_type[4] = {CV9_EIGHTTAP_SMOOTH,CV9_EIG
 
 static const uint8_t cats_vp9d_max_txsize_lookup[13] = {CV9_TX_4X4,CV9_TX_4X4,CV9_TX_4X4,CV9_TX_8X8,CV9_TX_8X8,CV9_TX_8X8,CV9_TX_16X16,CV9_TX_16X16,CV9_TX_16X16,CV9_TX_32X32,CV9_TX_32X32,CV9_TX_32X32,CV9_TX_32X32};
 
-static const uint8_t cats_vp9d_mi_height_log2_lookup[13] = {0,0,0,0,1,0,1,2,1,2,3,2,3};
 
 static const uint8_t cats_vp9d_mi_width_log2_lookup[13] = {0,0,0,0,0,1,1,1,2,2,2,3,3};
 
@@ -11505,11 +7783,6 @@ static const uint8_t cats_vp9d_mode2txfm_map[14] = {CV9_DCT_DCT,CV9_ADST_DCT,CV9
 
 static const uint8_t cats_vp9d_mode_2_counter[14] = {9,9,9,9,9,9,9,9,9,9,0,0,3,1};
 
-static const int8_t cats_vp9d_mv_class_tree[20] = {-CV9_MV_CLASS_0,2,-CV9_MV_CLASS_1,4,6,8,-CV9_MV_CLASS_2,-CV9_MV_CLASS_3,10,12,-CV9_MV_CLASS_4,-CV9_MV_CLASS_5,-CV9_MV_CLASS_6,14,16,18,-CV9_MV_CLASS_7,-CV9_MV_CLASS_8,-CV9_MV_CLASS_9,-CV9_MV_CLASS_10};
-
-static const int8_t cats_vp9d_mv_fr_tree[6] = {-0,2,-1,4,-2,-3};
-
-static const int8_t cats_vp9d_mv_joint_tree[6] = {-CV9_MV_JOINT_ZERO,2,-CV9_MV_JOINT_HNZVZ,4,-CV9_MV_JOINT_HZVNZ,-CV9_MV_JOINT_HNZVNZ};
 
 static const int8_t cats_vp9d_mv_ref_blocks[13][8][2] = {
  {
@@ -11783,7 +8056,6 @@ static const uint8_t cats_vp9d_pareto_table[128][8] = {
  {255,246,247,255,239,255,253,255}
 };
 
-static const int8_t cats_vp9d_partition_tree[6] = {-CV9_PARTITION_NONE,2,-CV9_PARTITION_HORZ,4,-CV9_PARTITION_VERT,-CV9_PARTITION_SPLIT};
 
 static const uint8_t cats_vp9d_row_scan_16x16[256] = {0,1,2,16,3,17,4,18,32,5,33,19,6,34,48,20,49,7,35,21,50,64,8,36,65,22,51,37,80,9,66,52,23,38,81,67,10,53,24,82,68,96,39,11,54,83,97,69,25,98,84,40,112,55,12,70,99,113,85,26,41,56,114,100,13,71,128,86,27,115,101,129,42,57,72,116,14,87,130,102,144,73,131,117,28,58,15,88,43,145,103,132,146,118,74,160,89,133,104,29,59,147,119,44,161,148,90,105,134,162,120,176,75,135,149,30,60,163,177,45,121,91,106,164,178,150,192,136,165,179,31,151,193,76,122,61,137,194,107,152,180,208,46,166,167,195,92,181,138,209,123,153,224,196,77,168,210,182,240,108,197,62,154,225,183,169,211,47,139,93,184,226,212,241,198,170,124,155,199,78,213,185,109,227,200,63,228,242,140,214,171,186,156,229,243,125,94,201,244,215,216,230,141,187,202,79,172,110,157,245,217,231,95,246,232,126,203,247,233,173,218,142,111,158,188,248,127,234,219,249,189,204,143,174,159,250,235,205,220,175,190,251,221,191,206,236,207,237,252,222,253,223,238,239,254,255};
 
@@ -11791,9 +8063,6 @@ static const uint8_t cats_vp9d_row_scan_4x4[16] = {0,1,4,2,5,3,6,8,9,7,12,10,13,
 
 static const uint8_t cats_vp9d_row_scan_8x8[64] = {0,1,2,8,9,3,16,10,4,17,11,24,5,18,25,12,19,26,32,6,13,20,33,27,7,34,40,21,28,41,14,35,48,42,29,36,49,22,43,15,56,37,50,44,30,57,23,51,58,45,38,52,31,59,53,46,60,39,61,47,54,55,62,63};
 
-static const int8_t cats_vp9d_rows_partition_tree[2] = {-CV9_PARTITION_VERT,-CV9_PARTITION_SPLIT};
-
-static const int8_t cats_vp9d_segment_tree[14] = {2,4,6,8,10,12,0,-1,-2,-3,-4,-5,-6,-7};
 
 static const uint8_t cats_vp9d_segmentation_feature_bits[4] = {8,6,2,0};
 
@@ -11801,7 +8070,6 @@ static const uint8_t cats_vp9d_segmentation_feature_signed[4] = {1,1,0,0};
 
 static const uint8_t cats_vp9d_size_group_lookup[13] = {0,0,0,1,1,1,2,2,2,3,3,3,3};
 
-static const int8_t cats_vp9d_small_token_tree[6] = {0,0,-CV9_ZERO_TOKEN,4,-CV9_ONE_TOKEN,-CV9_TWO_TOKEN};
 
 static const uint8_t cats_vp9d_ss_size_lookup[13][2][2] = {
  {
@@ -11940,15 +8208,8 @@ static const uint8_t cats_vp9d_subsize_lookup[4][13] = {
  {CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_4X4,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_8X8,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_16X16,CV9_BLOCK_INVALID,CV9_BLOCK_INVALID,CV9_BLOCK_32X32}
 };
 
-static const int8_t cats_vp9d_token_tree[20] = {-CV9_ZERO_TOKEN,2,-CV9_ONE_TOKEN,4,6,10,-CV9_TWO_TOKEN,8,-CV9_THREE_TOKEN,-CV9_FOUR_TOKEN,12,14,-CV9_DCT_VAL_CATEGORY1,-CV9_DCT_VAL_CATEGORY2,16,18,-CV9_DCT_VAL_CATEGORY3,-CV9_DCT_VAL_CATEGORY4,-CV9_DCT_VAL_CATEGORY5,-CV9_DCT_VAL_CATEGORY6};
 
 static const uint8_t cats_vp9d_tx_mode_to_biggest_tx_size[5] = {CV9_TX_4X4,CV9_TX_8X8,CV9_TX_16X16,CV9_TX_32X32,CV9_TX_32X32};
-
-static const int8_t cats_vp9d_tx_size_16_tree[4] = {-CV9_TX_4X4,2,-CV9_TX_8X8,-CV9_TX_16X16};
-
-static const int8_t cats_vp9d_tx_size_32_tree[6] = {-CV9_TX_4X4,2,-CV9_TX_8X8,4,-CV9_TX_16X16,-CV9_TX_32X32};
-
-static const int8_t cats_vp9d_tx_size_8_tree[2] = {-CV9_TX_4X4,-CV9_TX_8X8};
 
 
 #define CV9_INTRA_FRAME 0
@@ -11998,11 +8259,27 @@ typedef struct {
   uint32_t token[4][2][2][6][6][3], more_coefs[4][2][2][6][6][2];
 } cats_vp9d_counts;
 
-typedef struct {
-  uint16_t *p[3];
-  int stride[3], w, h, ssx, ssy, bd, refs;
-  size_t alloc[3];
+#include "cats_simd128.h"
+/* planes hold one byte per sample at bit depth 8 and a uint16_t per sample above; strides count samples */
+typedef struct cats_vp9d_frame {
+  uint8_t *p[3];
+  int stride[3], w, h, ssx, ssy, bd, hbd, refs;   /* hbd: 1 for 16-bit samples */
+  struct cats_vp9d_frame *next, **spare;          /* list of the decoder's unused frames */
 } cats_vp9d_frame;
+static inline const uint8_t *cats_vp9d_row(const cats_vp9d_frame *f, int plane, size_t y) { return f->p[plane] + ((y * (size_t)f->stride[plane]) << f->hbd); }
+static inline int cats_vp9d_px(const uint8_t *row, int x, int hbd) { return hbd ? ((const uint16_t *)(const void *)row)[x] : row[x]; }
+static inline void cats_vp9d_put(uint8_t *row, int x, int hbd, int v)
+{
+  if (hbd) ((uint16_t *)(void *)row)[x] = (uint16_t)v;
+  else row[x] = (uint8_t)v;
+}
+/* w samples of a row, reduced to 8 bits */
+static inline void cats_vp9d_row8(const cats_vp9d_frame *f, int plane, size_t y, uint8_t *dst, size_t w)
+{
+  const uint8_t *s = cats_vp9d_row(f, plane, y);
+  if (!f->hbd) memcpy(dst, s, w);
+  else for (size_t x = 0; x < w; x++) dst[x] = (uint8_t)(((const uint16_t *)(const void *)s)[x] >> (f->bd - 8));
+}
 
 typedef struct {
   const uint8_t *buf, *end;
@@ -12014,7 +8291,7 @@ typedef struct {
 typedef struct cats_vp9d {
   /* persistent state */
   cats_vp9d_frame *ref[8];
-  cats_vp9d_frame *cur;
+  cats_vp9d_frame *cur, *spare;
   cats_vp9d_probs fc, saved[4];
   cats_vp9d_counts cnt;
   int have_saved;
@@ -12052,14 +8329,16 @@ typedef struct cats_vp9d {
   int ref_mv_count, mode_ctx[4];
   int left_ref[2], above_ref[2], left_intra, above_intra, left_single, above_single;
   int tx_type, cur_interp, dq_cur[2];
-  int32_t inter_buf[160 * 64];
+  int16_t inter_buf[160 * 64 + 8]; /* samples have at most 12 bits; vector kernels write whole groups of eight */
+  uint16_t edge[(64 + 7) * 80];    /* reference block with repeated border samples */
+  int ssse3;
   uint8_t lf_limit[64], lf_blimit[64], lf_thresh[64];
   uint8_t pareto[256][8];
   int dq[8][2][2];
   uint8_t lvl_lookup[8][4][2];
   int32_t coefs[1024];
   uint8_t token_cache[1024];
-  uint16_t pred_tmp[2][64 * 64];
+  struct { uint16_t pos, nb[2]; } scan[2032]; /* scan orders with the two neighbours that give the context */
   int err;
   int out_valid;
   cats_vp9d_frame *out;
@@ -12069,6 +8348,15 @@ typedef struct cats_vp9d {
 static inline void cats_vp9d_bd_fill(cats_vp9d_bool *b)
 {
   int shift = 64 - 8 - (b->count + 8);
+  if (b->end - b->buf >= 8) {
+    const int bits = (shift & ~7) + 8;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = v << 8 | b->buf[i];
+    b->value |= v >> (64 - bits) << (shift & 7);
+    b->count += bits;
+    b->buf += bits >> 3;
+    return;
+  }
   while (shift >= 0) {
     if (b->buf >= b->end) {
       b->count += 0x40000000;
@@ -12080,28 +8368,31 @@ static inline void cats_vp9d_bd_fill(cats_vp9d_bool *b)
   }
 }
 
-static inline int cats_vp9d_bd_read(cats_vp9d_bool *b, int prob)
+#if defined(__GNUC__) || defined(__clang__)
+#define CV9_AI static inline __attribute__((always_inline))
+#else
+#define CV9_AI static inline
+#endif
+CV9_AI int cats_vp9d_bin(cats_vp9d_bool *b, int prob)
 {
   uint32_t split = (b->range * (uint32_t)prob + (256 - (uint32_t)prob)) >> 8;
-  uint64_t big;
-  int bit, shift;
-  if (b->count < 0) cats_vp9d_bd_fill(b);
-  big = (uint64_t)split << 56;
-  if (b->value >= big) {
-    b->range -= split;
+  uint64_t big = (uint64_t)split << 56;
+  int bit = b->value >= big, shift = 0;
+  if (bit) {
+    split = b->range - split;
     b->value -= big;
-    bit = 1;
-  } else {
-    b->range = split;
-    bit = 0;
   }
-  shift = 0;
-  while ((b->range << shift) < 128) shift++;
-  b->range <<= shift;
+#if defined(__GNUC__) || defined(__clang__)
+  shift = __builtin_clz(split) - 24;
+#else
+  while ((split << shift) < 128) shift++;
+#endif
+  b->range = split << shift;
   b->value <<= shift;
-  b->count -= shift;
+  if ((b->count -= shift) < 0) cats_vp9d_bd_fill(b);
   return bit;
 }
+static inline int cats_vp9d_bd_read(cats_vp9d_bool *b, int prob) { return cats_vp9d_bin(b, prob); }
 
 static inline int cats_vp9d_bd_init(cats_vp9d_bool *b, const uint8_t *buf, size_t n)
 {
@@ -12131,41 +8422,55 @@ static inline int cats_vp9d_bd_tree(cats_vp9d_bool *b, const int8_t *tree, const
 }
 
 /* ---------------- frame buffers ---------------- */
+static inline void cats_vp9d_frame_free(cats_vp9d_frame *f)
+{
+  if (f) for (int i = 0; i < 3; i++) free(f->p[i]);
+  free(f);
+}
 static inline void cats_vp9d_frame_unref(cats_vp9d_frame **pf)
 {
   cats_vp9d_frame *f = *pf;
   *pf = NULL;
   if (f && --f->refs <= 0) {
-    for (int i = 0; i < 3; i++) free(f->p[i]);
-    free(f);
+    f->next = *f->spare;
+    *f->spare = f;
   }
 }
 
-static inline cats_vp9d_frame *cats_vp9d_frame_new(int w, int h, int ssx, int ssy, int bd)
+static inline cats_vp9d_frame *cats_vp9d_frame_new(cats_vp9d_frame **spare, int w, int h, int ssx, int ssy, int bd)
 {
-  cats_vp9d_frame *f = (cats_vp9d_frame *)calloc(1, sizeof *f);
+  cats_vp9d_frame *f;
   int aw = (w + 63) & ~63, ah = (h + 63) & ~63;
+  while ((f = *spare) != NULL) {
+    *spare = f->next;
+    if (f->w == w && f->h == h && f->ssx == ssx && f->ssy == ssy && f->bd == bd) {
+      f->refs = 1;
+      return f;
+    }
+    cats_vp9d_frame_free(f);
+  }
+  f = (cats_vp9d_frame *)calloc(1, sizeof *f);
   if (!f) return NULL;
   f->w = w;
   f->h = h;
   f->ssx = ssx;
   f->ssy = ssy;
   f->bd = bd;
+  f->hbd = bd > 8;
   f->refs = 1;
+  f->spare = spare;
   for (int i = 0; i < 3; i++) {
     int pw = i ? aw >> ssx : aw, ph = i ? ah >> ssy : ah;
     f->stride[i] = pw;
-    f->alloc[i] = (size_t)pw * ph;
-    f->p[i] = (uint16_t *)calloc((size_t)pw * ph + 16, sizeof(uint16_t));
+    f->p[i] = (uint8_t *)calloc((size_t)pw * ph + 32, (size_t)1 << f->hbd);   /* vector kernels read up to 16 samples past a block */
     if (!f->p[i]) {
-      cats_vp9d_frame_unref(&f);
+      cats_vp9d_frame_free(f);
       return NULL;
     }
   }
   return f;
 }
 
-/* ---------------- probabilities ---------------- */
 static inline void cats_vp9d_default_probs(cats_vp9d_probs *p)
 {
   memcpy(p->tx, cats_vp9d_default_tx_probs, sizeof p->tx);
@@ -12238,7 +8543,7 @@ static const int8_t cats_vp9d_t_mv_class[20] = {0, 2, -1, 4, 6, 8, -2, -3, 10, 1
 static const int8_t cats_vp9d_t_mv_fr[6] = {0, 2, -1, 4, -2, -3};
 static const int8_t cats_vp9d_t_intra[18] = {0, 2, -9, 4, -1, 6, 8, 12, -2, 10, -4, -5, -3, 14, -8, 16, -6, -7};
 static const int8_t cats_vp9d_t_segment[14] = {2, 4, 6, 8, 10, 12, 0, -1, -2, -3, -4, -5, -6, -7};
-static const int8_t cats_vp9d_t_token[20] = {0, 2, -1, 4, 6, 10, -2, 8, -3, -4, 12, 14, -5, -6, 16, 18, -7, -8, -9, -10};
+
 
 static inline void cats_vp9d_adapt_coef(cats_vp9d *d)
 {
@@ -13376,11 +9681,6 @@ static inline void cats_vp9d_inter_frame_mode_info(cats_vp9d *d)
 #pragma GCC optimize("O3")
 #endif
 /* ---------------- inverse transforms ---------------- */
-#if defined(__GNUC__) || defined(__clang__)
-#define CV9_AI static inline __attribute__((always_inline))
-#else
-#define CV9_AI static inline
-#endif
 CV9_AI int32_t cats_vp9d_cos64(int angle)
 {
   int a = angle & 127;
@@ -13447,48 +9747,71 @@ CV9_AI void cats_vp9d_Bn(int32_t *T, int a, int b, int angle, int flip)
   }
 }
 
-#define CV9_BFW(T, wide, a, b, ang, flip) do { if (wide) cats_vp9d_B(T, a, b, ang, flip); else cats_vp9d_Bn(T, a, b, ang, flip); } while (0)
-CV9_AI void cats_vp9d_idct_body(int32_t *T, int n, int wide)
+/* wide: 0 = 32-bit products, 1 = 64-bit products (high bit depth), 2 = T holds vectors of eight 16-bit columns */
+#ifdef CATS_SIMD128
+CV9_AI void cats_vp9d_Bv(__m128i *T, int a, int b, int angle, int flip)
+{
+  uint32_t c = (uint32_t)cats_vp9d_cos64(angle), sn = (uint32_t)cats_vp9d_sin64(angle);
+  const __m128i kx = _mm_set1_epi32((int)((c & 0xffffu) | (0u - sn) << 16)), ky = _mm_set1_epi32((int)((sn & 0xffffu) | c << 16)), r = _mm_set1_epi32(8192);
+  __m128i lo = _mm_unpacklo_epi16(T[a], T[b]), hi = _mm_unpackhi_epi16(T[a], T[b]), x, y;
+  x = _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(lo, kx), r), 14), _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(hi, kx), r), 14));
+  y = _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(lo, ky), r), 14), _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(hi, ky), r), 14));
+  T[a] = flip ? y : x;
+  T[b] = flip ? x : y;
+}
+CV9_AI void cats_vp9d_Hv(__m128i *T, int a, int b, int flip)
+{
+  __m128i x = T[flip ? b : a], y = T[flip ? a : b];
+  T[flip ? b : a] = _mm_add_epi16(x, y);
+  T[flip ? a : b] = _mm_sub_epi16(x, y);
+}
+#define CV9_VEC(call) if (wide == 2) call; else
+#else
+#define CV9_VEC(call)
+#endif
+#define CV9_BFW(T, wide, a, b, ang, flip) do { CV9_VEC(cats_vp9d_Bv((__m128i *)(T), a, b, ang, flip)) if (wide) cats_vp9d_B((int32_t *)(T), a, b, ang, flip); else cats_vp9d_Bn((int32_t *)(T), a, b, ang, flip); } while (0)
+#define CV9_HW(T, wide, a, b, flip) do { CV9_VEC(cats_vp9d_Hv((__m128i *)(T), a, b, flip)) cats_vp9d_H((int32_t *)(T), a, b, flip); } while (0)
+CV9_AI void cats_vp9d_idct_body(void *T, int n, int wide)
 {
   int n0 = 1 << n, n1 = n0 >> 1, n2 = n0 >> 2, n3 = n0 >> 3;
   for (int i = 0; i < n2; i++) CV9_BFW(T, wide, n1 + i, n0 - 1 - i, 32 - cats_vp9d_brev(5, n1 + i), 0);
   if (n >= 3)
     for (int i = 0; i < n3; i++)
-      for (int j = 0; j < 2; j++) cats_vp9d_H(T, n1 + 4 * i + 2 * j, n1 + 1 + 4 * i + 2 * j, j);
+      for (int j = 0; j < 2; j++) CV9_HW(T, wide, n1 + 4 * i + 2 * j, n1 + 1 + 4 * i + 2 * j, j);
   if (n == 5) {
     for (int i = 0; i < 2; i++)
       for (int j = 0; j < 2; j++)
         CV9_BFW(T, wide, n0 - n + 3 - n2 * j - 4 * i, n1 + n - 4 + n2 * j + 4 * i, 28 - 16 * i + 56 * j, 1);
     for (int i = 0; i < 2; i++)
-      for (int j = 0; j < 4; j++) cats_vp9d_H(T, n1 + n3 * j + i, n1 + n2 - 5 + n3 * j - i, j & 1);
+      for (int j = 0; j < 4; j++) CV9_HW(T, wide, n1 + n3 * j + i, n1 + n2 - 5 + n3 * j - i, j & 1);
   }
   if (n >= 4) {
     for (int i = 0; i <= (n == 5); i++)
       for (int j = 0; j < 2; j++) CV9_BFW(T, wide, n0 - n + 2 - i - n2 * j, n1 + n - 3 + i + n2 * j, 24 + 48 * j, 1);
     for (int i = 0; i <= 2 * n - 7; i++)
-      for (int j = 0; j < 2; j++) cats_vp9d_H(T, n1 + n2 * j + i, n1 + n2 - 1 + n2 * j - i, j & 1);
+      for (int j = 0; j < 2; j++) CV9_HW(T, wide, n1 + n2 * j + i, n1 + n2 - 1 + n2 * j - i, j & 1);
   }
   if (n >= 3)
     for (int i = 0; i < n3; i++) CV9_BFW(T, wide, n0 - n3 - 1 - i, n1 + n3 + i, 16, 1);
-  for (int i = 0; i < n1; i++) cats_vp9d_H(T, i, n0 - 1 - i, 0);
+  for (int i = 0; i < n1; i++) CV9_HW(T, wide, i, n0 - 1 - i, 0);
 }
 
-CV9_AI void cats_vp9d_idct_core2(int32_t *T, int wide)
+CV9_AI void cats_vp9d_idct_core2(void *T, int wide)
 {
   CV9_BFW(T, wide, 0, 1, 16, 1);
   cats_vp9d_idct_body(T, 2, wide);
 }
-CV9_AI void cats_vp9d_idct_core3(int32_t *T, int wide)
+CV9_AI void cats_vp9d_idct_core3(void *T, int wide)
 {
   cats_vp9d_idct_core2(T, wide);
   cats_vp9d_idct_body(T, 3, wide);
 }
-CV9_AI void cats_vp9d_idct_core4(int32_t *T, int wide)
+CV9_AI void cats_vp9d_idct_core4(void *T, int wide)
 {
   cats_vp9d_idct_core3(T, wide);
   cats_vp9d_idct_body(T, 4, wide);
 }
-CV9_AI void cats_vp9d_idct_core5(int32_t *T, int wide)
+CV9_AI void cats_vp9d_idct_core5(void *T, int wide)
 {
   cats_vp9d_idct_core4(T, wide);
   cats_vp9d_idct_body(T, 5, wide);
@@ -13511,6 +9834,83 @@ static inline void cats_vp9d_idct(int32_t *T, int n, int wide)
   }
 }
 #undef CV9_IDCT_N
+
+#ifdef CATS_SIMD128
+static inline void cats_vp9d_vtrans(__m128i a[8])
+{
+  __m128i b[8];
+  for (int i = 0; i < 4; i++) { b[2 * i] = _mm_unpacklo_epi16(a[2 * i], a[2 * i + 1]); b[2 * i + 1] = _mm_unpackhi_epi16(a[2 * i], a[2 * i + 1]); }
+  for (int i = 0; i < 2; i++) {
+    a[i * 4] = _mm_unpacklo_epi32(b[i * 4], b[i * 4 + 2]); a[i * 4 + 1] = _mm_unpackhi_epi32(b[i * 4], b[i * 4 + 2]);
+    a[i * 4 + 2] = _mm_unpacklo_epi32(b[i * 4 + 1], b[i * 4 + 3]); a[i * 4 + 3] = _mm_unpackhi_epi32(b[i * 4 + 1], b[i * 4 + 3]);
+  }
+  for (int i = 0; i < 4; i++) { b[2 * i] = _mm_unpacklo_epi64(a[i], a[i + 4]); b[2 * i + 1] = _mm_unpackhi_epi64(a[i], a[i + 4]); }
+  memcpy(a, b, sizeof b);
+}
+/* inverse DCT of eight columns at once */
+static inline void cats_vp9d_idct_v(__m128i *T, int n)
+{
+  __m128i c[32];
+  for (int i = 0; i < (1 << n); i++) c[i] = T[cats_vp9d_brev(n, i)];
+  memcpy(T, c, sizeof(__m128i) << n);
+  switch (n) {
+  case 2: cats_vp9d_idct_core2(T, 2); break;
+  case 3: cats_vp9d_idct_core3(T, 2); break;
+  case 4: cats_vp9d_idct_core4(T, 2); break;
+  default: cats_vp9d_idct_core5(T, 2); break;
+  }
+}
+/* 8-bit DCT_DCT blocks, added to dst; only the first `rows` rows hold coefficients (conformant streams stay within 16 bits) */
+static inline void cats_vp9d_idct_add(const int32_t *blk, int n, int rows, uint8_t *dst, ptrdiff_t stride)
+{
+  int n0 = 1 << n, sh = n + 2 < 6 ? n + 2 : 6;
+  __m128i t[4][32], u[32];
+  const __m128i rnd = _mm_set1_epi16((short)(1 << (sh - 1))), zero = _mm_setzero_si128();
+  if (n == 2) {
+    for (int i = 0; i < 4; i++) { u[i] = _mm_packs_epi32(_mm_loadu_si128((const __m128i *)(blk + 4 * i)), zero); u[4 + i] = zero; }
+    cats_vp9d_vtrans(u);
+    cats_vp9d_idct_v(u, 2);
+    for (int i = 4; i < 8; i++) u[i] = zero;
+    cats_vp9d_vtrans(u);
+    cats_vp9d_idct_v(u, 2);
+    for (int i = 0; i < 4; i++, dst += stride) {
+      int px;
+      memcpy(&px, dst, 4);
+      __m128i v = _mm_add_epi16(_mm_srai_epi16(_mm_add_epi16(u[i], rnd), sh), _mm_unpacklo_epi8(_mm_cvtsi32_si128(px), zero));
+      px = _mm_cvtsi128_si32(_mm_packus_epi16(v, v));
+      memcpy(dst, &px, 4);
+    }
+    return;
+  }
+  for (int r = 0; r < n0; r += 8) {
+    if (r >= rows) {
+      for (int g = 0; g < n0; g += 8) for (int i = 0; i < 8; i++) t[g >> 3][r + i] = zero;
+      continue;
+    }
+    for (int g = 0; g < n0; g += 8) {
+      for (int i = 0; i < 8; i++) {
+        const int32_t *s = blk + (r + i) * n0 + g;
+        u[g + i] = _mm_packs_epi32(_mm_loadu_si128((const __m128i *)s), _mm_loadu_si128((const __m128i *)(s + 4)));
+      }
+      cats_vp9d_vtrans(u + g);
+    }
+    cats_vp9d_idct_v(u, n);
+    for (int g = 0; g < n0; g += 8) {
+      cats_vp9d_vtrans(u + g);
+      for (int i = 0; i < 8; i++) t[g >> 3][r + i] = u[g + i];
+    }
+  }
+  for (int g = 0; g < n0; g += 8) {
+    uint8_t *p = dst + g;
+    cats_vp9d_idct_v(t[g >> 3], n);
+    for (int i = 0; i < n0; i++, p += stride) {
+      __m128i v = _mm_srai_epi16(_mm_add_epi16(t[g >> 3][i], rnd), sh);
+      v = _mm_add_epi16(v, _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)p), zero));
+      _mm_storel_epi64((__m128i *)p, _mm_packus_epi16(v, v));
+    }
+  }
+}
+#endif
 
 static inline void cats_vp9d_SB(int64_t *S, const int32_t *T, int a, int b, int angle, int flip)
 {
@@ -13679,8 +10079,7 @@ static inline void cats_vp9d_itx2d(cats_vp9d *d, int32_t *blk, int n, int tx_typ
 static inline void cats_vp9d_predict_intra(cats_vp9d *d, int plane, int x, int y, int have_left, int have_above, int not_right, int txsz, int mode)
 {
   cats_vp9d_frame *f = d->cur;
-  uint16_t *buf = f->p[plane];
-  int stride = f->stride[plane];
+  const int hbd = f->hbd;
   int ssx = plane ? d->ssx : 0, ssy = plane ? d->ssy : 0;
   int size = 4 << txsz, log2 = txsz + 2;
   int max_x = ((d->mi_cols * 8) >> ssx) - 1, max_y = ((d->mi_rows * 8) >> ssy) - 1;
@@ -13688,18 +10087,17 @@ static inline void cats_vp9d_predict_intra(cats_vp9d *d, int plane, int x, int y
   int abuf[1 + 64 + 8], left[32];
   int *above = abuf + 1;
   int pred[32][32];
-  uint16_t *dst = buf + (size_t)y * stride + x;
   if (!have_above) for (int i = 0; i < 2 * size; i++) above[i] = base - 1;
   else {
-    const uint16_t *row = buf + (size_t)(y - 1) * stride;
-    for (int i = 0; i < size; i++) above[i] = row[x + i < max_x ? x + i : max_x];
-    if (not_right && txsz == 0) for (int i = size; i < 2 * size; i++) above[i] = row[x + i < max_x ? x + i : max_x];
+    const uint8_t *row = cats_vp9d_row(f, plane, (size_t)y - 1);
+    for (int i = 0; i < size; i++) above[i] = cats_vp9d_px(row, x + i < max_x ? x + i : max_x, hbd);
+    if (not_right && txsz == 0) for (int i = size; i < 2 * size; i++) above[i] = cats_vp9d_px(row, x + i < max_x ? x + i : max_x, hbd);
     else for (int i = size; i < 2 * size; i++) above[i] = above[size - 1];
   }
-  if (have_above && have_left) above[-1] = buf[(size_t)(y - 1) * stride + (x - 1 < max_x ? x - 1 : max_x)];
+  if (have_above && have_left) above[-1] = cats_vp9d_px(cats_vp9d_row(f, plane, (size_t)y - 1), x - 1 < max_x ? x - 1 : max_x, hbd);
   else if (have_above) above[-1] = base + 1;
   else above[-1] = base - 1;
-  for (int i = 0; i < size; i++) left[i] = have_left ? buf[(size_t)(y + i < max_y ? y + i : max_y) * stride + x - 1] : base + 1;
+  for (int i = 0; i < size; i++) left[i] = have_left ? cats_vp9d_px(cats_vp9d_row(f, plane, (size_t)(y + i < max_y ? y + i : max_y)), x - 1, hbd) : base + 1;
   switch (mode) {
   case CV9_V_PRED:
     for (int i = 0; i < size; i++) for (int j = 0; j < size; j++) pred[i][j] = above[j];
@@ -13776,142 +10174,189 @@ static inline void cats_vp9d_predict_intra(cats_vp9d *d, int plane, int x, int y
     for (int i = 0; i < size; i++) for (int j = 0; j < size; j++) pred[i][j] = avg;
   }
   }
-  for (int i = 0; i < size; i++) for (int j = 0; j < size; j++) dst[(size_t)i * stride + j] = (uint16_t)pred[i][j];
+  for (int i = 0; i < size; i++) {
+    uint8_t *row = (uint8_t *)cats_vp9d_row(f, plane, (size_t)(y + i));
+    if (hbd) for (int j = 0; j < size; j++) ((uint16_t *)(void *)row)[x + j] = (uint16_t)pred[i][j];
+    else for (int j = 0; j < size; j++) row[x + j] = (uint8_t)pred[i][j];
+  }
 }
 
 static inline int cats_vp9d_round_q2(int v) { return (v < 0 ? v - 1 : v + 1) / 2; }
 static inline int cats_vp9d_round_q4(int v) { return (v < 0 ? v - 2 : v + 2) / 4; }
 
-/* block inter prediction into out[h][w] */
-static inline void cats_vp9d_block_inter(cats_vp9d *d, const cats_vp9d_frame *ref, int plane, int sx, int sy, int xstep, int ystep, int w, int h, uint16_t *out)
+/* 8-tap filters: the taps are ts samples apart; the result is rounded, clipped and, with avg, averaged with dst */
+#ifdef CATS_SIMD128
+static inline void cats_vp9d_fir16(const int16_t *s, ptrdiff_t ts, ptrdiff_t ss, int16_t *d, ptrdiff_t ds, int w, int h, const int16_t *cf, int maxv, int avg)
 {
-  int subx = plane ? d->ssx : 0, suby = plane ? d->ssy : 0;
-  int last_x = ((ref->w + subx) >> subx) - 1, last_y = ((ref->h + suby) >> suby) - 1;
-  int maxv = (1 << d->bd) - 1;
-  const uint16_t *rp = ref->p[plane];
-  int rs = ref->stride[plane];
+  const __m128i rnd = _mm_set1_epi32(64), zero = _mm_setzero_si128(), lim = _mm_set1_epi16((short)maxv), one = _mm_set1_epi16(1);
+  __m128i k[4];
+  for (int t = 0; t < 4; t++) k[t] = _mm_set1_epi32((int)((uint32_t)(uint16_t)cf[2 * t] | (uint32_t)(uint16_t)cf[2 * t + 1] << 16));
+  for (int y = 0; y < h; y++, s += ss, d += ds)
+    for (int x = 0; x < w; x += 8) {
+      __m128i lo = rnd, hi = rnd;
+      for (int t = 0; t < 4; t++) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(s + x + 2 * t * ts)), b = _mm_loadu_si128((const __m128i *)(s + x + (2 * t + 1) * ts));
+        lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), k[t]));
+        hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(a, b), k[t]));
+      }
+      lo = _mm_max_epi16(zero, _mm_min_epi16(lim, _mm_packs_epi32(_mm_srai_epi32(lo, 7), _mm_srai_epi32(hi, 7))));
+      if (w == 4) {
+        if (avg) lo = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(lo, _mm_loadl_epi64((const __m128i *)d)), one), 1);
+        _mm_storel_epi64((__m128i *)d, lo);
+      } else {
+        if (avg) lo = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(lo, _mm_loadu_si128((const __m128i *)(d + x))), one), 1);
+        _mm_storeu_si128((__m128i *)(d + x), lo);
+      }
+    }
+}
+/* the low min(w, 16) bytes of v */
+CATS_SSE_AI void cats_vp9d_st(uint8_t *d, __m128i v, int w, int avg)
+{
+  if (w >= 16) {
+    if (avg) v = _mm_avg_epu8(v, _mm_loadu_si128((const __m128i *)d));
+    _mm_storeu_si128((__m128i *)d, v);
+  } else if (w == 8) {
+    if (avg) v = _mm_avg_epu8(v, _mm_loadl_epi64((const __m128i *)d));
+    _mm_storel_epi64((__m128i *)d, v);
+  } else {
+    int t;
+    if (avg) { memcpy(&t, d, 4); v = _mm_avg_epu8(v, _mm_cvtsi32_si128(t)); }
+    t = _mm_cvtsi128_si32(v);
+    memcpy(d, &t, 4);
+  }
+}
+/* 8-bit samples: the sums less 128 * 128 fit in 16 bits for every VP9 filter, so wrapping 16-bit arithmetic is exact */
+static inline void cats_vp9d_fir8(const uint8_t *s, ptrdiff_t ts, ptrdiff_t ss, uint8_t *d, ptrdiff_t ds, int w, int h, const int16_t *cf, int avg)
+{
+  const __m128i bias = _mm_set1_epi16(64 - 128 * 128), zero = _mm_setzero_si128(), flip = _mm_set1_epi8((char)0x80);
+  __m128i k[8];
+  for (int t = 0; t < 8; t++) k[t] = _mm_set1_epi16(cf[t]);
+  for (int y = 0; y < h; y++, s += ss, d += ds)
+    for (int x = 0; x < w; x += 16) {
+      __m128i lo = bias, hi = bias;
+      for (int t = 0; t < 8; t++) {
+        const uint8_t *p = s + x + t * ts;
+        if (w >= 16) {
+          __m128i a = _mm_loadu_si128((const __m128i *)p);
+          lo = _mm_add_epi16(lo, _mm_mullo_epi16(_mm_unpacklo_epi8(a, zero), k[t]));
+          hi = _mm_add_epi16(hi, _mm_mullo_epi16(_mm_unpackhi_epi8(a, zero), k[t]));
+        } else lo = _mm_add_epi16(lo, _mm_mullo_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)p), zero), k[t]));
+      }
+      cats_vp9d_st(d + x, _mm_xor_si128(_mm_packs_epi16(_mm_srai_epi16(lo, 7), _mm_srai_epi16(hi, 7)), flip), w, avg);
+    }
+}
+#ifdef CATS_SSSE3_FN
+/* the same with pairs of taps; cf[2] and cf[5] are never positive next to a centre tap above 127 - cf */
+CATS_SSSE3_FN static void cats_vp9d_fir8s(const uint8_t *s, ptrdiff_t ts, ptrdiff_t ss, uint8_t *d, ptrdiff_t ds, int w, int h, const int16_t *cf, int avg)
+{
+  const __m128i bias = _mm_set1_epi16(64 - 128 * 128), flip = _mm_set1_epi8((char)0x80);
+  __m128i k[4];
+  for (int t = 0; t < 4; t++) k[t] = _mm_set1_epi16((short)((cf[2 * t] & 255) | (int)((unsigned)cf[2 * t + 1] << 8)));
+  for (int y = 0; y < h; y++, s += ss, d += ds)
+    for (int x = 0; x < w; x += 16) {
+      __m128i lo = bias, hi = bias;
+      for (int t = 0; t < 4; t++) {
+        const uint8_t *p = s + x + 2 * t * ts;
+        if (w >= 16) {
+          __m128i a = _mm_loadu_si128((const __m128i *)p), b = _mm_loadu_si128((const __m128i *)(p + ts));
+          lo = _mm_add_epi16(lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(a, b), k[t]));
+          hi = _mm_add_epi16(hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(a, b), k[t]));
+        } else lo = _mm_add_epi16(lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)p), _mm_loadl_epi64((const __m128i *)(p + ts))), k[t]));
+      }
+      cats_vp9d_st(d + x, _mm_xor_si128(_mm_packs_epi16(_mm_srai_epi16(lo, 7), _mm_srai_epi16(hi, 7)), flip), w, avg);
+    }
+}
+#endif
+#endif
+/* samples of either size; strides in samples */
+static inline void cats_vp9d_fir(const cats_vp9d *d, const uint8_t *s, ptrdiff_t ts, ptrdiff_t ss, uint8_t *dst, ptrdiff_t ds, int w, int h, const int16_t *cf, int avg)
+{
+  const int hbd = d->bd > 8;
+#ifdef CATS_SIMD128
+  if (hbd) { cats_vp9d_fir16((const int16_t *)(const void *)s, ts, ss, (int16_t *)(void *)dst, ds, w, h, cf, (1 << d->bd) - 1, avg); return; }
+#ifdef CATS_SSSE3_FN
+  if (d->ssse3) { cats_vp9d_fir8s(s, ts, ss, dst, ds, w, h, cf, avg); return; }
+#endif
+  cats_vp9d_fir8(s, ts, ss, dst, ds, w, h, cf, avg);
+#else
+  const int maxv = (1 << d->bd) - 1;
+  for (int y = 0; y < h; y++, s += ss * (1 << hbd), dst += ds * (1 << hbd))
+    for (int x = 0; x < w; x++) {
+      int sum = 64;
+      for (int t = 0; t < 8; t++) sum += cf[t] * cats_vp9d_px(s, x + (int)(t * ts), hbd);
+      sum >>= 7;
+      sum = sum < 0 ? 0 : sum > maxv ? maxv : sum;
+      cats_vp9d_put(dst, x, hbd, avg ? (sum + cats_vp9d_px(dst, x, hbd) + 1) >> 1 : sum);
+    }
+#endif
+}
+static inline void cats_vp9d_copy(const uint8_t *s, ptrdiff_t ss, uint8_t *d, ptrdiff_t ds, int w, int h, int hbd, int avg)
+{
+  for (int y = 0; y < h; y++, s += ss * (1 << hbd), d += ds * (1 << hbd)) {
+#ifdef CATS_SIMD128
+    if (!hbd) { for (int x = 0; x < w; x += 16) cats_vp9d_st(d + x, w >= 16 ? _mm_loadu_si128((const __m128i *)(s + x)) : _mm_loadl_epi64((const __m128i *)s), w, avg); continue; }
+#endif
+    if (!avg) memcpy(d, s, (size_t)w << hbd);
+    else for (int x = 0; x < w; x++) cats_vp9d_put(d, x, hbd, (cats_vp9d_px(s, x, hbd) + cats_vp9d_px(d, x, hbd) + 1) >> 1);
+  }
+}
+/* block inter prediction into dst (stride in samples), averaged with it when avg is set */
+static inline void cats_vp9d_block_inter(cats_vp9d *d, const cats_vp9d_frame *ref, int plane, int sx, int sy, int xstep, int ystep, int w, int h, uint8_t *dst, int ds, int avg)
+{
+  const int subx = plane ? d->ssx : 0, suby = plane ? d->ssy : 0, hbd = ref->hbd;
+  const int last_x = ((ref->w + subx) >> subx) - 1, last_y = ((ref->h + suby) >> suby) - 1;
   const int16_t(*filt)[8] = cats_vp9d_subpel_filters[d->cur_interp];
-  int x0 = (sx >> 4) - 3;
+  const int x0 = (sx >> 4) - 3, y0 = (sy >> 4) - 3;
   if (xstep == 16 && ystep == 16) {
     /* unscaled: one fractional phase per axis */
-    int fx = sx & 15, fy = sy & 15, y0 = (sy >> 4) - 3;
-    int rows = fy ? h + 7 : h, rfirst = fy ? 0 : 3;
-    int inside = x0 >= 0 && x0 + w + 7 <= last_x + 1 && y0 + rfirst >= 0 && y0 + rfirst + rows - 1 <= last_y;
-    if (!fx && !fy) {
-      int bx = x0 + 3, by = y0 + 3;
-      if (inside) {
-        for (int r = 0; r < h; r++) memcpy(out + r * w, rp + (size_t)(by + r) * rs + bx, sizeof(uint16_t) * (size_t)w);
-      } else {
-        for (int r = 0; r < h; r++) {
-          int ry = by + r;
-          const uint16_t *row;
-          ry = ry < 0 ? 0 : ry > last_y ? last_y : ry;
-          row = rp + (size_t)ry * rs;
-          for (int c = 0; c < w; c++) {
-            int xx = bx + c;
-            xx = xx < 0 ? 0 : xx > last_x ? last_x : xx;
-            out[r * w + c] = row[xx];
-          }
-        }
+    const int fx = sx & 15, fy = sy & 15;
+    const uint8_t *s;
+    ptrdiff_t ss = ref->stride[plane];
+    if (x0 >= 0 && x0 + w + 7 <= last_x + 1 && y0 >= 0 && y0 + h + 7 <= last_y + 1) s = cats_vp9d_row(ref, plane, (size_t)y0) + ((ptrdiff_t)x0 << hbd);
+    else {
+      uint8_t *e = (uint8_t *)d->edge;
+      const int cw = w + 7, a = x0 < 0 ? (-x0 < cw ? -x0 : cw) : 0, over = x0 + cw - 1 - last_x, b = over > 0 ? (over < cw ? cw - over : 0) : cw;   /* columns a..b-1 are inside */
+      ss = 80;
+      for (int r = 0; r < h + 7; r++, e += (size_t)80 << hbd) {
+        const int y = cats_vp9d_clamp(y0 + r, 0, last_y);
+        const uint8_t *row = cats_vp9d_row(ref, plane, (size_t)y);
+        if (a < b) memcpy(e + ((size_t)a << hbd), row + ((ptrdiff_t)(x0 + a) << hbd), (size_t)(b - a) << hbd);
+        for (int c = 0; c < a; c++) cats_vp9d_put(e, c, hbd, cats_vp9d_px(row, 0, hbd));
+        for (int c = b > a ? b : a; c < cw; c++) cats_vp9d_put(e, c, hbd, cats_vp9d_px(row, last_x, hbd));
       }
-      return;
+      s = (const uint8_t *)d->edge;
     }
-    {
-      int32_t *inter = d->inter_buf;
-      const int16_t *kx = filt[fx], *ky = filt[fy];
-      /* horizontal pass into inter[rows][64] */
-      for (int r = 0; r < rows; r++) {
-        int ry = y0 + rfirst + r;
-        const uint16_t *row;
-        int32_t *dst = inter + r * 64;
-        ry = ry < 0 ? 0 : ry > last_y ? last_y : ry;
-        row = rp + (size_t)ry * rs;
-        if (!fx) {
-          if (inside || (x0 + 3 >= 0 && x0 + 3 + w - 1 <= last_x)) for (int c = 0; c < w; c++) dst[c] = row[x0 + 3 + c];
-          else for (int c = 0; c < w; c++) {
-            int xx = x0 + 3 + c;
-            dst[c] = row[xx < 0 ? 0 : xx > last_x ? last_x : xx];
-          }
-        } else if (x0 >= 0 && x0 + w + 7 <= last_x + 1) {
-          const uint16_t *src = row + x0;
-          for (int c = 0; c < w; c++) {
-            int sum = kx[0] * src[c] + kx[1] * src[c + 1] + kx[2] * src[c + 2] + kx[3] * src[c + 3] + kx[4] * src[c + 4] + kx[5] * src[c + 5] +
-                      kx[6] * src[c + 6] + kx[7] * src[c + 7];
-            sum = (sum + 64) >> 7;
-            dst[c] = sum < 0 ? 0 : sum > maxv ? maxv : sum;
-          }
-        } else {
-          for (int c = 0; c < w; c++) {
-            int sum = 0;
-            for (int t = 0; t < 8; t++) {
-              int xx = x0 + c + t;
-              sum += kx[t] * row[xx < 0 ? 0 : xx > last_x ? last_x : xx];
-            }
-            sum = (sum + 64) >> 7;
-            dst[c] = sum < 0 ? 0 : sum > maxv ? maxv : sum;
-          }
-        }
-      }
-      if (!fy) {
-        for (int r = 0; r < h; r++)
-          for (int c = 0; c < w; c++) out[r * w + c] = (uint16_t)inter[r * 64 + c];
-      } else {
-        for (int r = 0; r < h; r++) {
-          const int32_t *col = inter + r * 64;
-          for (int c = 0; c < w; c++) {
-            int sum = ky[0] * col[c] + ky[1] * col[64 + c] + ky[2] * col[128 + c] + ky[3] * col[192 + c] + ky[4] * col[256 + c] + ky[5] * col[320 + c] +
-                      ky[6] * col[384 + c] + ky[7] * col[448 + c];
-            sum = (sum + 64) >> 7;
-            out[r * w + c] = (uint16_t)(sum < 0 ? 0 : sum > maxv ? maxv : sum);
-          }
-        }
-      }
-      return;
+    if (!fx && !fy) cats_vp9d_copy(s + ((3 * ss + 3) << hbd), ss, dst, ds, w, h, hbd, avg);
+    else if (!fy) cats_vp9d_fir(d, s + ((3 * ss) << hbd), 1, ss, dst, ds, w, h, filt[fx], avg);
+    else if (!fx) cats_vp9d_fir(d, s + (3 << hbd), ss, ss, dst, ds, w, h, filt[fy], avg);
+    else {
+      cats_vp9d_fir(d, s, 1, ss, (uint8_t *)d->inter_buf, 64, w, h + 7, filt[fx], 0);
+      cats_vp9d_fir(d, (const uint8_t *)d->inter_buf, 64, 64, dst, ds, w, h, filt[fy], avg);
     }
+    return;
   }
   {
+    const int maxv = (1 << d->bd) - 1;
     int ih = (((h - 1) * ystep + 15) >> 4) + 8;
-    int32_t *inter = d->inter_buf;
+    int16_t *inter = d->inter_buf;
     if (ih > 160) ih = 160;
     for (int r = 0; r < ih; r++) {
-      int ry = (sy >> 4) + r - 3;
-      const uint16_t *row;
-      ry = ry < 0 ? 0 : ry > last_y ? last_y : ry;
-      row = rp + (size_t)ry * rs;
+      const uint8_t *row = cats_vp9d_row(ref, plane, (size_t)cats_vp9d_clamp(y0 + r, 0, last_y));
       for (int c = 0; c < w; c++) {
-        int p = (sx & 15) + xstep * c, fx = p & 15, bx = x0 + (p >> 4);
-        int s = 0;
-        if (fx == 0) {
-          int xx = bx + 3;
-          xx = xx < 0 ? 0 : xx > last_x ? last_x : xx;
-          inter[r * 64 + c] = row[xx];
-        } else {
-          const int16_t *k = filt[fx];
-          if (bx >= 0 && bx + 7 <= last_x) {
-            for (int t = 0; t < 8; t++) s += k[t] * row[bx + t];
-          } else {
-            for (int t = 0; t < 8; t++) {
-              int xx = bx + t;
-              xx = xx < 0 ? 0 : xx > last_x ? last_x : xx;
-              s += k[t] * row[xx];
-            }
-          }
-          s = (s + 64) >> 7;
-          inter[r * 64 + c] = s < 0 ? 0 : s > maxv ? maxv : s;
-        }
+        int p = (sx & 15) + xstep * c, bx = x0 + (p >> 4), s = 64;
+        const int16_t *k = filt[p & 15];
+        for (int t = 0; t < 8; t++) s += k[t] * cats_vp9d_px(row, cats_vp9d_clamp(bx + t, 0, last_x), hbd);
+        inter[r * 64 + c] = (int16_t)cats_vp9d_clamp(s >> 7, 0, maxv);
       }
     }
-    for (int r = 0; r < h; r++) {
-      int p = (sy & 15) + ystep * r, fy = p & 15, by = p >> 4;
+    for (int r = 0; r < h; r++, dst += (size_t)ds << hbd) {
+      int p = (sy & 15) + ystep * r, by = p >> 4;
+      const int16_t *k = filt[p & 15];
       for (int c = 0; c < w; c++) {
-        if (fy == 0) out[r * w + c] = (uint16_t)inter[(by + 3) * 64 + c];
-        else {
-          const int16_t *k = filt[fy];
-          int s = 0;
-          for (int t = 0; t < 8; t++) s += k[t] * inter[(by + t) * 64 + c];
-          s = (s + 64) >> 7;
-          out[r * w + c] = (uint16_t)(s < 0 ? 0 : s > maxv ? maxv : s);
-        }
+        int s = 64;
+        for (int t = 0; t < 8; t++) s += k[t] * inter[(by + t) * 64 + c];
+        s = cats_vp9d_clamp(s >> 7, 0, maxv);
+        cats_vp9d_put(dst, c, hbd, avg ? (cats_vp9d_px(dst, c, hbd) + s + 1) >> 1 : s);
       }
     }
   }
@@ -13921,6 +10366,7 @@ static inline void cats_vp9d_predict_inter(cats_vp9d *d, int plane, int x, int y
 {
   int compound = d->ref_frame[1] > CV9_INTRA_FRAME;
   int ssx = plane ? d->ssx : 0, ssy = plane ? d->ssy : 0;
+  uint8_t *dst = (uint8_t *)cats_vp9d_row(d->cur, plane, (size_t)y) + ((size_t)x << d->cur->hbd);
   for (int rl = 0; rl < 1 + compound; rl++) {
     cats_vp9d_mv mv, cm;
     const cats_vp9d_frame *ref = d->ref[d->ref_idx[d->ref_frame[rl] - 1]];
@@ -13963,17 +10409,7 @@ static inline void cats_vp9d_predict_inter(cats_vp9d *d, int plane, int x, int y
     step_y = (int)((16 * ys) >> 14);
     start_x = (int)((base_x << 4) + dx);
     start_y = (int)((base_y << 4) + dy);
-    cats_vp9d_block_inter(d, ref, plane, start_x, start_y, step_x, step_y, w, h, d->pred_tmp[rl]);
-  }
-  {
-    cats_vp9d_frame *f = d->cur;
-    uint16_t *dst = f->p[plane] + (size_t)y * f->stride[plane] + x;
-    for (int i = 0; i < h; i++)
-      for (int j = 0; j < w; j++) {
-        int v = d->pred_tmp[0][i * w + j];
-        if (compound) v = (v + d->pred_tmp[1][i * w + j] + 1) >> 1;
-        dst[(size_t)i * f->stride[plane] + j] = (uint16_t)v;
-      }
+    cats_vp9d_block_inter(d, ref, plane, start_x, start_y, step_x, step_y, w, h, dst, d->cur->stride[plane], rl);
   }
 }
 
@@ -13991,33 +10427,38 @@ static inline int cats_vp9d_uv_tx_size(cats_vp9d *d)
   return d->tx_size < t ? d->tx_size : t;
 }
 
-static inline int cats_vp9d_tokens(cats_vp9d *d, int plane, int sx, int sy, int txsz, int block_idx, int *eob_out, const void **scan_out)
+/* fills d->scan: for each size (4x4 to 16x16: DCT, ADST_DCT and DCT_ADST scans, 32x32: one) the scan with its context neighbours */
+static inline void cats_vp9d_scan_init(cats_vp9d *d)
 {
-  int seg_eob = 16 << (txsz << 1);
-  int ptype = plane > 0, c;
-  int tx_type;
-  const uint8_t *scan8 = NULL;
-  const uint16_t *scan16 = NULL;
-  int n = 4 << txsz;
-  uint8_t *tc = d->token_cache;
-  const uint8_t(*pr)[6][3];
-  int ctx, dqd, band;
-  cats_vp9d_probs *f = &d->fc;
-  /* tx type + scan */
-  if (plane > 0 || txsz == CV9_TX_32X32) tx_type = CV9_DCT_DCT;
-  else if (txsz == CV9_TX_4X4) {
-    if (d->lossless || d->is_inter) tx_type = CV9_DCT_DCT;
-    else tx_type = cats_vp9d_mode2txfm_map[d->mi_size < CV9_BLOCK_8X8 ? d->sub_modes[block_idx] : d->ymode];
-  } else tx_type = cats_vp9d_mode2txfm_map[d->ymode];
-  d->tx_type = tx_type;
-  switch (txsz) {
-  case 0: scan8 = tx_type == CV9_ADST_DCT ? cats_vp9d_row_scan_4x4 : tx_type == CV9_DCT_ADST ? cats_vp9d_col_scan_4x4 : cats_vp9d_default_scan_4x4; break;
-  case 1: scan8 = tx_type == CV9_ADST_DCT ? cats_vp9d_row_scan_8x8 : tx_type == CV9_DCT_ADST ? cats_vp9d_col_scan_8x8 : cats_vp9d_default_scan_8x8; break;
-  case 2: scan8 = tx_type == CV9_ADST_DCT ? cats_vp9d_row_scan_16x16 : tx_type == CV9_DCT_ADST ? cats_vp9d_col_scan_16x16 : cats_vp9d_default_scan_16x16; break;
-  default: scan16 = cats_vp9d_default_scan_32x32; break;
+  static const uint8_t *const t8[3][3] = {{cats_vp9d_default_scan_4x4, cats_vp9d_row_scan_4x4, cats_vp9d_col_scan_4x4},
+                                          {cats_vp9d_default_scan_8x8, cats_vp9d_row_scan_8x8, cats_vp9d_col_scan_8x8},
+                                          {cats_vp9d_default_scan_16x16, cats_vp9d_row_scan_16x16, cats_vp9d_col_scan_16x16}};
+  int at = 0;
+  for (int size = 0; size < 4; size++)
+    for (int type = 0; type < (size < 3 ? 3 : 1); type++)
+      for (int c = 0, n = 4 << size; c < n * n; c++, at++) {
+        const int pos = size < 3 ? t8[size][type][c] : cats_vp9d_default_scan_32x32[c], up = pos >= n, left = pos % n != 0;
+        int a = up ? pos - n : pos - 1, b = left ? pos - 1 : pos - n;
+        if (up && left && type == CV9_DCT_ADST) b = a;
+        if (up && left && type == CV9_ADST_DCT) a = b;
+        d->scan[at].pos = (uint16_t)pos;
+        d->scan[at].nb[0] = (uint16_t)(pos ? a : 0);
+        d->scan[at].nb[1] = (uint16_t)(pos ? b : 0);
+      }
+}
+
+/* Reads the coefficients of one block. Returns the number of tokens; *maxpos is at least the largest position used. */
+static inline int cats_vp9d_tokens(cats_vp9d *d, int plane, int sx, int sy, int txsz, int block_idx, int *maxpos)
+{
+  static const uint16_t first[4] = {0, 48, 240, 1008};
+  const int ptype = plane > 0, count = 16 << (txsz << 1);
+  int tx_type = CV9_DCT_DCT, ctx, c = 0, last = 0;
+  if (!plane && txsz < CV9_TX_32X32) {
+    if (txsz == CV9_TX_4X4) {
+      if (!d->lossless && !d->is_inter) tx_type = cats_vp9d_mode2txfm_map[d->mi_size < CV9_BLOCK_8X8 ? d->sub_modes[block_idx] : d->ymode];
+    } else tx_type = cats_vp9d_mode2txfm_map[d->ymode];
   }
-  *scan_out = scan8 ? (const void *)scan8 : (const void *)scan16;
-  /* initial context */
+  d->tx_type = tx_type;
   {
     int ssx = plane ? d->ssx : 0, ssy = plane ? d->ssy : 0;
     int max_x = (2 * d->mi_cols) >> ssx, max_y = (2 * d->mi_rows) >> ssy;
@@ -14028,140 +10469,109 @@ static inline int cats_vp9d_tokens(cats_vp9d *d, int plane, int sx, int sy, int 
     }
     ctx = above + left;
   }
-  pr = (const uint8_t(*)[6][3])f->coef[txsz][ptype][d->is_inter];
-  dqd = txsz == CV9_TX_32X32 ? 2 : 1;
-  (void)dqd;
-  for (c = 0, band = 0; c < seg_eob;) {
-    int pos, tok, check_eob = 1, val;
-    const uint8_t *p;
-    pos = scan8 ? scan8[c] : scan16[c];
-    band = txsz == 0 ? cats_vp9d_coefband_4x4[c] : cats_vp9d_coefband_8x8plus[c];
-    if (c > 0) {
-      int i = pos / n, j = pos % n, a, a2, n0, n1;
-      if (i > 0 && j > 0) {
-        a = (i - 1) * n + j;
-        a2 = i * n + j - 1;
-        if (tx_type == CV9_DCT_ADST) n0 = n1 = a;
-        else if (tx_type == CV9_ADST_DCT) n0 = n1 = a2;
-        else { n0 = a; n1 = a2; }
-      } else if (i > 0) n0 = n1 = (i - 1) * n + j;
-      else n0 = n1 = i * n + j - 1;
-      ctx = (1 + tc[n0] + tc[n1]) >> 1;
-    }
-    (void)check_eob;
-    /* more_coefs is checked at the top of the loop; zero tokens continue below */
-    p = f->coef[txsz][ptype][d->is_inter][band][ctx];
-    if (!cats_vp9d_bd_read(&d->bd_, p[0])) {
-      d->cnt.more_coefs[txsz][ptype][d->is_inter][band][ctx][0]++;
-      break;
-    }
-    d->cnt.more_coefs[txsz][ptype][d->is_inter][band][ctx][1]++;
-    for (;;) {
-      /* read token at position c */
-      const uint8_t *pp = f->coef[txsz][ptype][d->is_inter][band][ctx];
-      if (!cats_vp9d_bd_read(&d->bd_, pp[1])) {
-        d->cnt.token[txsz][ptype][d->is_inter][band][ctx][0]++;
-        tc[pos] = 0;
-        c++;
-        if (c >= seg_eob) goto done;
-        pos = scan8 ? scan8[c] : scan16[c];
-        band = txsz == 0 ? cats_vp9d_coefband_4x4[c] : cats_vp9d_coefband_8x8plus[c];
-        {
-          int i = pos / n, j = pos % n, a, a2, n0, n1;
-          if (i > 0 && j > 0) {
-            a = (i - 1) * n + j;
-            a2 = i * n + j - 1;
-            if (tx_type == CV9_DCT_ADST) n0 = n1 = a;
-            else if (tx_type == CV9_ADST_DCT) n0 = n1 = a2;
-            else { n0 = a; n1 = a2; }
-          } else if (i > 0) n0 = n1 = (i - 1) * n + j;
-          else n0 = n1 = i * n + j - 1;
-          ctx = (1 + tc[n0] + tc[n1]) >> 1;
-        }
-        continue;
+  {
+    const uint8_t (*probs)[6][3] = (const uint8_t (*)[6][3])d->fc.coef[txsz][ptype][d->is_inter];
+    uint32_t (*nt)[6][3] = d->cnt.token[txsz][ptype][d->is_inter], (*nm)[6][2] = d->cnt.more_coefs[txsz][ptype][d->is_inter];
+    const uint8_t *bands = txsz ? cats_vp9d_coefband_8x8plus : cats_vp9d_coefband_4x4;
+    const int at = first[txsz] + (tx_type == CV9_ADST_ADST ? 0 : tx_type * count);
+    uint8_t *tc = d->token_cache;
+    cats_vp9d_bool b = d->bd_;                    /* a local copy stays in registers */
+    int band = 0, pos = 0, dq = d->dq_cur[0];
+    const uint8_t *p = probs[0][ctx];
+#define CV9_NEXT() (pos = d->scan[at + c].pos, band = bands[c], ctx = (1 + tc[d->scan[at + c].nb[0]] + tc[d->scan[at + c].nb[1]]) >> 1, p = probs[band][ctx])
+    while (c < count) {
+      int val, tok;
+      if (!cats_vp9d_bin(&b, p[0])) {
+        nm[band][ctx][0]++;
+        break;
       }
-      if (!cats_vp9d_bd_read(&d->bd_, pp[2])) {
-        tok = 1;
-        d->cnt.token[txsz][ptype][d->is_inter][band][ctx][1]++;
+      nm[band][ctx][1]++;
+      while (!cats_vp9d_bin(&b, p[1])) {          /* zero tokens: the end is not signalled after them */
+        nt[band][ctx][0]++;
+        tc[pos] = 0;
+        dq = d->dq_cur[1];
+        if (++c >= count) goto done;
+        CV9_NEXT();
+      }
+      if (!cats_vp9d_bin(&b, p[2])) {
+        nt[band][ctx][1]++;
+        val = tok = 1;
       } else {
-        int px = (pp[2] - 1) / 2;
-        uint8_t par[8];
-        d->cnt.token[txsz][ptype][d->is_inter][band][ctx][2]++;
-        (void)px;
-        memcpy(par, d->pareto[pp[2]], 8);
-        if (!cats_vp9d_bd_read(&d->bd_, par[0])) {
-          if (!cats_vp9d_bd_read(&d->bd_, par[1])) tok = 2;
-          else tok = 3 + cats_vp9d_bd_read(&d->bd_, par[2]);
-        } else if (!cats_vp9d_bd_read(&d->bd_, par[3])) {
-          tok = 5 + cats_vp9d_bd_read(&d->bd_, par[4]);
-        } else if (!cats_vp9d_bd_read(&d->bd_, par[5])) {
-          tok = 7 + cats_vp9d_bd_read(&d->bd_, par[6]);
-        } else tok = 9 + cats_vp9d_bd_read(&d->bd_, par[7]);
+        const uint8_t *par = d->pareto[p[2]];
+        nt[band][ctx][2]++;
+        if (!cats_vp9d_bin(&b, par[0])) val = tok = !cats_vp9d_bin(&b, par[1]) ? 2 : 3 + cats_vp9d_bin(&b, par[2]);
+        else {
+          if (!cats_vp9d_bin(&b, par[3])) tok = 5 + cats_vp9d_bin(&b, par[4]);
+          else if (!cats_vp9d_bin(&b, par[5])) tok = 7 + cats_vp9d_bin(&b, par[6]);
+          else tok = 9 + cats_vp9d_bin(&b, par[7]);
+          const uint8_t *cat = cats_vp9d_cat_probs[cats_vp9d_extra_bits[tok][0]];
+          int extra = 0;
+          if (tok == CV9_DCT_VAL_CATEGORY6) for (int e = 0; e < d->bd - 8; e++) extra = extra << 1 | cats_vp9d_bd_read(&b, 255);
+          for (int e = 0; e < cats_vp9d_extra_bits[tok][1]; e++) extra = extra << 1 | cats_vp9d_bin(&b, cat[e]);
+          val = cats_vp9d_extra_bits[tok][2] + extra;
+        }
       }
       tc[pos] = cats_vp9d_energy_class[tok];
-      /* coefficient value */
-      if (tok < 5) val = tok;
-      else {
-        int cat = cats_vp9d_extra_bits[tok][0], ne = cats_vp9d_extra_bits[tok][1];
-        val = cats_vp9d_extra_bits[tok][2];
-        if (tok == CV9_DCT_VAL_CATEGORY6)
-          for (int e = 0; e < d->bd - 8; e++) val += cats_vp9d_bd_read(&d->bd_, 255) << (5 + d->bd - e);
-        for (int e = 0; e < ne; e++) val += cats_vp9d_bd_read(&d->bd_, cats_vp9d_cat_probs[cat][e]) << (ne - 1 - e);
-      }
       {
-        int64_t q = (int64_t)val * d->dq_cur[c == 0 ? 0 : 1];
-        if (txsz == CV9_TX_32X32) q /= 2;
-        if (cats_vp9d_bd_read(&d->bd_, 128)) q = -q;
-        d->coefs[pos] = (int32_t)q;
+        int64_t q = (int64_t)val * dq;
+        if (txsz == CV9_TX_32X32) q >>= 1;
+        d->coefs[pos] = (int32_t)(cats_vp9d_bin(&b, 128) ? -q : q);
       }
-      c++;
-      break;
+      last |= pos;
+      dq = d->dq_cur[1];
+      if (++c < count) CV9_NEXT();
     }
+  done:
+#undef CV9_NEXT
+    d->bd_ = b;
   }
-done:
-  *eob_out = c;
-  return c > 0;
+  *maxpos = last;
+  return c;
 }
 
-static inline void cats_vp9d_reconstruct(cats_vp9d *d, int plane, int x, int y, int txsz, int eob, const void *scan)
+static inline void cats_vp9d_reconstruct(cats_vp9d *d, int plane, int x, int y, int txsz, int eob, int maxpos)
 {
-  cats_vp9d_frame *f = d->cur;
-  int n = txsz + 2, n0 = 1 << n, maxv = (1 << d->bd) - 1, stride = f->stride[plane];
-  uint16_t *dst = f->p[plane] + (size_t)y * stride + x;
+  const cats_vp9d_frame *f = d->cur;
+  const int n = txsz + 2, n0 = 1 << n, maxv = (1 << d->bd) - 1, hbd = f->hbd;
+  const size_t stride = (size_t)f->stride[plane] << hbd;
+  uint8_t *dst = (uint8_t *)cats_vp9d_row(f, plane, (size_t)y) + ((size_t)x << hbd);
   if (eob == 1 && !d->lossless && d->tx_type == CV9_DCT_DCT) {
     /* DC only: every row/column stage reduces to a single multiply by cos(pi/4) */
     int sh = n + 2 < 6 ? n + 2 : 6;
     int dc = CV9_R2(CV9_R2((int64_t)d->coefs[0] * 11585, 14) * (int64_t)11585, 14);
     dc = CV9_R2(dc, sh);
     d->coefs[0] = 0;
-    for (int i = 0; i < n0; i++) {
-      uint16_t *row = dst + (size_t)i * stride;
-      for (int j = 0; j < n0; j++) {
-        int v = row[j] + dc;
-        row[j] = (uint16_t)(v < 0 ? 0 : v > maxv ? maxv : v);
-      }
+#ifdef CATS_SIMD128
+    if (!hbd) {
+      const __m128i up = _mm_set1_epi8((char)cats_vp9d_clamp(dc, 0, 255)), down = _mm_set1_epi8((char)cats_vp9d_clamp(-dc, 0, 255));
+      for (int i = 0; i < n0; i++, dst += stride)
+        for (int j = 0; j < n0; j += 16) {
+          int t = 0;
+          __m128i v;
+          if (n == 2) { memcpy(&t, dst, 4); v = _mm_cvtsi32_si128(t); }
+          else v = n == 3 ? _mm_loadl_epi64((const __m128i *)dst) : _mm_loadu_si128((const __m128i *)(dst + j));
+          cats_vp9d_st(dst + j, _mm_subs_epu8(_mm_adds_epu8(v, up), down), n0, 0);
+        }
+      return;
     }
+#endif
+    for (int i = 0; i < n0; i++, dst += stride)
+      for (int j = 0; j < n0; j++) cats_vp9d_put(dst, j, hbd, cats_vp9d_clamp(cats_vp9d_px(dst, j, hbd) + dc, 0, maxv));
     return;
   }
   {
-    int maxrow = 0;
-    if (txsz < 3) {
-      const uint8_t *sc = (const uint8_t *)scan;
-      for (int k = 0; k < eob; k++) if ((sc[k] >> n) > maxrow) maxrow = sc[k] >> n;
-    } else {
-      const uint16_t *sc = (const uint16_t *)scan;
-      for (int k = 0; k < eob; k++) if ((sc[k] >> n) > maxrow) maxrow = sc[k] >> n;
+    const int rows = (maxpos >> n) + 1;
+#ifdef CATS_SIMD128
+    if (!hbd && d->tx_type == CV9_DCT_DCT && !d->lossless) {
+      cats_vp9d_idct_add(d->coefs, n, rows, dst, (ptrdiff_t)stride);
+      memset(d->coefs, 0, sizeof(int32_t) * (size_t)n0 * (size_t)rows);
+      return;
     }
-    cats_vp9d_itx2d(d, d->coefs, n, d->tx_type, maxrow + 1);
+#endif
+    cats_vp9d_itx2d(d, d->coefs, n, d->tx_type, rows);
   }
-  for (int i = 0; i < n0; i++) {
-    uint16_t *row = dst + (size_t)i * stride;
-    const int32_t *c = d->coefs + i * n0;
-    for (int j = 0; j < n0; j++) {
-      int v = row[j] + c[j];
-      row[j] = (uint16_t)(v < 0 ? 0 : v > maxv ? maxv : v);
-    }
-  }
+  for (int i = 0; i < n0; i++, dst += stride)
+    for (int j = 0; j < n0; j++) cats_vp9d_put(dst, j, hbd, cats_vp9d_clamp(cats_vp9d_px(dst, j, hbd) + d->coefs[i * n0 + j], 0, maxv));
   memset(d->coefs, 0, sizeof(int32_t) * (size_t)n0 * n0);
 }
 
@@ -14186,6 +10596,11 @@ static inline void cats_vp9d_residual(cats_vp9d *d)
         for (int y = 0; y < h4; y++)
           for (int x = 0; x < w4; x++) cats_vp9d_predict_inter(d, plane, base_x + 4 * x, base_y + 4 * y, 4, 4, y * w4 + x);
       } else cats_vp9d_predict_inter(d, plane, base_x, base_y, w4 * 4, h4 * 4, 0);
+      if (d->skip) {
+        memset(d->above_nz[plane] + (base_x >> 2), 0, (size_t)w4);
+        memset(d->left_nz[plane] + (base_y >> 2), 0, (size_t)h4);
+        continue;
+      }
     }
     for (int y = 0; y < h4; y += step)
       for (int x = 0; x < w4; x += step) {
@@ -14196,11 +10611,10 @@ static inline void cats_vp9d_residual(cats_vp9d *d)
             cats_vp9d_predict_intra(d, plane, sx, sy, d->avail_l || x > 0, d->avail_u || y > 0, (x + step) < w4, txsz, mode);
           }
           if (!d->skip) {
-            int eob = 0;
-            const void *scan = NULL;
-            nonzero = cats_vp9d_tokens(d, plane, sx, sy, txsz, block_idx, &eob, &scan);
+            int maxpos, eob = cats_vp9d_tokens(d, plane, sx, sy, txsz, block_idx, &maxpos);
+            nonzero = eob > 0;
             d->eob_total += nonzero;
-            if (eob > 0) cats_vp9d_reconstruct(d, plane, sx, sy, txsz, eob, scan);
+            if (eob) cats_vp9d_reconstruct(d, plane, sx, sy, txsz, eob, maxpos);
           }
         }
         for (int i = 0; i < step; i++) {
@@ -14301,41 +10715,6 @@ static inline int cats_vp9d_tile_offset(int tile, int mis, int log2)
   return off < mis ? off : mis;
 }
 
-static inline int cats_vp9d_decode_tiles(cats_vp9d *d, const uint8_t *data, size_t sz)
-{
-  int tcols = 1 << d->tile_cols_log2, trows = 1 << d->tile_rows_log2;
-  for (int i = 0; i < 3; i++) memset(d->above_nz[i], 0, (size_t)d->ctx_cols_alloc);
-  memset(d->above_part, 0, (size_t)d->ctx_cols_alloc);
-  memset(d->above_segpred, 0, (size_t)d->ctx_cols_alloc);
-  for (int tr = 0; tr < trows; tr++)
-    for (int tc = 0; tc < tcols; tc++) {
-      int last = tr == trows - 1 && tc == tcols - 1;
-      size_t tsz;
-      if (last) tsz = sz;
-      else {
-        if (sz < 4) return -1;
-        tsz = ((size_t)data[0] << 24) | ((size_t)data[1] << 16) | ((size_t)data[2] << 8) | data[3];
-        data += 4;
-        sz -= 4;
-        if (tsz > sz) return -1;
-      }
-      d->mi_row_start = cats_vp9d_tile_offset(tr, d->mi_rows, d->tile_rows_log2);
-      d->mi_row_end = cats_vp9d_tile_offset(tr + 1, d->mi_rows, d->tile_rows_log2);
-      d->mi_col_start = cats_vp9d_tile_offset(tc, d->mi_cols, d->tile_cols_log2);
-      d->mi_col_end = cats_vp9d_tile_offset(tc + 1, d->mi_cols, d->tile_cols_log2);
-      if (cats_vp9d_bd_init(&d->bd_, data, tsz)) return -1;
-      for (int r = d->mi_row_start; r < d->mi_row_end; r += 8) {
-        for (int i = 0; i < 3; i++) memset(d->left_nz[i], 0, (size_t)d->ctx_rows_alloc);
-        memset(d->left_part, 0, (size_t)d->ctx_rows_alloc);
-        memset(d->left_segpred, 0, (size_t)d->ctx_rows_alloc);
-        for (int c = d->mi_col_start; c < d->mi_col_end; c += 8) cats_vp9d_decode_partition(d, r, c, CV9_BLOCK_64X64);
-      }
-      data += tsz;
-      sz -= tsz;
-    }
-  return 0;
-}
-
 /* ---------------- loop filter ---------------- */
 static inline void cats_vp9d_lf_frame_init(cats_vp9d *d)
 {
@@ -14369,8 +10748,9 @@ static inline void cats_vp9d_lf_frame_init(cats_vp9d *d)
 
 static inline int cats_vp9d_iabs(int v) { return v < 0 ? -v : v; }
 
-/* One edge sample set (q points at the first sample after the edge, st steps across it). */
-static inline void cats_vp9d_lf_sample(int bd, uint16_t *q, ptrdiff_t st, int filter_size, int limit, int blimit, int thresh)
+#ifndef CATS_SIMD128
+/* One line across an edge (q points at the first sample after the edge, st steps across it). */
+static inline void cats_vp9d_lf_line(int bd, int *q, ptrdiff_t st, int filter_size, int limit, int blimit, int thresh)
 {
   int bdsh = bd - 8;
   int q0 = q[0], q1 = q[st], q2 = q[2 * st], q3 = q[3 * st];
@@ -14393,12 +10773,12 @@ static inline void cats_vp9d_lf_sample(int bd, uint16_t *q, ptrdiff_t st, int fi
     filter = CV9_C4(filter + 3 * (qs0 - ps0));
     f1 = CV9_C4(filter + 4) >> 3;
     f2 = CV9_C4(filter + 3) >> 3;
-    q[0] = (uint16_t)(CV9_C4(qs0 - f1) + off);
-    q[-st] = (uint16_t)(CV9_C4(ps0 + f2) + off);
+    q[0] = (CV9_C4(qs0 - f1) + off);
+    q[-st] = (CV9_C4(ps0 + f2) + off);
     if (!hev) {
       filter = (f1 + 1) >> 1;
-      q[st] = (uint16_t)(CV9_C4(qs1 - filter) + off);
-      q[-2 * st] = (uint16_t)(CV9_C4(ps1 + filter) + off);
+      q[st] = (CV9_C4(qs1 - filter) + off);
+      q[-2 * st] = (CV9_C4(ps1 + filter) + off);
     }
 #undef CV9_C4
     return;
@@ -14425,98 +10805,375 @@ static inline void cats_vp9d_lf_sample(int bd, uint16_t *q, ptrdiff_t st, int fi
           sum += a[add + 8] - a[drop + 8];
         }
       }
-      for (int i = -7; i <= 6; i++) q[i * st] = (uint16_t)out[i + 7];
+      for (int i = -7; i <= 6; i++) q[i * st] = out[i + 7];
       return;
     }
   }
   /* 7-tap filter: out[i] = (a[i] + sum_{j=-3..3} a[clamp(i+j,-4,3)] + 4) >> 3 */
   {
     int a0 = p3, a1 = p2, a2 = p1, a3 = p0, a4 = q0, a5 = q1, a6 = q2, a7 = q3;
-    q[-3 * st] = (uint16_t)((a0 + a0 + a0 + 2 * a1 + a2 + a3 + a4 + 4) >> 3);
-    q[-2 * st] = (uint16_t)((a0 + a0 + a1 + 2 * a2 + a3 + a4 + a5 + 4) >> 3);
-    q[-st] = (uint16_t)((a0 + a1 + a2 + 2 * a3 + a4 + a5 + a6 + 4) >> 3);
-    q[0] = (uint16_t)((a1 + a2 + a3 + 2 * a4 + a5 + a6 + a7 + 4) >> 3);
-    q[st] = (uint16_t)((a2 + a3 + a4 + 2 * a5 + a6 + a7 + a7 + 4) >> 3);
-    q[2 * st] = (uint16_t)((a3 + a4 + a5 + 2 * a6 + a7 + a7 + a7 + 4) >> 3);
+    q[-3 * st] = ((a0 + a0 + a0 + 2 * a1 + a2 + a3 + a4 + 4) >> 3);
+    q[-2 * st] = ((a0 + a0 + a1 + 2 * a2 + a3 + a4 + a5 + 4) >> 3);
+    q[-st] = ((a0 + a1 + a2 + 2 * a3 + a4 + a5 + a6 + 4) >> 3);
+    q[0] = ((a1 + a2 + a3 + 2 * a4 + a5 + a6 + a7 + 4) >> 3);
+    q[st] = ((a2 + a3 + a4 + 2 * a5 + a6 + a7 + a7 + 4) >> 3);
+    q[2 * st] = ((a3 + a4 + a5 + 2 * a6 + a7 + a7 + a7 + 4) >> 3);
   }
 }
-
-static inline void cats_vp9d_loop_filter(cats_vp9d *d)
+/* the same on the samples of a picture */
+static inline void cats_vp9d_lf_sample(int bd, uint8_t *px, ptrdiff_t across, int filter_size, int limit, int blimit, int thresh)
 {
-  cats_vp9d_frame *f = d->cur;
-  cats_vp9d_lf_frame_init(d);
-  for (int row = 0; row < d->mi_rows; row += 8)
-    for (int col = 0; col < d->mi_cols; col += 8)
-      for (int plane = 0; plane < 3; plane++)
-        for (int pass = 0; pass < 2; pass++) {
-          int subx = plane ? d->ssx : 0, suby = plane ? d->ssy : 0;
-          int dx = pass == 0, dy = pass == 1;
-          int sub = pass == 0 ? subx : suby;
-          int edge_len = pass == 0 ? 64 >> suby : 64 >> subx;
-          int stride = f->stride[plane];
-          int step = pass == 0 ? 1 : stride;
-          (void)dx;
-          (void)dy;
-          int ulen = 8 >> (pass == 0 ? suby : subx);
-          ptrdiff_t along = pass == 0 ? stride : 1;
-          for (int edge = 0; edge < (16 >> sub); edge++)
-            for (int i = 0; i < edge_len; i += ulen) {
-              int x, y, loop_col, loop_row, msize, txsz, sbsize, skip, intra, block_edge, tx_edge, is32, on, apply, fsize, base_size;
-              int lvl, limit, blimit, thresh, shift;
-              cats_vp9d_mi *m;
-              if (pass == 0) {
-                x = col * 8 + edge * (4 << subx);
-                y = row * 8 + (i << suby);
-              } else {
-                x = col * 8 + (i << subx);
-                y = row * 8 + edge * (4 << suby);
-              }
-              if (x >= 8 * d->mi_cols || y >= 8 * d->mi_rows) continue;
-              if (pass == 0 && x == 0) continue;
-              if (pass == 1 && y == 0) continue;
-              loop_col = ((x >> 3) >> subx) << subx;
-              loop_row = ((y >> 3) >> suby) << suby;
-              m = cats_vp9d_mi_at(d, loop_row, loop_col);
-              msize = m->size;
-              txsz = m->tx;
-              if (plane > 0) {
-                if (msize < CV9_BLOCK_8X8) txsz = CV9_TX_4X4;
-                else {
-                  int t = cats_vp9d_max_txsize_lookup[cats_vp9d_ss_size_lookup[msize][d->ssx][d->ssy]];
-                  txsz = txsz < t ? txsz : t;
-                }
-              }
-              sbsize = sub == 0 ? msize : (msize > CV9_BLOCK_16X16 ? msize : CV9_BLOCK_16X16);
-              skip = m->skip;
-              intra = m->ref[0] <= CV9_INTRA_FRAME;
-              if (pass == 0) block_edge = (x & (8 * cats_vp9d_num_8x8_blocks_wide_lookup[sbsize] - 1)) == 0;
-              else block_edge = (y & (8 * cats_vp9d_num_8x8_blocks_high_lookup[sbsize] - 1)) == 0;
-              if (pass == 1 && subx == 1 && (d->mi_cols & 1) && (edge & 1) && (x + 8) >= d->mi_cols * 8) tx_edge = 0;
-              else tx_edge = (edge & ((1 << txsz) - 1)) == 0;
-              is32 = (edge & 7) == 0;
-              on = 1;
-              apply = block_edge || (tx_edge && intra) || (tx_edge && !skip);
-              (void)on;
-              if (!apply) continue;
-              base_size = (txsz == CV9_TX_4X4 && is32) ? CV9_TX_8X8 : (txsz < CV9_TX_16X16 ? txsz : CV9_TX_16X16);
-              fsize = base_size;
-              if (pass == 0 && subx == 1 && base_size == CV9_TX_16X16 && (x >> 3) == d->mi_cols - 1) fsize = CV9_TX_8X8;
-              else if (pass == 1 && suby == 1 && base_size == CV9_TX_16X16 && (y >> 3) == d->mi_rows - 1) fsize = CV9_TX_8X8;
-              {
-                int mode = m->ymode, mt = (mode == CV9_NEARESTMV || mode == CV9_NEARMV || mode == CV9_NEWMV) ? 1 : 0;
-                lvl = d->lvl_lookup[m->seg][m->ref[0] < 0 ? 0 : m->ref[0]][mt];
-              }
-              if (!lvl) continue;
-              (void)shift;
-              limit = d->lf_limit[lvl];
-              blimit = d->lf_blimit[lvl];
-              thresh = d->lf_thresh[lvl];
-              {
-                uint16_t *q = f->p[plane] + (size_t)(y >> suby) * stride + (x >> subx);
-                for (int k = 0; k < ulen; k++, q += along) cats_vp9d_lf_sample(d->bd, q, step, fsize, limit, blimit, thresh);
-              }
-            }
+  const int hbd = bd > 8, reach = filter_size >= CV9_TX_16X16 ? 8 : 4;
+  int a_[16], *q = a_ + 8;
+  for (int i = -reach; i < reach; i++) q[i] = cats_vp9d_px(px + ((i * across) * (1 << hbd)), 0, hbd);
+  cats_vp9d_lf_line(bd, q, 1, filter_size, limit, blimit, thresh);
+  for (int i = -reach; i < reach; i++) cats_vp9d_put(px + ((i * across) * (1 << hbd)), 0, hbd, q[i]);
+}
+#endif
+
+#ifdef CATS_SIMD128
+#define CV9_V __m128i
+static inline CV9_V cats_vp9d_vad(CV9_V a, CV9_V b) { return _mm_max_epi16(_mm_sub_epi16(a, b), _mm_sub_epi16(b, a)); }
+static inline CV9_V cats_vp9d_vsel(CV9_V m, CV9_V a, CV9_V b) { return _mm_or_si128(_mm_and_si128(m, a), _mm_andnot_si128(m, b)); }
+static inline int cats_vp9d_vany(CV9_V m)
+{
+  m = _mm_packs_epi32(m, m); /* masks are 0 or -1 */
+  return (_mm_cvtsi128_si32(m) | _mm_cvtsi128_si32(_mm_unpackhi_epi32(_mm_unpacklo_epi32(m, m), m))) != 0;
+}
+/* above 8 bits: n (4 or 8) samples along an edge; vert: the edge is vertical */
+static inline void cats_vp9d_lf_edge(int bd, uint16_t *q, int vert, ptrdiff_t stride, int n, int filter_size, int limit, int blimit, int thresh)
+{
+  const CV9_V one = _mm_set1_epi16((short)(1 << (bd - 8)));
+  CV9_V v[16], *s = v + 8, r[16], *o = r + 8, bad, hev, flat = _mm_setzero_si128(), wide = flat, ap, aq;
+  int first = filter_size >= CV9_TX_16X16 ? 8 : 4, reach = 0;
+#define CV9_LD(p) (n == 8 ? _mm_loadu_si128((const __m128i *)(p)) : _mm_loadl_epi64((const __m128i *)(p)))
+#define CV9_ST(p, x) do { if (n == 8) _mm_storeu_si128((__m128i *)(p), x); else _mm_storel_epi64((__m128i *)(p), x); } while (0)
+  if (vert) {
+    if (first == 8) {
+      for (int i = 0; i < 8; i++) {
+        v[i] = i < n ? _mm_loadu_si128((const __m128i *)(q + i * stride - 8)) : _mm_setzero_si128();
+        s[i] = i < n ? _mm_loadu_si128((const __m128i *)(q + i * stride)) : _mm_setzero_si128();
+      }
+      cats_vp9d_vtrans(v);
+      cats_vp9d_vtrans(s);
+    } else {
+      for (int i = 0; i < 8; i++) v[4 + i] = i < n ? _mm_loadu_si128((const __m128i *)(q + i * stride - 4)) : _mm_setzero_si128();
+      cats_vp9d_vtrans(v + 4);
+    }
+  } else for (int i = -first; i < first; i++) s[i] = CV9_LD(q + i * stride);
+  ap = cats_vp9d_vad(s[-2], s[-1]);
+  aq = cats_vp9d_vad(s[1], s[0]);
+  {
+    CV9_V m = _mm_max_epi16(ap, aq);
+    hev = _mm_cmpgt_epi16(m, _mm_set1_epi16((short)(thresh << (bd - 8))));
+    flat = m;
+    m = _mm_max_epi16(_mm_max_epi16(m, cats_vp9d_vad(s[-4], s[-3])), cats_vp9d_vad(s[-3], s[-2]));
+    m = _mm_max_epi16(_mm_max_epi16(m, cats_vp9d_vad(s[2], s[1])), cats_vp9d_vad(s[3], s[2]));
+    bad = _mm_cmpgt_epi16(m, _mm_set1_epi16((short)(limit << (bd - 8))));
+    m = _mm_add_epi16(_mm_slli_epi16(cats_vp9d_vad(s[-1], s[0]), 1), _mm_srli_epi16(cats_vp9d_vad(s[-2], s[1]), 1));
+    bad = _mm_or_si128(bad, _mm_cmpgt_epi16(m, _mm_set1_epi16((short)(blimit << (bd - 8)))));
+    if (n == 4) bad = _mm_unpacklo_epi64(bad, bad);
+    if (!cats_vp9d_vany(_mm_cmpeq_epi16(bad, _mm_setzero_si128()))) return;
+  }
+  {
+    const CV9_V lo = _mm_set1_epi16((short)-(1 << (bd - 1))), hi = _mm_set1_epi16((short)((1 << (bd - 1)) - 1)), off = _mm_set1_epi16((short)(0x80 << (bd - 8)));
+    CV9_V ps1 = _mm_sub_epi16(s[-2], off), ps0 = _mm_sub_epi16(s[-1], off), qs0 = _mm_sub_epi16(s[0], off), qs1 = _mm_sub_epi16(s[1], off), f, f1, f2, dq;
+#define CV9_CL(x) _mm_max_epi16(lo, _mm_min_epi16(hi, x))
+    f = _mm_and_si128(hev, CV9_CL(_mm_sub_epi16(ps1, qs1)));
+    dq = _mm_sub_epi16(qs0, ps0);
+    f = CV9_CL(_mm_add_epi16(f, _mm_add_epi16(dq, _mm_add_epi16(dq, dq))));
+    f1 = _mm_srai_epi16(CV9_CL(_mm_add_epi16(f, _mm_set1_epi16(4))), 3);
+    f2 = _mm_srai_epi16(CV9_CL(_mm_add_epi16(f, _mm_set1_epi16(3))), 3);
+    o[0] = _mm_add_epi16(CV9_CL(_mm_sub_epi16(qs0, f1)), off);
+    o[-1] = _mm_add_epi16(CV9_CL(_mm_add_epi16(ps0, f2)), off);
+    f = _mm_andnot_si128(hev, _mm_srai_epi16(_mm_add_epi16(f1, _mm_set1_epi16(1)), 1));
+    o[1] = _mm_add_epi16(CV9_CL(_mm_sub_epi16(qs1, f)), off);
+    o[-2] = _mm_add_epi16(CV9_CL(_mm_add_epi16(ps1, f)), off);
+#undef CV9_CL
+    reach = 2;
+  }
+  if (filter_size >= CV9_TX_8X8) {
+    CV9_V m = _mm_max_epi16(_mm_max_epi16(flat, cats_vp9d_vad(s[-3], s[-1])), cats_vp9d_vad(s[-4], s[-1]));
+    m = _mm_max_epi16(_mm_max_epi16(m, cats_vp9d_vad(s[2], s[0])), cats_vp9d_vad(s[3], s[0]));
+    flat = _mm_andnot_si128(_mm_or_si128(bad, _mm_cmpgt_epi16(m, one)), _mm_cmpeq_epi16(m, m));
+    if (cats_vp9d_vany(flat)) {
+      /* window sums of the 7-tap filter: (a[i] + sum_{j=-3..3} a[clamp(i + j)] + 4) >> 3 */
+      CV9_V sum = _mm_add_epi16(_mm_set1_epi16(4), _mm_add_epi16(_mm_slli_epi16(s[-4], 1), s[-4]));
+      o[-3] = s[-3]; o[2] = s[2];
+      sum = _mm_add_epi16(sum, _mm_add_epi16(_mm_add_epi16(s[-3], s[-2]), _mm_add_epi16(s[-1], s[0])));
+      for (int i = -3; i <= 2; i++) {
+        o[i] = cats_vp9d_vsel(flat, _mm_srli_epi16(_mm_add_epi16(sum, s[i]), 3), o[i]);
+        sum = _mm_add_epi16(sum, _mm_sub_epi16(s[i + 4 > 3 ? 3 : i + 4], s[i - 3 < -4 ? -4 : i - 3]));
+      }
+      reach = 3;
+      if (filter_size >= CV9_TX_16X16) {
+        m = _mm_setzero_si128();
+        for (int i = 4; i < 8; i++) m = _mm_max_epi16(m, _mm_max_epi16(cats_vp9d_vad(s[-1 - i], s[-1]), cats_vp9d_vad(s[i], s[0])));
+        wide = _mm_andnot_si128(_mm_cmpgt_epi16(m, one), flat);
+        if (cats_vp9d_vany(wide)) {
+          sum = _mm_add_epi16(_mm_set1_epi16(8), _mm_sub_epi16(_mm_slli_epi16(s[-8], 3), s[-8]));
+          for (int i = -7; i <= 0; i++) sum = _mm_add_epi16(sum, s[i]);
+          for (int i = -7; i <= 6; i++) {
+            o[i] = cats_vp9d_vsel(wide, _mm_srli_epi16(_mm_add_epi16(sum, s[i]), 4), i < -3 || i > 2 ? s[i] : o[i]);
+            sum = _mm_add_epi16(sum, _mm_sub_epi16(s[i + 8 > 7 ? 7 : i + 8], s[i - 7 < -8 ? -8 : i - 7]));
+          }
+          reach = 7;
         }
+      }
+    }
+  }
+  for (int i = -reach; i < reach; i++) o[i] = cats_vp9d_vsel(bad, s[i], o[i]);
+  if (!vert) {
+    for (int i = -reach; i < reach; i++) CV9_ST(q + i * stride, o[i]);
+    return;
+  }
+  if (reach == 7) {
+    o[-8] = s[-8]; o[7] = s[7];
+    cats_vp9d_vtrans(r);
+    cats_vp9d_vtrans(o);
+    for (int i = 0; i < n; i++) {
+      _mm_storeu_si128((__m128i *)(q + i * stride - 8), r[i]);
+      _mm_storeu_si128((__m128i *)(q + i * stride), o[i]);
+    }
+    return;
+  }
+  o[-4] = s[-4]; o[3] = s[3];
+  if (reach == 2) { o[-3] = s[-3]; o[2] = s[2]; }
+  cats_vp9d_vtrans(r + 4);
+  for (int i = 0; i < n; i++) _mm_storeu_si128((__m128i *)(q + i * stride - 4), r[4 + i]);
+#undef CV9_LD
+#undef CV9_ST
+}
+#undef CV9_V
+
+/* 8 bits: 16 samples along an edge; each lane has its limits and says whether it is filtered and may use the 7 and 15-tap filters */
+typedef struct { uint32_t lim[4], blim[4], thr[4], on[4], m8[4], m16[4]; } cats_vp9d_lanes;
+static inline __m128i cats_vp9d_ad8(__m128i a, __m128i b) { return _mm_or_si128(_mm_subs_epu8(a, b), _mm_subs_epu8(b, a)); }
+static inline __m128i cats_vp9d_sra3(__m128i a)
+{
+  const __m128i z = _mm_setzero_si128();
+  return _mm_packs_epi16(_mm_srai_epi16(_mm_unpacklo_epi8(z, a), 11), _mm_srai_epi16(_mm_unpackhi_epi8(z, a), 11));
+}
+/* out[i] = (a[i] + sum of a[i - r .. i + r] + round) >> shift for i = -r .. r - 1, indices clamped to -r - 1 .. r */
+CV9_AI void cats_vp9d_flat(const __m128i *s, __m128i *o, __m128i m, int r, int shift)
+{
+  const __m128i z = _mm_setzero_si128();
+  __m128i out[2][14];
+  for (int h = 0; h < 2; h++) {
+    __m128i a_[16], *a = a_ + r + 1, sum;
+    for (int i = -r - 1; i <= r; i++) a[i] = h ? _mm_unpackhi_epi8(s[i], z) : _mm_unpacklo_epi8(s[i], z);
+    sum = _mm_add_epi16(_mm_set1_epi16((short)(1 << (shift - 1))), _mm_sub_epi16(_mm_slli_epi16(a[-r - 1], shift - 1), a[-r - 1]));
+    for (int i = -r; i <= 0; i++) sum = _mm_add_epi16(sum, a[i]);
+    for (int i = -r; i < r; i++) {
+      out[h][i + r] = _mm_srli_epi16(_mm_add_epi16(sum, a[i]), shift);
+      sum = _mm_add_epi16(sum, _mm_sub_epi16(a[i + r + 1 > r ? r : i + r + 1], a[i - r < -r - 1 ? -r - 1 : i - r]));
+    }
+  }
+  for (int i = -r; i < r; i++) o[i] = cats_vp9d_vsel(m, _mm_packus_epi16(out[0][i + r], out[1][i + r]), o[i]);
+}
+static inline void cats_vp9d_lf16(uint8_t *q, int vert, ptrdiff_t stride, const cats_vp9d_lanes *l)
+{
+  const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi8(1), sign = _mm_set1_epi8((char)0x80);
+#define CV9_L(x) _mm_loadu_si128((const __m128i *)l->x)
+  const __m128i m16 = CV9_L(m16);
+  const int wide = _mm_movemask_epi8(m16) != 0;
+  __m128i v[16], *s = v + 8, n[16], *o = n + 8, ok, hev, flat, ap, aq, m;
+  int reach = 2;
+  if (vert) {
+    if (wide) { cats_t16x8(q - 8, stride, v); cats_t16x8(q, stride, s); }
+    else cats_t16x8(q - 4, stride, v + 4);
+  } else for (int i = wide ? -8 : -4; i < (wide ? 8 : 4); i++) s[i] = _mm_loadu_si128((const __m128i *)(q + i * stride));
+  ap = cats_vp9d_ad8(s[-2], s[-1]);
+  aq = cats_vp9d_ad8(s[1], s[0]);
+  flat = _mm_max_epu8(ap, aq);
+  m = _mm_max_epu8(_mm_max_epu8(flat, cats_vp9d_ad8(s[-4], s[-3])), cats_vp9d_ad8(s[-3], s[-2]));
+  m = _mm_max_epu8(_mm_max_epu8(m, cats_vp9d_ad8(s[2], s[1])), cats_vp9d_ad8(s[3], s[2]));
+  ok = _mm_subs_epu8(m, CV9_L(lim));
+  m = cats_vp9d_ad8(s[-1], s[0]);
+  m = _mm_adds_epu8(_mm_adds_epu8(m, m), _mm_srli_epi16(_mm_and_si128(cats_vp9d_ad8(s[-2], s[1]), _mm_set1_epi8((char)0xfe)), 1));
+  ok = _mm_and_si128(_mm_cmpeq_epi8(_mm_or_si128(ok, _mm_subs_epu8(m, CV9_L(blim))), zero), CV9_L(on));
+  if (!_mm_movemask_epi8(ok)) return;
+  hev = _mm_cmpeq_epi8(_mm_subs_epu8(flat, CV9_L(thr)), zero);      /* set where the variance is low */
+  m = _mm_max_epu8(_mm_max_epu8(flat, cats_vp9d_ad8(s[-3], s[-1])), cats_vp9d_ad8(s[-4], s[-1]));
+  m = _mm_max_epu8(_mm_max_epu8(m, cats_vp9d_ad8(s[2], s[0])), cats_vp9d_ad8(s[3], s[0]));
+  flat = _mm_and_si128(_mm_and_si128(_mm_cmpeq_epi8(_mm_subs_epu8(m, one), zero), ok), CV9_L(m8));
+  {
+    __m128i ps1 = _mm_xor_si128(s[-2], sign), ps0 = _mm_xor_si128(s[-1], sign), qs0 = _mm_xor_si128(s[0], sign), qs1 = _mm_xor_si128(s[1], sign), f, f1, d;
+    f = _mm_andnot_si128(hev, _mm_subs_epi8(ps1, qs1));
+    d = _mm_subs_epi8(qs0, ps0);
+    f = _mm_and_si128(_mm_adds_epi8(_mm_adds_epi8(_mm_adds_epi8(f, d), d), d), ok);
+    f1 = cats_vp9d_sra3(_mm_adds_epi8(f, _mm_set1_epi8(4)));
+    o[0] = _mm_xor_si128(_mm_subs_epi8(qs0, f1), sign);
+    o[-1] = _mm_xor_si128(_mm_adds_epi8(ps0, cats_vp9d_sra3(_mm_adds_epi8(f, _mm_set1_epi8(3)))), sign);
+    f = _mm_and_si128(_mm_xor_si128(_mm_avg_epu8(_mm_xor_si128(f1, sign), sign), sign), hev);   /* (f1 + 1) >> 1 */
+    o[1] = _mm_xor_si128(_mm_subs_epi8(qs1, f), sign);
+    o[-2] = _mm_xor_si128(_mm_adds_epi8(ps1, f), sign);
+  }
+  if (_mm_movemask_epi8(flat)) {
+    reach = 3;
+    o[-3] = s[-3];
+    o[2] = s[2];
+    cats_vp9d_flat(s, o, flat, 3, 3);
+    if (wide) {
+      m = zero;
+      for (int i = 4; i < 8; i++) m = _mm_max_epu8(m, _mm_max_epu8(cats_vp9d_ad8(s[-1 - i], s[-1]), cats_vp9d_ad8(s[i], s[0])));
+      m = _mm_and_si128(_mm_and_si128(_mm_cmpeq_epi8(_mm_subs_epu8(m, one), zero), flat), m16);
+      if (_mm_movemask_epi8(m)) {
+        reach = 7;
+        for (int i = 3; i < 8; i++) { o[i] = s[i]; o[-1 - i] = s[-1 - i]; }
+        cats_vp9d_flat(s, o, m, 7, 4);
+      }
+    }
+  }
+#undef CV9_L
+  if (!vert) {
+    for (int i = -reach; i < reach; i++) _mm_storeu_si128((__m128i *)(q + i * stride), o[i]);
+    return;
+  }
+  if (reach == 7) {
+    cats_t8x16(n, q - 8, stride);
+    cats_t8x16(o, q, stride);
+    return;
+  }
+  o[-4] = s[-4];
+  o[3] = s[3];
+  if (reach == 2) { o[-3] = s[-3]; o[2] = s[2]; }
+  cats_t8x16(o - 4, q - 4, stride);
+}
+#endif
+
+/* One pass (0: vertical edges, 1: horizontal edges) over one plane of a 64x64 superblock. A cell is the area of one
+ * 8x8 luma block (or of a 2x2 group of them in a subsampled direction); its two possible edges are 4 samples apart. */
+static inline void cats_vp9d_lf_pass(cats_vp9d *d, int row, int col, int plane, int pass)
+{
+  uint8_t size_at[16][8], lvl_at[16][8];    /* [edge][mode-info unit along it]: filter size + 1 or 0, level */
+  uint16_t used = 0;
+  const cats_vp9d_frame *f = d->cur;
+  const int subx = plane ? d->ssx : 0, suby = plane ? d->ssy : 0, sub = pass ? suby : subx;
+  const int stride = f->stride[plane], ulen = 8 >> (pass ? subx : suby);
+  const int rend = row + 8 < d->mi_rows ? row + 8 : d->mi_rows, cend = col + 8 < d->mi_cols ? col + 8 : d->mi_cols;
+  /* positions along the edges advance by one mode-info unit, positions across them by one cell */
+  for (int r = row; r < rend; r += pass ? 1 << suby : 1)
+    for (int c = col; c < cend; c += pass ? 1 : 1 << subx) {
+      const cats_vp9d_mi *m = cats_vp9d_mi_at(d, (r >> suby) << suby, (c >> subx) << subx);
+      const int mode = m->ymode, intra = m->ref[0] <= CV9_INTRA_FRAME, at = pass ? r : c, last = pass ? d->mi_rows - 1 : d->mi_cols - 1;
+      const int lvl = d->lvl_lookup[m->seg][m->ref[0] < 0 ? 0 : m->ref[0]][mode == CV9_NEARESTMV || mode == CV9_NEARMV || mode == CV9_NEWMV];
+      const int sbsize = !sub || m->size > CV9_BLOCK_16X16 ? m->size : CV9_BLOCK_16X16;
+      const int n = pass ? cats_vp9d_num_8x8_blocks_high_lookup[sbsize] : cats_vp9d_num_8x8_blocks_wide_lookup[sbsize];
+      const int block_edge = (at & (n - 1)) == 0, inner = intra || !m->skip, cell = (at - (pass ? row : col)) >> sub;
+      int tx = m->tx;
+      if (!lvl || !(block_edge || inner)) continue;
+      if (plane) {
+        if (m->size < CV9_BLOCK_8X8) tx = CV9_TX_4X4;
+        else {
+          int t = cats_vp9d_max_txsize_lookup[cats_vp9d_ss_size_lookup[m->size][d->ssx][d->ssy]];
+          tx = tx < t ? tx : t;
+        }
+      }
+      for (int k = 0; k < 2; k++) {
+        const int edge = cell * 2 + k, pos = at + (k << sub >> 1);        /* pos: mode-info unit that holds the edge */
+        int tx_edge = (edge & ((1 << tx) - 1)) == 0, size = tx < CV9_TX_16X16 ? tx : CV9_TX_16X16;
+        if (pos > last) break;
+        if (!pos && !k) continue;                                         /* picture border */
+        if (pass && subx && k && (d->mi_cols & 1) && c + 1 >= d->mi_cols) tx_edge = 0;
+        if (!((block_edge && !k) || (tx_edge && inner))) continue;
+        if (tx == CV9_TX_4X4 && !(edge & 7)) size = CV9_TX_8X8;
+        if (sub && size == CV9_TX_16X16 && pos == last) size = CV9_TX_8X8;
+        if (!(used >> edge & 1)) memset(size_at[edge], 0, 8);
+        used |= (uint16_t)(1u << edge);
+        size_at[edge][pass ? c - col : r - row] = (uint8_t)(size + 1);
+        lvl_at[edge][pass ? c - col : r - row] = (uint8_t)lvl;
+      }
+    }
+  for (int edge = 0; edge < 16; edge++) {
+    const ptrdiff_t along = pass ? 1 : stride, across = pass ? stride : 1;
+    uint8_t *base = (uint8_t *)cats_vp9d_row(f, plane, (size_t)((row * 8) >> suby)) + (((ptrdiff_t)((col * 8) >> subx) + edge * 4 * across) * (1 << f->hbd));
+    if (!(used >> edge & 1)) continue;
+#ifdef CATS_SIMD128
+    if (!f->hbd) {
+      const int units = 16 / ulen;
+      for (int u = 0; u < 8; u += units) {
+        cats_vp9d_lanes l;
+        int any = 0;
+        for (int i = 0; i < units; i++) any |= size_at[edge][u + i];
+        if (!any) continue;
+        for (int i = 0; i < 4; i++) {                                     /* groups of 4 samples */
+          const int at = u + (i * units >> 2), s = size_at[edge][at], v = s ? lvl_at[edge][at] : 0;
+          l.lim[i] = d->lf_limit[v] * 0x01010101u;
+          l.blim[i] = d->lf_blimit[v] * 0x01010101u;
+          l.thr[i] = d->lf_thresh[v] * 0x01010101u;
+          l.on[i] = 0u - (uint32_t)(s != 0);
+          l.m8[i] = 0u - (uint32_t)(s > CV9_TX_8X8);
+          l.m16[i] = 0u - (uint32_t)(s > CV9_TX_16X16);
+        }
+        cats_vp9d_lf16(base + u * ulen * along, !pass, stride, &l);
+      }
+      continue;
+    }
+#endif
+    for (int u = 0; u < 8; u++) {
+      const int s = size_at[edge][u], v = s ? lvl_at[edge][u] : 0;
+      uint8_t *q = base + (u * ulen * along) * (1 << f->hbd);
+      if (!s) continue;
+#ifdef CATS_SIMD128
+      cats_vp9d_lf_edge(d->bd, (uint16_t *)(void *)q, !pass, stride, ulen, s - 1, d->lf_limit[v], d->lf_blimit[v], d->lf_thresh[v]);
+#else
+      for (int i = 0; i < ulen; i++) cats_vp9d_lf_sample(d->bd, q + (i * along) * (1 << f->hbd), across, s - 1, d->lf_limit[v], d->lf_blimit[v], d->lf_thresh[v]);
+#endif
+    }
+  }
+}
+static inline void cats_vp9d_lf_row(cats_vp9d *d, int row)
+{
+  for (int col = 0; col < d->mi_cols; col += 8)
+    for (int plane = 0; plane < 3; plane++)
+      for (int pass = 0; pass < 2; pass++) cats_vp9d_lf_pass(d, row, col, plane, pass);
+}
+
+/* Decodes the tiles of a tile row side by side, one row of superblocks at a time. The loop filter follows one row behind, with its
+ * samples still in the cache: intra prediction of the next row needs the unfiltered samples of the last one only. */
+static inline int cats_vp9d_decode_tiles(cats_vp9d *d, const uint8_t *data, size_t sz)
+{
+  const int tcols = 1 << d->tile_cols_log2, trows = 1 << d->tile_rows_log2;
+  int lf_row = 0;
+  cats_vp9d_bool bd[64];
+  if (tcols > 64) return -1;
+  for (int i = 0; i < 3; i++) memset(d->above_nz[i], 0, (size_t)d->ctx_cols_alloc);
+  memset(d->above_part, 0, (size_t)d->ctx_cols_alloc);
+  memset(d->above_segpred, 0, (size_t)d->ctx_cols_alloc);
+  if (d->lf_level) cats_vp9d_lf_frame_init(d);
+  for (int tr = 0; tr < trows; tr++) {
+    for (int tc = 0; tc < tcols; tc++) {
+      size_t tsz = sz;
+      if (tr < trows - 1 || tc < tcols - 1) {
+        if (sz < 4) return -1;
+        tsz = ((size_t)data[0] << 24) | ((size_t)data[1] << 16) | ((size_t)data[2] << 8) | data[3];
+        data += 4;
+        sz -= 4;
+        if (tsz > sz) return -1;
+      }
+      if (cats_vp9d_bd_init(&bd[tc], data, tsz)) return -1;
+      data += tsz;
+      sz -= tsz;
+    }
+    d->mi_row_start = cats_vp9d_tile_offset(tr, d->mi_rows, d->tile_rows_log2);
+    d->mi_row_end = cats_vp9d_tile_offset(tr + 1, d->mi_rows, d->tile_rows_log2);
+    for (int r = d->mi_row_start; r < d->mi_row_end; r += 8) {
+      for (int tc = 0; tc < tcols; tc++) {
+        d->mi_col_start = cats_vp9d_tile_offset(tc, d->mi_cols, d->tile_cols_log2);
+        d->mi_col_end = cats_vp9d_tile_offset(tc + 1, d->mi_cols, d->tile_cols_log2);
+        d->bd_ = bd[tc];
+        for (int i = 0; i < 3; i++) memset(d->left_nz[i], 0, (size_t)d->ctx_rows_alloc);
+        memset(d->left_part, 0, (size_t)d->ctx_rows_alloc);
+        memset(d->left_segpred, 0, (size_t)d->ctx_rows_alloc);
+        for (int c = d->mi_col_start; c < d->mi_col_end; c += 8) cats_vp9d_decode_partition(d, r, c, CV9_BLOCK_64X64);
+        bd[tc] = d->bd_;
+      }
+      if (d->lf_level) for (; lf_row < r; lf_row += 8) cats_vp9d_lf_row(d, lf_row);
+    }
+  }
+  if (d->lf_level) for (; lf_row < d->mi_rows; lf_row += 8) cats_vp9d_lf_row(d, lf_row);
+  return 0;
 }
 
 /* ---------------- frame driver ---------------- */
@@ -14530,6 +11187,10 @@ static inline cats_vp9d *cats_vp9d_create(void)
       d->pareto[p][k] = (p & 1) ? cats_vp9d_pareto_table[x][k]
                                 : (uint8_t)((cats_vp9d_pareto_table[x][k] + cats_vp9d_pareto_table[x + 1][k]) >> 1);
     }
+  cats_vp9d_scan_init(d);
+#ifdef CATS_SSSE3_FN
+  d->ssse3 = __builtin_cpu_supports("ssse3") != 0;
+#endif
   return d;
 }
 
@@ -14538,6 +11199,11 @@ static inline void cats_vp9d_free(cats_vp9d *d)
   if (!d) return;
   for (int i = 0; i < 8; i++) cats_vp9d_frame_unref(&d->ref[i]);
   cats_vp9d_frame_unref(&d->cur);
+  while (d->spare) {
+    cats_vp9d_frame *f = d->spare;
+    d->spare = f->next;
+    cats_vp9d_frame_free(f);
+  }
   cats_vp9d_free_arrays(d);
   free(d);
 }
@@ -14562,7 +11228,7 @@ static inline int cats_vp9d_decode_frame(cats_vp9d *d, const uint8_t *data, size
     if (!ok) return -3;
   }
   if (!d->have_saved) return -3;
-  nf = cats_vp9d_frame_new(d->width, d->height, d->ssx, d->ssy, d->bd);
+  nf = cats_vp9d_frame_new(&d->spare, d->width, d->height, d->ssx, d->ssy, d->bd);
   if (!nf) return -5;
   cats_vp9d_frame_unref(&d->cur);
   d->cur = nf;
@@ -14587,7 +11253,6 @@ static inline int cats_vp9d_decode_frame(cats_vp9d *d, const uint8_t *data, size
   }
   memset(d->mi, 0, sizeof(cats_vp9d_mi) * (size_t)d->mi_cols * d->mi_rows);
   if (cats_vp9d_decode_tiles(d, data + hb + d->header_size, n - hb - d->header_size)) return -3;
-  if (d->lf_level) cats_vp9d_loop_filter(d);
   /* refresh probs */
   if (!d->err_res && !d->parallel) {
     cats_vp9d_probs *s = &d->saved[d->ctx_idx];
@@ -15070,9 +11735,9 @@ static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t
 #ifndef CATS_VPX_API_V1
 #define CATS_VPX_API_V1
 
-/* VP8 in IVF, encode only. opt->quality 1-100 (default 75). */
-static inline int cats_vpx_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+static inline int cats_vpx__video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n, int vp9)
 {
+  cats_vpx_vp9_ip_stats st9;
   cats_vpx_config c;
   cats_vpx_stats st;
   size_t i, fb, yb;
@@ -15098,9 +11763,24 @@ static inline int cats_vpx_video_encode(const cats_video *in, const cats_options
   for (i = 0; i < in->frames; i++) {
     cats__rgba_to_i420(in->rgba + i * fb, in->width, in->height, yuv + i * yb);
   }
-  rc = cats_vpx_encode_vp8_ivf(yuv, yb * in->frames, in->frames, &c, in->fps_num ? in->fps_num : 30, in->fps_den ? in->fps_den : 1, out, out_n, &st);
+  if (vp9) { /* key frame every 60 frames, motion search +-8 */
+    c.quant_index = (unsigned)((100 - quality) * 255 / 100);
+    rc = cats_vpx_encode_vp9_webm_ip(yuv, yb * in->frames, in->frames, &c, in->fps_num ? in->fps_num : 30, in->fps_num && in->fps_den ? in->fps_den : 1, 60, 8, out, out_n, &st9);
+  } else {
+    rc = cats_vpx_encode_vp8_ivf(yuv, yb * in->frames, in->frames, &c, in->fps_num ? in->fps_num : 30, in->fps_den ? in->fps_den : 1, out, out_n, &st);
+  }
   free(yuv);
   return rc ? CATS_ERR_ENCODE : CATS_OK;
+}
+/* VP8 in IVF; opt->quality 1-100 (default 75). Decodes with cats_vpx_video_decode(). */
+static inline int cats_vpx_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  return cats_vpx__video_encode(in, opt, out, out_n, 0);
+}
+/* VP9 with inter frames in WebM. */
+static inline int cats_vp9_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  return cats_vpx__video_encode(in, opt, out, out_n, 1);
 }
 
 /* ---- VP8 / VP9 video decode (IVF and WebM/Matroska input) ---- */
@@ -15297,12 +11977,7 @@ static inline int cats_vpx_video_decode(const uint8_t *src, size_t n, cats_video
       for (unsigned y = 0; y < ph; y++) {
         if (d8) memcpy(dst + (size_t)y * pw, d8->fr[0]->plane[pl] + (size_t)y * d8->fr[0]->stride[pl], pw);
         else {
-          const cats_vp9d_frame *f = d9->out;
-          int sh = f->bd - 8;
-          for (unsigned x = 0; x < pw; x++) {
-            unsigned xx = x, yy = y;
-            dst[(size_t)y * pw + x] = (uint8_t)(f->p[pl][(size_t)yy * f->stride[pl] + xx] >> sh);
-          }
+          cats_vp9d_row8(d9->out, pl, y, dst + (size_t)y * pw, pw);
         }
       }
     }
@@ -15321,7 +11996,7 @@ static inline int cats_vpx_video_decode(const uint8_t *src, size_t n, cats_video
                 unsigned pw = f->ssx ? cw : w, ph = f->ssy ? ch : h;
                 if (xx >= pw) xx = pw - 1;
                 if (yy >= ph) yy = ph - 1;
-                acc += f->p[pl][(size_t)yy * f->stride[pl] + xx] >> sh;
+                acc += (unsigned)cats_vp9d_px(cats_vp9d_row(f, pl, yy), (int)xx, f->hbd) >> sh;
                 cnt++;
               }
             dst[(size_t)y * cw + x] = (uint8_t)((acc + cnt / 2) / cnt);
@@ -15507,8 +12182,7 @@ static inline int cats_vpxs__rgba(cats_vpxs *v, uint8_t *rgba)
     for (unsigned y = 0; y < ph; y++) {
       if (v->d8) memcpy(dst + (size_t)y * pw, v->d8->fr[0]->plane[pl] + (size_t)y * v->d8->fr[0]->stride[pl], pw);
       else {
-        int sh = f9->bd - 8;
-        for (unsigned x = 0; x < pw; x++) dst[(size_t)y * pw + x] = (uint8_t)(f9->p[pl][(size_t)y * f9->stride[pl] + x] >> sh);
+        cats_vp9d_row8(f9, pl, y, dst + (size_t)y * pw, pw);
       }
     }
   }
@@ -15525,7 +12199,7 @@ static inline int cats_vpxs__rgba(cats_vpxs *v, uint8_t *rgba)
               unsigned pw = f9->ssx ? cw : w, ph = f9->ssy ? ch : h;
               if (xx >= pw) xx = pw - 1;
               if (yy >= ph) yy = ph - 1;
-              acc += f9->p[pl][(size_t)yy * f9->stride[pl] + xx] >> sh;
+              acc += (unsigned)cats_vp9d_px(cats_vp9d_row(f9, pl, yy), (int)xx, f9->hbd) >> sh;
               cnt++;
             }
           dst[(size_t)y * cw + x] = (uint8_t)((acc + cnt / 2) / cnt);

@@ -699,13 +699,17 @@ static inline int cats_gsm_audio_decode(const uint8_t *src, size_t n, cats_audio
   return rc;
 }
 
+/* Raw GSM 06.10 frames (.gsm). The codec is defined for 8 kHz mono only: convert first. */
 static inline int cats_gsm_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
-  (void)in;
   (void)opt;
-  (void)out;
-  (void)out_n;
-  return CATS_ERR_UNSUPPORTED;
+  if (!in || !in->pcm || !in->frames || !out || !out_n) return CATS_ERR_ARG;
+  if (in->channels != 1 || in->sample_rate != 8000) return CATS_ERR_UNSUPPORTED;
+  int16_t *pcm = cats__audio_s16(in);
+  if (!pcm) return CATS_ERR_NOMEM;
+  int rc = cats_gsm_encode(pcm, in->frames, 0, out, out_n);
+  free(pcm);
+  return rc == -2 ? CATS_ERR_NOMEM : rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 #endif /* CATS_GSM_API_V1 */
 

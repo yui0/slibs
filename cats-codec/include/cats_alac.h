@@ -117,10 +117,7 @@ static inline void cats_alac__bits(cats_alac__writer *b, uint32_t v, unsigned n)
     n -= count;
   }
 }
-static inline size_t cats_alac__bitlen(const cats_alac__writer *b)
-{
-  return b->n * 8 - (b->used ? 8 - b->used : 0);
-}
+
 static inline void cats_alac__align(cats_alac__writer *b)
 {
   if (b->used) cats_alac__bits(b, 0, 8 - b->used);
@@ -140,17 +137,13 @@ static inline void cats_alac__be32(uint8_t *p, uint32_t v)
  */
 static inline int64_t cats_alac__floor_shift(int64_t value, unsigned shift)
 {
-  if (!shift) return value;
-  return value >= 0 ? value / (INT64_C(1) << shift) :
-         -((-value + (INT64_C(1) << shift) -1) / (INT64_C(1) << shift));
+  return value >= 0 ? value >> shift : ~(~value >> shift);
 }
 static inline int32_t cats_alac__wrap(int64_t value, unsigned width)
 {
-  uint64_t mask = (UINT64_C(1) << width) -1u;
-  uint64_t u = (uint64_t)value & mask;
-  int64_t v = (int64_t)u;
-  if (u & (UINT64_C(1) << (width - 1))) v -= INT64_C(1) << width;
-  return (int32_t)v;
+  uint64_t sign = UINT64_C(1) << (width - 1);
+  uint64_t u = (uint64_t)value & (2 * sign - 1);
+  return (int32_t)((int64_t)(u ^ sign) - (int64_t)sign);
 }
 static inline int cats_alac__sign(int64_t value)
 {
@@ -160,7 +153,12 @@ static inline int cats_alac__sign(int64_t value)
 /* Produce exact adaptive prediction errors. coef[] is an in/out working copy
  * of the coefficients serialized in the packet. For order0/31 it is unused.
  * n may be a short tail; no warm-up access goes beyond n. */
-static void cats_alac__predict(const int32_t *src, int32_t *res, size_t n,
+#if defined(__GNUC__) || defined(__clang__)
+#define CATS_ALAC__INLINE static inline __attribute__((always_inline))
+#else
+#define CATS_ALAC__INLINE static inline
+#endif
+CATS_ALAC__INLINE void cats_alac__predict_order(const int32_t *src, int32_t *res, size_t n,
                                unsigned order, int16_t *coef, unsigned quant, unsigned width)
 {
   size_t i;
@@ -196,14 +194,31 @@ static void cats_alac__predict(const int32_t *src, int32_t *res, size_t n,
   }
 }
 
+/* The search only uses orders 1, 2, 4 and 8: constant orders let the FIR loops unroll. */
+static void cats_alac__predict(const int32_t *src, int32_t *res, size_t n,
+                               unsigned order, int16_t *coef, unsigned quant, unsigned width)
+{
+  switch (order) {
+  case 1: cats_alac__predict_order(src, res, n, 1, coef, quant, width); break;
+  case 2: cats_alac__predict_order(src, res, n, 2, coef, quant, width); break;
+  case 4: cats_alac__predict_order(src, res, n, 4, coef, quant, width); break;
+  case 8: cats_alac__predict_order(src, res, n, 8, coef, quant, width); break;
+  default: cats_alac__predict_order(src, res, n, order, coef, quant, width); break;
+  }
+}
+
 static inline unsigned cats_alac__log2(uint32_t v)
 {
+#if defined(__GNUC__) || defined(__clang__)
+  return v ? 31u - (unsigned)__builtin_clz(v) : 0;
+#else
   unsigned n = 0;
   while (v > 1) {
     v >>= 1;
     ++n;
   }
   return n;
+#endif
 }
 /* Golomb divisor 2^k-1 with a truncated binary remainder; escape is nine
  * one-bits followed directly by the fixed-width value, without a zero bit. */
@@ -211,14 +226,12 @@ static void cats_alac__rice_scalar(cats_alac__writer *b, uint32_t x,
                                    unsigned k, unsigned width)
 {
   uint32_t m = (UINT32_C(1) << k) -1u, q = x / m, r = x % m;
-  unsigned i;
   if (q >= 9) {
     cats_alac__bits(b, 511, 9);
     cats_alac__bits(b, x, width);
     return;
   }
-  for (i = 0; i < q; i++) cats_alac__bits(b, 1, 1);
-  cats_alac__bits(b, 0, 1);
+  cats_alac__bits(b, (2u << q) - 2u, q + 1);
   if (!r) cats_alac__bits(b, 0, k - 1);
   else cats_alac__bits(b, r + 1, k);
 }
@@ -304,8 +317,48 @@ static void cats_alac__lpc(const int32_t *src, unsigned n, unsigned order, unsig
   }
 }
 
+/* Exact bit count, without writing trial entropy payloads. */
+static size_t cats_alac__scalar_cost(uint32_t x, unsigned k, unsigned width)
+{
+  /* 2^32 / (2^k - 1) rounded up; exact quotients for x < 9 * (2^14 - 1), the rest is escaped */
+  static const uint32_t inverse[15] = {0, 0, 1431655766u, 613566757u, 286331154u, 138547333u, 68174085u, 33818641u,
+                                       16843010u, 8405025u, 4198405u, 2098177u, 1048833u, 524353u, 262161u};
+  uint32_t m = (1u << k) -1, q;
+  if (x >= 9 * m)return 9 + width;
+  q = k > 1 ? (uint32_t)((uint64_t)x * inverse[k] >> 32) : x;
+  return q + k + (x != q * m);
+}
+/* SIZE_MAX if the residual cannot be coded or costs `limit` bits or more. */
+static size_t cats_alac__rice_cost(const int32_t *res, unsigned n, unsigned width, unsigned mult, size_t limit)
+{
+  uint32_t history = 10, modifier = 0;
+  unsigned i = 0;
+  size_t cost = 0;
+  while (i < n) {
+    int64_t v = res[i++];
+    uint32_t x = (uint32_t)(v < 0 ? -v * 2 - 1 : v * 2);
+    unsigned k = cats_alac__log2((history >> 9) +3);
+    if (k > 14)k = 14;
+    if ((modifier && x == 65536) || x < modifier || cost >= limit)return SIZE_MAX;
+    cost += cats_alac__scalar_cost(x - modifier, k, width);
+    if (x > 65535)history = 65535;
+    else history += x * mult - ((history * mult) >> 9);
+    modifier = 0;
+    if (history < 128 && i < n) {
+      unsigned first = i, run;
+      while (i < n && !res[i] && i - first < 65535)i++;
+      run = i - first;
+      k = history ? 7 - cats_alac__log2(history) + ((history + 16) >> 6) : 8;
+      if (k > 14)k = 14;
+      cost += cats_alac__scalar_cost(run, k, 16);
+      modifier = run < 65535;
+      history = 0;
+    }
+  }
+  return cost < limit ? cost : SIZE_MAX;
+}
 static int cats_alac__choose_filter(const int32_t *src, int32_t *res, unsigned n,
-                                    unsigned width, cats_alac__writer *trial, cats_alac__filter *best)
+                                    unsigned width, cats_alac__filter *best)
 {
   static const unsigned orders[7] = {0, 1, 2, 4, 8, 4, 8};
   unsigned c;
@@ -319,7 +372,6 @@ static int cats_alac__choose_filter(const int32_t *src, int32_t *res, unsigned n
     unsigned order = orders[c];
     int16_t seed[8] = {0}, work[8];
     size_t cost;
-    int rc;
     if (order >= n) continue;
     if (c == 1) seed[0] = 512;
     else if (c == 2) {
@@ -333,12 +385,9 @@ static int cats_alac__choose_filter(const int32_t *src, int32_t *res, unsigned n
     }
     memcpy(work, seed, sizeof(work));
     cats_alac__predict(src, res, n, order, work, 9, width);
-    trial->n = 0;
-    trial->used = 0;
-    rc = cats_alac__rice(trial, res, n, width, 40);
-    if (trial->bad) return -2;
-    if (rc) continue;
-    cost = cats_alac__bitlen(trial) +16 * order;
+    cost = cats_alac__rice_cost(res, n, width, 40, best->bits);
+    if (cost == SIZE_MAX) continue;
+    cost += 16 * order;
     if (cost < best->bits) {
       best->bits = cost;
       best->order = order;
@@ -388,45 +437,10 @@ static int cats_alac__predict_safe(const int32_t *src, int32_t *res, unsigned n,
   }
   return 0;
 }
-/* Exact bit count, without writing trial entropy payloads. */
-static size_t cats_alac__scalar_cost(uint32_t x, unsigned k, unsigned width)
-{
-  uint32_t m = (1u << k) -1, q = x / m;
-  return q >= 9 ? 9 + width : q + k + (x % m != 0);
-}
-static size_t cats_alac__rice_cost(const int32_t *res, unsigned n, unsigned width, unsigned mult)
-{
-  uint32_t history = 10, modifier = 0;
-  unsigned i = 0;
-  size_t cost = 0;
-  while (i < n) {
-    int64_t v = res[i++];
-    uint32_t x = (uint32_t)(v < 0 ? -v * 2 - 1 : v * 2);
-    unsigned k = cats_alac__log2((history >> 9) +3);
-    if (k > 14)k = 14;
-    if ((modifier && x == 65536) || x < modifier)return SIZE_MAX;
-    cost += cats_alac__scalar_cost(x - modifier, k, width);
-    if (x > 65535)history = 65535;
-    else history += x * mult - ((history * mult) >> 9);
-    modifier = 0;
-    if (history < 128 && i < n) {
-      unsigned first = i, run;
-      while (i < n && !res[i] && i - first < 65535)i++;
-      run = i - first;
-      k = history ? 7 - cats_alac__log2(history) + ((history + 16) >> 6) : 8;
-      if (k > 14)k = 14;
-      cost += cats_alac__scalar_cost(run, k, 16);
-      modifier = run < 65535;
-      history = 0;
-    }
-  }
-  return cost;
-}
 static int cats_alac__choose_enhanced(const int32_t *src, int32_t *res, unsigned n,
-                                      unsigned width, cats_alac__writer *trial, cats_alac__filter *best)
+                                      unsigned width, cats_alac__filter *best)
 {
   unsigned c, quant, pb, order;
-  (void)trial;
   /* Baseline seeds followed by additional Levinson orders. */
   static const unsigned orders[] = {0, 1, 2, 4, 8, 4, 8, 1, 2, 3, 5, 6, 7};
   best->mode = 0;
@@ -453,7 +467,7 @@ static int cats_alac__choose_enhanced(const int32_t *src, int32_t *res, unsigned
       memcpy(work, seed, sizeof(work));
       if (cats_alac__predict_safe(src, res, n, order, work, quant, width))continue;
       for (pb = 1; pb <= 7; pb++) {
-        size_t cost = cats_alac__rice_cost(res, n, width, pb * 10);
+        size_t cost = cats_alac__rice_cost(res, n, width, pb * 10, best->bits);
         if (cost == SIZE_MAX)continue;
         cost += 16 * order;
         if (cost < best->bits) {
@@ -489,7 +503,7 @@ static void cats_alac__high_trial_mode(const int32_t *src, int32_t *res, unsigne
   if (cats_alac__predict_safe(src, res, n, order, work, quant, width))return;
   if (mode == 15)cats_alac__difference_residual(res, n, width);
   for (pb = 1; pb <= 7; pb++) {
-    size_t cost = cats_alac__rice_cost(res, n, width, pb * 10);
+    size_t cost = cats_alac__rice_cost(res, n, width, pb * 10, best->bits);
     if (cost == SIZE_MAX)continue;
     cost += 16u * order;
     if (cost < best->bits) {
@@ -562,9 +576,9 @@ static void cats_alac__scan_high(const int32_t *src, int32_t *res, unsigned n,
   }
 }
 static int cats_alac__choose_high(const int32_t *src, int32_t *res, unsigned n,
-                                  unsigned width, cats_alac__writer *trial, cats_alac__filter *best)
+                                  unsigned width, cats_alac__filter *best)
 {
-  if (cats_alac__choose_enhanced(src, res, n, width, trial, best))return -2;
+  if (cats_alac__choose_enhanced(src, res, n, width, best))return -2;
   cats_alac__scan_high(src, res, n, width, 0, best);
   return 0;
 }
@@ -665,8 +679,8 @@ static int cats_alac__element(cats_alac__writer *out, cats_alac__writer *trial,
       cats_alac__mix(l, r, u, v, n, mode);
       for (k = 0; k < ch; k++) {
         if (enhanced && k == 1 && mode > 1)current[k] = side_filter;
-        else if ((enhanced >= CATS_ALAC_ENCODE_HIGH_SEARCH) ? cats_alac__choose_high(k ? v : u, res, n, width, trial, &current[k]) :
-                 enhanced ? cats_alac__choose_enhanced(k ? v : u, res, n, width, trial, &current[k]) : cats_alac__choose_filter(k ? v : u, res, n, width, trial, &current[k]))return -2;
+        else if ((enhanced >= CATS_ALAC_ENCODE_HIGH_SEARCH) ? cats_alac__choose_high(k ? v : u, res, n, width, &current[k]) :
+                 enhanced ? cats_alac__choose_enhanced(k ? v : u, res, n, width, &current[k]) : cats_alac__choose_filter(k ? v : u, res, n, width, &current[k]))return -2;
         /* Cost the complete refined/cascade candidate before
          * choosing its mix and split. Reuse the identical side signal. */
         if (enhanced == CATS_ALAC_ENCODE_JOINT_SEARCH && !(k == 1 && mode > 1))
@@ -1542,11 +1556,7 @@ static inline int cats_alac_encode_m4a_ex(const int32_t *pcm, size_t scalar_samp
 {
   return cats_alac__encode_m4a(pcm, scalar_samples, cfg, out, bytes, stats, enhanced, 0);
 }
-static inline int cats_alac_encode_m4a_adaptive(const int32_t *pcm, size_t scalar_samples,
-    const cats_alac_config *cfg, uint8_t **out, size_t *bytes, cats_alac_stats *stats, unsigned enhanced, unsigned split_depth)
-{
-  return cats_alac__encode_m4a(pcm, scalar_samples, cfg, out, bytes, stats, enhanced, split_depth);
-}
+
 
 /* Existing output APIs keep the original search and serialized output. */
 static inline int cats_alac_encode_caf(const int32_t *pcm, size_t scalar_samples,
@@ -1554,11 +1564,7 @@ static inline int cats_alac_encode_caf(const int32_t *pcm, size_t scalar_samples
 {
   return cats_alac_encode_caf_ex(pcm, scalar_samples, cfg, out, bytes, stats, 0);
 }
-static inline int cats_alac_encode_m4a(const int32_t *pcm, size_t scalar_samples,
-                                       const cats_alac_config *cfg, uint8_t **out, size_t *bytes, cats_alac_stats *stats)
-{
-  return cats_alac_encode_m4a_ex(pcm, scalar_samples, cfg, out, bytes, stats, 0);
-}
+
 static inline int cats_alac_encode_packets_ex(const int32_t *pcm, size_t scalar_samples,
     const cats_alac_config *cfg, uint8_t **payload, size_t *payload_bytes,
     uint32_t **packet_sizes, size_t *packet_count, uint8_t cookie24[24], cats_alac_stats *stats, unsigned enhanced)
@@ -1859,93 +1865,7 @@ static inline int cats_alac_fmp4_init(cats_alac_fmp4_encoder *state,
   *bytes = b.n;
   return 0;
 }
-static inline int cats_alac_fmp4_push_grid_v1774(cats_alac_fmp4_encoder *state,
-    const int32_t *pcm, size_t scalar_samples, uint8_t **out, size_t *bytes, cats_alac_stats *stats, unsigned split_depth, unsigned mask)
-{
-  cats_alac__container b = {NULL, 0, 0, 0};
-  cats_alac_stats st;
-  uint8_t cookie[24],*payload = NULL;
-  uint32_t *sizes = NULL,*durations = NULL, fl;
-  size_t n = 0, packets = 0, moof, traf, box, offset, i;
-  uint64_t frames, left;
-  int rc;
-  if (!state || !out || !bytes || !pcm || !scalar_samples || !state->next_sequence || state->enhanced > CATS_ALAC_ENCODE_JOINT_SEARCH ||
-      cats_alac_stream_cookie(&state->config, cookie) || scalar_samples % state->config.channels)return -1;
-  frames = scalar_samples / state->config.channels;
-  fl = cats_alac__cread32(cookie);
-  if (mask > 3u || split_depth > CATS_ALAC_ADAPT_MAX_DEPTH || frames > (uint64_t)fl * (CATS_ALAC_FMP4_MAX_PACKETS >> split_depth) || state->samples > UINT64_MAX / 2 ||
-      frames > UINT64_MAX / 2 - state->samples)return -1;
-  rc = split_depth ? cats_alac_encode_packets_grid_v1774(pcm, scalar_samples, &state->config, &payload, &n, &sizes, &durations, &packets, cookie, &st, state->enhanced, split_depth, mask) :
-       cats_alac__packets(pcm, scalar_samples, &state->config, &payload, &n, &sizes, &packets, cookie, &st, state->enhanced);
-  if (rc)return rc;
-  rc = -2;
-  if (!packets || packets > CATS_ALAC_FMP4_MAX_PACKETS || n > UINT32_MAX - 8)goto done;
-  moof = cats_alac__cbox(&b, "moof");
-  box = cats_alac__cbox(&b, "mfhd");
-  cats_alac__cbe(&b, 0, 4);
-  cats_alac__cbe(&b, state->next_sequence, 4);
-  cats_alac__cend(&b, box);
-  traf = cats_alac__cbox(&b, "traf");
-  box = cats_alac__cbox(&b, "tfhd");
-  cats_alac__cbe(&b, 0x020000, 4);
-  cats_alac__cbe(&b, 1, 4);
-  cats_alac__cend(&b, box);
-  box = cats_alac__cbox(&b, "tfdt");
-  cats_alac__cbe(&b, 0x01000000, 4);
-  cats_alac__cbe(&b, state->samples * 2, 8);
-  cats_alac__cend(&b, box);
-  box = cats_alac__cbox(&b, "trun");
-  cats_alac__cbe(&b, 0x000301, 4);
-  cats_alac__cbe(&b, packets, 4);
-  offset = b.n;
-  cats_alac__cbe(&b, 0, 4);
-  left = frames;
-  for (i = 0; i < packets; i++) {
-    uint32_t count = durations ? durations[i] : left < fl ? (uint32_t)left : fl;
-    cats_alac__cbe(&b, count * 2, 4);
-    cats_alac__cbe(&b, sizes[i], 4);
-    left -= count;
-  }
-  cats_alac__cend(&b, box);
-  cats_alac__cend(&b, traf);
-  cats_alac__cend(&b, moof);
-  if (b.bad || left || b.n > INT32_MAX - 8)goto done;
-  cats_alac__be32(b.p + offset, (uint32_t)(b.n + 8));
-  box = cats_alac__cbox(&b, "mdat");
-  cats_alac__cput(&b, payload, n);
-  cats_alac__cend(&b, box);
-  if (b.bad)goto done;
-  state->samples += frames;
-  state->next_sequence++;
-  st.bytes = b.n;
-  *out = b.p;
-  *bytes = b.n;
-  if (stats) * stats = st;
-  b.p = NULL;
-  rc = 0;
-done: free(payload);
-  free(sizes);
-  free(durations);
-  free(b.p);
-  return rc;
-}
 
-static inline int cats_alac__fmp4_push(cats_alac_fmp4_encoder *state,
-                                       const int32_t *pcm, size_t scalar_samples, uint8_t **out, size_t *bytes, cats_alac_stats *stats, unsigned split_depth)
-{
-  return cats_alac_fmp4_push_grid_v1774(state, pcm, scalar_samples, out, bytes, stats, split_depth, 0);
-}
-static inline int cats_alac_fmp4_push(cats_alac_fmp4_encoder *state,
-                                      const int32_t *pcm, size_t scalar_samples, uint8_t **out, size_t *bytes, cats_alac_stats *stats)
-{
-  return cats_alac__fmp4_push(state, pcm, scalar_samples, out, bytes, stats, 0);
-}
-/* At most 64 emitted packets; supply <=64/(2^split_depth) configured blocks. */
-static inline int cats_alac_fmp4_push_adaptive(cats_alac_fmp4_encoder *state,
-    const int32_t *pcm, size_t scalar_samples, uint8_t **out, size_t *bytes, cats_alac_stats *stats, unsigned split_depth)
-{
-  return cats_alac__fmp4_push(state, pcm, scalar_samples, out, bytes, stats, split_depth);
-}
 
 /* v1412 native decoder. Original code; fixed-width prediction and Rice syntax
  * checked against Apple's published ALAC decoder and FFmpeg 7.1.1. */
@@ -1954,12 +1874,25 @@ typedef struct {
   size_t bits, at;
   int bad;
 } cats_alac__reader;
+/* The next bits (at least 57), first one on top; 64 bits must be left. */
+static inline uint64_t cats_alac__window(const cats_alac__reader *r)
+{
+  const uint8_t *p = r->p + (r->at >> 3);
+  uint64_t w = (uint64_t)p[0] << 56 | (uint64_t)p[1] << 48 | (uint64_t)p[2] << 40 | (uint64_t)p[3] << 32 |
+               (uint64_t)p[4] << 24 | (uint64_t)p[5] << 16 | (uint64_t)p[6] << 8 | p[7];
+  return w << (r->at & 7);
+}
 static uint32_t cats_alac__get(cats_alac__reader *r, unsigned n)
 {
   uint32_t v = 0;
   if (n > 32 || r->bad || n > r->bits - r->at) {
     r->bad = 1;
     return 0;
+  }
+  if (n && r->bits - r->at >= 64) {
+    uint64_t w = cats_alac__window(r);
+    r->at += n;
+    return (uint32_t)(w >> (64 - n));
   }
   while (n) {
     unsigned shift = (unsigned)(r->at & 7), k = 8 - shift;
@@ -1978,7 +1911,12 @@ static uint32_t cats_alac__read_scalar(cats_alac__reader *r, unsigned k, unsigne
     r->bad = 1;
     return 0;
   }
-  while (q < 9 && cats_alac__get(r, 1))q++;
+  if (!r->bad && r->bits - r->at >= 64) {              /* count the leading ones */
+    uint32_t zeros = ~(uint32_t)(cats_alac__window(r) >> 32) | 1u;
+    q = 31 - cats_alac__log2(zeros);
+    if (q > 9)q = 9;
+    r->at += q < 9 ? q + 1 : 9;
+  } else while (q < 9 && cats_alac__get(r, 1))q++;
   if (q == 9)return cats_alac__get(r, width);
   if (k == 1)return q;
   /* Truncated binary remainder, zero is encoded in k-1 bits. */
@@ -2772,6 +2710,36 @@ static inline int cats_alac_audio_decode(const uint8_t *src, size_t n, cats_audi
   out->bits = c.bit_depth;
   return CATS_OK;
 }
+/* ---- bit-exact widening shared by the lossless encoders (identical in each header; defined once) ---- */
+#ifndef CATS_COMMON_FIT_V1
+#define CATS_COMMON_FIT_V1
+/* PCM left-justified to a container of `bits` >= a->bits. Returns a->pcm itself when nothing has to move,
+ * else a malloc'd copy to free with cats__audio_unfit(). NULL: out of memory or a->bits > bits. */
+static inline const int32_t *cats__audio_fit(const cats_audio *a, unsigned bits)
+{
+  size_t i, n = a->frames * a->channels;
+  int32_t *o;
+  if (a->bits == bits) {
+    return a->pcm;
+  }
+  if (!a->bits || a->bits > bits) {
+    return NULL;
+  }
+  o = (int32_t *)malloc(n * sizeof *o + 4);
+  if (o) {
+    for (i = 0; i < n; i++) {
+      o[i] = (int32_t)((uint32_t)a->pcm[i] << (bits - a->bits));
+    }
+  }
+  return o;
+}
+static inline void cats__audio_unfit(const cats_audio *a, const int32_t *pcm)
+{
+  if (pcm != a->pcm) {
+    free((void *)pcm);
+  }
+}
+#endif /* CATS_COMMON_FIT_V1 */
 static inline int cats_alac_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
   cats_alac_config c;
@@ -2784,12 +2752,17 @@ static inline int cats_alac_audio_encode(const cats_audio *in, const cats_option
   c.channels = in->channels;
   c.bit_depth = in->bits <= 16 ? 16 : in->bits <= 20 ? 20 : in->bits <= 24 ? 24 : 32;
   c.frame_length = 4096;
-  if (cats_alac_encode_m4a_ex(in->pcm, in->frames * in->channels, &c, out, out_n, &st, 0)) {
-    return CATS_ERR_ENCODE;
+  const int32_t *pcm = cats__audio_fit(in, c.bit_depth);
+  if (!pcm) {
+    return CATS_ERR_NOMEM;
   }
-  return CATS_OK;
+  int rc = cats_alac_encode_m4a_ex(pcm, in->frames * in->channels, &c, out, out_n, &st, 0);
+  cats__audio_unfit(in, pcm);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 #endif /* CATS_ALAC_API_V1 */
+#ifndef CATS_ALAC_STREAM_V1
+#define CATS_ALAC_STREAM_V1
 
 /* ---- Streaming decode of ALAC in M4A: read what you need, seek anywhere (borrows `file`, which must stay valid) ----
  *   cats_alac_stream *s = cats_alac_stream_open(file, bytes, &info);   // info: channels/rate/bits/frames
@@ -2961,6 +2934,7 @@ static inline size_t cats_alac_stream_read(cats_alac_stream *s, size_t frames, i
   }
   return done;
 }
+#endif /* CATS_ALAC_STREAM_V1 */
 
 #undef CATS_ALAC__TAG
 /* ==== cats common API (end) ==== */

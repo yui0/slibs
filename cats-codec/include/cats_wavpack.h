@@ -83,17 +83,20 @@ static inline int32_t cats_wv_signed(uint32_t u)
 }
 static inline int64_t cats_wv_floor(int64_t x, unsigned n)
 {
-  int64_t d = (int64_t)1 << n;
-  return x >= 0 ? x / d : -1 - ((-1 - x) / d);
+  return x >= 0 ? x >> n : ~(~x >> n);
 }
 static inline unsigned cats_wv_width(uint32_t u)
 {
+#if defined(__GNUC__) || defined(__clang__)
+  return u ? 32u - (unsigned)__builtin_clz(u) : 0;
+#else
   unsigned n = 0;
   while (u) {
     u >>= 1;
     n++;
   }
   return n;
+#endif
 }
 static inline int cats_wv_grow(cats_wv_buf *b, size_t more)
 {
@@ -155,13 +158,15 @@ typedef struct cats_wv_bits {
 } cats_wv_bits;
 static inline void cats_wv_put(cats_wv_bits *s, uint32_t v, unsigned n)
 {
-  if (!n)return;
   s->acc |= (uint64_t)v << s->used;
   s->used += n;
-  while (s->used >= 8) {
-    cats_wv_byte(&s->b, (unsigned)s->acc);
-    s->acc >>= 8;
-    s->used -= 8;
+  if (s->used >= 8) {
+    int ok = cats_wv_grow(&s->b, 8);
+    do {
+      if (ok)s->b.p[s->b.n++] = (uint8_t)s->acc;
+      s->acc >>= 8;
+      s->used -= 8;
+    } while (s->used >= 8);
   }
 }
 static inline void cats_wv_finish(cats_wv_bits *s)
@@ -248,8 +253,8 @@ static inline uint32_t cats_wv_median(uint32_t m)
 static inline void cats_wv_adapt(uint32_t *m, unsigned i, int up)
 {
   uint32_t d = 128u >> i;
-  if (up) * m += ((*m + d) / d) * 5u;
-  else *m -= ((*m + d - 2) / d) * 2u;
+  if (up) * m += ((*m + d) >> (7 - i)) * 5u;
+  else *m -= ((*m + d - 2) >> (7 - i)) * 2u;
 }
 static inline unsigned cats_wv_class(const uint32_t *m, uint32_t x)
 {
@@ -310,11 +315,12 @@ static inline int cats_wv_entropy_encode(cats_wv_bits *s, const int32_t *v, size
 {
   cats_wv_model m;
   size_t i = 0;
-  int after_run = 0;
+  int after_run = 0, known = 0;
+  uint32_t next_class = 0; /* class of v[i], if the previous word already needed it */
   memset(&m, 0, sizeof(m));
   memcpy(m.m, seed, sizeof(m.m));
   while (i < n) {
-    unsigned c = (unsigned)(i % ch);
+    unsigned c = (unsigned)i & (ch - 1);        /* ch is 1 or 2 */
     uint32_t x, k, base, span;
     if (cats_wv_eligible(&m) && !after_run) {
       if (!v[i]) {
@@ -324,19 +330,26 @@ static inline int cats_wv_entropy_encode(cats_wv_bits *s, const int32_t *v, size
         memset(m.m, 0, sizeof(m.m));
         i = j;
         after_run = 1;
+        known = 0;
         continue;
       }
       cats_wv_extended(s, 0);
     }
     after_run = 0;
     x = cats_wv_mag(v[i]);
-    k = cats_wv_class(m.m[c], x);
+    k = known ? next_class : cats_wv_class(m.m[c], x);
+    known = 0;
     if (!cats_wv_interval(m.m[c], k, &base, &span) || x < base || x - base >= span)return 0;
     if (m.zero) {
       if (k)return 0;
       m.zero = 0;
     } else {
-      unsigned next = (i + 1 < n && cats_wv_class(m.m[(i + 1) % ch], cats_wv_mag(v[i + 1])) != 0);
+      unsigned next = 0;
+      if (i + 1 < n) {
+        next_class = cats_wv_class(m.m[(i + 1) & (ch - 1)], cats_wv_mag(v[i + 1]));
+        known = 1;
+        next = next_class != 0;
+      }
       if (k < m.one)return 0;
       cats_wv_prefix(s, 2 * (k - m.one) + next);
       m.one = next;
@@ -348,6 +361,79 @@ static inline int cats_wv_entropy_encode(cats_wv_bits *s, const int32_t *v, size
   }
   cats_wv_finish(s);
   return !s->b.err;
+}
+/* Bytes cats_wv_entropy_encode would emit, or SIZE_MAX if it would fail or reach `limit`.
+ * Same model, without storing anything: the encoder searches use it to rank candidates. */
+static inline size_t cats_wv_entropy_size(const int32_t *v, size_t n, unsigned ch, const uint32_t seed[2][3], size_t limit)
+{
+  uint32_t med[2][3];
+  uint64_t bits = 0, stop = limit > UINT64_MAX / 8 ? UINT64_MAX : (uint64_t)limit * 8;
+  unsigned one = 0, zero = 0, after_run = 0;
+  size_t i = 0;
+  memcpy(med, seed, sizeof(med));
+  while (i < n) {
+    uint32_t *m = med[i & (ch - 1)], x, k, off, span;      /* ch is 1 or 2 */
+    if (!one && !zero && med[0][0] < 2 && med[1][0] < 2 && !after_run) {
+      if (!v[i]) {
+        size_t j = i + 1;
+        unsigned w;
+        while (j < n && !v[j])j++;
+        w = cats_wv_width((uint32_t)(j - i));
+        bits += w > 1 ? 2 * w : w + 1;
+        memset(med, 0, sizeof(med));
+        i = j;
+        after_run = 1;
+        continue;
+      }
+      bits++;
+    }
+    after_run = 0;
+    if (bits >= stop)return SIZE_MAX;
+    x = cats_wv_mag(v[i]);
+    span = cats_wv_median(m[0]);
+    if (x < span) {
+      k = 0;
+      off = x;
+      cats_wv_adapt(m, 0, 0);
+    } else {
+      off = x - span;
+      cats_wv_adapt(m, 0, 1);
+      span = cats_wv_median(m[1]);
+      if (off < span) {
+        k = 1;
+        cats_wv_adapt(m + 1, 1, 0);
+      } else {
+        off -= span;
+        cats_wv_adapt(m + 1, 1, 1);
+        span = cats_wv_median(m[2]);
+        k = 2;
+        if (off >= span) {
+          k += off / span;
+          off %= span;
+        }
+        cats_wv_adapt(m + 2, 2, k > 2);
+      }
+    }
+    if (x - off > INT32_MAX || span > 0x8000000u)return SIZE_MAX;
+    if (zero)zero = 0;
+    else {
+      unsigned next = i + 1 < n && cats_wv_mag(v[i + 1]) >= cats_wv_median(med[(i + 1) & (ch - 1)][0]);
+      uint32_t u = 2 * (k - one) + next;
+      if (u < 16)bits += u + 1;
+      else {
+        unsigned w = cats_wv_width(u - 16);
+        bits += 17 + (w > 1 ? 2 * w : w + 1);
+      }
+      one = next;
+      zero = !next;
+    }
+    k = cats_wv_width(span - 1);
+    if (k)bits += k - (off < ((uint32_t)1 << k) - span);
+    bits++; /* sign */
+    i++;
+  }
+  if (bits > stop)return SIZE_MAX;
+  return (size_t)((bits + 15) / 16 * 2);
 }
 static inline int cats_wv_entropy_get(cats_wv_reader *r, cats_wv_model *m, unsigned c, int32_t *value)
 {
@@ -540,7 +626,9 @@ static inline int cats_wv_encode_block(cats_wv_buf *out, const int32_t *pcm, siz
   unsigned c, j, t, bj = 0, rate = cats_wv_rate_index(f->sample_rate), mag = 0, extra = f->bits == 32 ? 8 : 0, low_shift = 0, low_kind = 0, core_shift, fmax = 0, fflags = 0, fshift = 0;
   cats_wv_choice best_mode = {0, 0, 0};
   uint32_t crc = UINT32_MAX, xcrc = UINT32_MAX, seed[2][3];
-  uint8_t hdr[32], ent[12], best_ent[12], z[16] = {0};
+  uint8_t hdr[32], best_ent[12], z[16] = {0};
+  size_t bscore = SIZE_MAX;
+  unsigned best_seeded = 0;
   cats_wv_bits best;
   cats_wv_buf block;
   int32_t *v = NULL,*r = NULL;
@@ -614,36 +702,29 @@ static inline int cats_wv_encode_block(cats_wv_buf *out, const int32_t *pcm, siz
         if (w > mag)mag = w;
       }
     }
+  /* Measure every model without storing its bits, then encode only the winner. */
   for (j = 0; j < (ch == 2 ? 2u : 1u); j++)for (t = 0; t < sizeof(modes) / sizeof(modes[0]); t++) {
-      cats_wv_bits trial;
-      unsigned seeded;
-      cats_wv_choice mode = modes[t];
-      if (!cats_wv_residual(v, r, frames, ch, j, mode))continue;
+      unsigned seeded, lag = modes[t].term > 8 ? 2 : modes[t].term ? modes[t].term : 1;
+      size_t side = (size_t)2 * lag * ch;
+      if (!cats_wv_residual(v, r, frames, ch, j, modes[t]))continue;
       for (seeded = 0; seeded < 2; seeded++) {
-        size_t score, bscore;
-        unsigned lag = mode.term > 8 ? 2 : mode.term ? mode.term : 1, bestlag = best_mode.term > 8 ? 2 : best_mode.term ? best_mode.term : 1;
-        memset(&trial, 0, sizeof(trial));
-        if (seeded)cats_wv_seed(r, frames, ch, seed, ent);
-        else {
-          memset(seed, 0, sizeof(seed));
-          memset(ent, 0, sizeof(ent));
-        }
-        if (!cats_wv_entropy_encode(&trial, r, n, ch, (const uint32_t (*)[3])seed)) {
-          free(trial.b.p);
-          continue;
-        }
-        score = trial.b.n + 2u * lag * ch;
-        bscore = best.b.n + 2u * bestlag * ch;
-        if (!best.b.p || score < bscore) {
-          free(best.b.p);
-          best = trial;
-          best_mode = mode;
+        size_t size;
+        if (seeded)cats_wv_seed(r, frames, ch, seed, best_ent);
+        else memset(seed, 0, sizeof(seed));
+        size = cats_wv_entropy_size(r, n, ch, (const uint32_t (*)[3])seed, bscore > side ? bscore - side : 0);
+        if (size != SIZE_MAX && size + side < bscore) {
+          bscore = size + side;
+          best_mode = modes[t];
+          best_seeded = seeded;
           bj = j;
-          memcpy(best_ent, ent, sizeof(ent));
-        } else free(trial.b.p);
+        }
       }
     }
-  if (!best.b.p)goto done;
+  if (bscore == SIZE_MAX || !cats_wv_residual(v, r, frames, ch, bj, best_mode))goto done;
+  memset(seed, 0, sizeof(seed));
+  memset(best_ent, 0, sizeof(best_ent));
+  if (best_seeded)cats_wv_seed(r, frames, ch, seed, best_ent);
+  if (!cats_wv_entropy_encode(&best, r, n, ch, (const uint32_t (*)[3])seed))goto done;
   memset(hdr, 0, sizeof(hdr));
   memcpy(hdr, "wvpk", 4);
   cats_wv_w16(hdr + 8, 0x410);
@@ -1277,275 +1358,7 @@ static inline int cats_wavpack_decode_float_bits(const uint8_t *data, size_t byt
 {
   return cats_wv_decode_file(data, bytes, max_samples, pcm, frames, format, 1);
 }
-/* v1754: lossless multi-pass, exact false stereo and common zero bits.
- * The legacy block encoder remains the baseline; optional trials replace only
- * the decorrelation/entropy metadata and core flags, preserving WVX data. */
-typedef struct cats_wavpack_lossless_stats_v1754 {
-  size_t blocks, candidates, improved_blocks, cascade_blocks, cross_blocks;
-  size_t false_stereo_blocks, shifted_blocks, max_passes;
-  uint64_t baseline_bytes, selected_bytes;
-} cats_wavpack_lossless_stats_v1754;
-typedef struct cats_wv_mode_v1754 {
-  int term;
-  unsigned delta, weight;
-} cats_wv_mode_v1754;
-typedef struct cats_wv_chain_v1754 {
-  unsigned count;
-  cats_wv_mode_v1754 m[4];
-} cats_wv_chain_v1754;
-static inline int cats_wv_forward_v1754(const int32_t *src, int32_t *dst, unsigned frames, unsigned ch, cats_wv_mode_v1754 mode)
-{
-  size_t i;
-  int w[2] = {(int)mode.weight, (int)mode.weight};
-  int32_t prev[2] = {0, 0};
-  if (mode.term > 0) {
-    cats_wv_choice m = {(unsigned)mode.term, mode.delta, mode.weight};
-    return cats_wv_residual(src, dst, frames, ch, 0, m);
-  }
-  if (ch != 2 || mode.term < -3 || !mode.term)return 0;
-  for (i = 0; i < frames; i++) {
-    int32_t l = src[2 * i], r = src[2 * i + 1];
-    int32_t p = mode.term == -1 ? prev[1] : mode.term == -2 ? r : prev[1];
-    int32_t q = mode.term == -1 ? l : prev[0];
-    int64_t a = (int64_t)l - cats_wv_weighted(w[0], p), b = (int64_t)r - cats_wv_weighted(w[1], q);
-    if (a < -INT32_C(134217728) || a > INT32_C(134217727) || b < -INT32_C(134217728) || b > INT32_C(134217727))return 0;
-    dst[2 * i] = (int32_t)a;
-    dst[2 * i + 1] = (int32_t)b;
-    cats_wv_update(w, (int)mode.delta, p, (int32_t)a, 1);
-    cats_wv_update(w + 1, (int)mode.delta, q, (int32_t)b, 1);
-    prev[0] = l;
-    prev[1] = r;
-  }
-  return 1;
-}
-static inline void cats_wv_take_v1754(cats_wv_buf *best, cats_wv_buf *trial)
-{
-  if (!trial->err && trial->n && trial->n <= CATS_WAVPACK_LIMIT && (!best->p || trial->n < best->n)) {
-    free(best->p);
-    *best = *trial;
-    memset(trial, 0, sizeof(*trial));
-  }
-  free(trial->p);
-  memset(trial, 0, sizeof(*trial));
-}
-static inline void cats_wv_trial_v1754(const uint8_t *head, const cats_wv_block *b, const cats_wv_chain_v1754 *chain,
-                                       const int32_t *res, unsigned post, unsigned mag, uint32_t crc, unsigned joint, unsigned cross, unsigned seeded,
-                                       cats_wv_buf *best, cats_wavpack_lossless_stats_v1754 *st)
-{
-  cats_wv_bits bits;
-  cats_wv_buf trial = {NULL, 0, 0, 0};
-  uint32_t seed[2][3];
-  uint8_t ent[12], hdr[32], terms[4], weights[8], hist[128] = {0}, shift_info[4] = {0, 0, 0, 0};
-  unsigned i, c, ch = b->in_ch, h = 0;
-  size_t n = (size_t)b->frames * ch;
-  memset(&bits, 0, sizeof(bits));
-  if (seeded)cats_wv_seed(res, b->frames, ch, seed, ent);
-  else {
-    memset(seed, 0, sizeof(seed));
-    memset(ent, 0, sizeof(ent));
-  }
-  st->candidates++;
-  if (!cats_wv_entropy_encode(&bits, res, n, ch, (const uint32_t (*)[3])seed)) {
-    free(bits.b.p);
-    return;
-  }
-  for (i = 0; i < chain->count; i++) {
-    const cats_wv_mode_v1754 *m = chain->m + i;
-    unsigned lag = m->term > 8 ? 2 : m->term < 0 ? 1 : (unsigned)m->term;
-    terms[i] = (uint8_t)(m->term + 5 + 32 * (int)m->delta);
-    for (c = 0; c < ch; c++)weights[i * ch + c] = (uint8_t)(m->weight ? 127 : 0);
-    h += 2 * lag * ch;
-  }
-  memcpy(hdr, head, 32);
-  cats_wv_w32(hdr + 24, (b->flags & ~(UINT32_C(0x007fe030))) | (joint ? 16u : 0u) | (cross ? 32u : 0u) | (post ? 256u : 0u) | (mag << 18));
-  cats_wv_w32(hdr + 28, crc);
-  cats_wv_append(&trial, hdr, 32);
-  if (b->m[0x27].p)cats_wv_meta(&trial, 0x27, b->m[0x27].p, b->m[0x27].n);
-  if (b->m[13].p)cats_wv_meta(&trial, 13, b->m[13].p, b->m[13].n);
-  cats_wv_meta(&trial, 2, terms, chain->count);
-  cats_wv_meta(&trial, 3, weights, chain->count * ch);
-  cats_wv_meta(&trial, 4, hist, h);
-  cats_wv_meta(&trial, 5, ent, ch * 6);
-  if (b->m[8].p)cats_wv_meta(&trial, 8, b->m[8].p, b->m[8].n);
-  if (post) {
-    shift_info[1] = (uint8_t)post;
-    cats_wv_meta(&trial, 9, shift_info, 4);
-  } else if (b->m[9].p)cats_wv_meta(&trial, 9, b->m[9].p, b->m[9].n);
-  cats_wv_meta(&trial, 10, bits.b.p, bits.b.n);
-  if (b->m[12].p)cats_wv_meta(&trial, 12, b->m[12].p, b->m[12].n);
-  free(bits.b.p);
-  if (!trial.err && trial.n <= CATS_WAVPACK_LIMIT)cats_wv_w32(trial.p + 4, (uint32_t)(trial.n - 8));
-  cats_wv_take_v1754(best, &trial);
-}
-static inline void cats_wv_optimize_block_v1754(const cats_wv_buf *base, const int32_t *pcm, size_t index,
-    unsigned stride, unsigned start, unsigned effort, cats_wv_buf *best, cats_wavpack_lossless_stats_v1754 *st)
-{
-  /* Small deterministic bank: first/second order, delayed, cascaded,
-   * and cross-channel predictors. Actual emitted metadata + entropy size
-   * is evaluated; the original complete block is always a candidate. */
-  static const cats_wv_chain_v1754 chains[] = {
-    {1, {{1, 0, 1024}}}, {1, {{17, 0, 1024}}}, {1, {{18, 0, 1024}}}, {1, {{1, 2, 1024}}}, {1, {{17, 2, 1024}}}, {1, {{18, 2, 1024}}},
-    {2, {{1, 0, 1024}, {1, 0, 1024}}}, {2, {{17, 0, 1024}, {1, 0, 1024}}}, {2, {{17, 0, 1024}, {17, 0, 1024}}},
-    {2, {{18, 2, 1024}, {1, 2, 1024}}}, {2, {{17, 2, 1024}, {2, 2, 1024}}}, {2, {{17, 0, 1024}, {8, 0, 1024}}},
-    {2, {{1, 0, 1024}, {8, 0, 1024}}}, {2, {{2, 0, 1024}, {2, 0, 1024}}}, {2, {{18, 0, 1024}, {4, 0, 1024}}},
-    {3, {{1, 0, 1024}, {1, 0, 1024}, {1, 0, 1024}}}, {3, {{17, 0, 1024}, {1, 0, 1024}, {2, 0, 1024}}},
-    {3, {{17, 0, 1024}, {17, 0, 1024}, {1, 0, 1024}}}, {3, {{17, 2, 1024}, {18, 2, 1024}, {4, 2, 0}}},
-    {4, {{17, 0, 1024}, {17, 0, 1024}, {1, 0, 1024}, {8, 0, 1024}}}, {4, {{18, 2, 1024}, {18, 2, 1024}, {2, 2, 0}, {4, 2, 0}}},
-    {1, {{-1, 2, 1024}}}, {1, {{-2, 2, 1024}}}, {1, {{-3, 2, 1024}}},
-    {2, {{-1, 2, 1024}, {17, 0, 1024}}}, {2, {{-2, 2, 1024}, {17, 0, 1024}}}, {2, {{-3, 2, 1024}, {17, 0, 1024}}},
-    {2, {{17, 0, 1024}, {-1, 2, 1024}}}, {2, {{17, 0, 1024}, {-2, 2, 1024}}}, {2, {{17, 0, 1024}, {-3, 2, 1024}}},
-    {3, {{-1, 2, 1024}, {17, 0, 1024}, {1, 0, 1024}}}, {3, {{-2, 2, 1024}, {17, 0, 1024}, {1, 0, 1024}}}
-  };
-  cats_wv_block b;
-  int32_t *v = NULL,*a = NULL,*r = NULL;
-  unsigned ch, post = 0, common = 0, ext = 0, fmode, fs = 0, fmax = 0, mode, ci, joint, k, c;
-  size_t i, n;
-  uint32_t ored = 0;
-  if (cats_wv_parse(base->p, base->n, &b) || !b.frames)return;
-  ch = b.in_ch;
-  n = (size_t)b.frames * ch;
-  fmode = (b.flags & 128) != 0;
-  v = (int32_t*)malloc(n * sizeof(*v));
-  a = (int32_t*)malloc(n * sizeof(*a));
-  r = (int32_t*)malloc(n * sizeof(*r));
-  if (!v || !a || !r)goto done;
-  if (fmode) {
-    fs = b.m[8].p[1];
-    fmax = b.m[8].p[2];
-  } else if (b.m[9].p)ext = b.m[9].p[0] + b.m[9].p[1] + b.m[9].p[2] + b.m[9].p[3];
-  else {
-    for (i = 0; i < b.frames; i++)for (c = 0; c < ch; c++)ored |= (uint32_t)pcm[(index + i) * stride + start + c];
-    while (common + 1 < b.bits && !(ored & (UINT32_C(1) << common)))common++;
-  }
-  for (mode = 0; mode < (common ? 2u : 1u); mode++) {
-    unsigned mag = 0;
-    uint32_t crc = UINT32_MAX;
-    post = mode ? common : 0;
-    for (i = 0; i < b.frames; i++)for (c = 0; c < ch; c++) {
-        int32_t x = pcm[(index + i) * stride + start + c];
-        int32_t q = fmode ? (int32_t)cats_wv_floor(cats_wv_fcore((uint32_t)x, fmax), fs) : (int32_t)cats_wv_floor(x, ext + post);
-        unsigned w = cats_wv_width(cats_wv_mag(q));
-        v[i * ch + c] = q;
-        crc = crc * 3u+(uint32_t)q;
-        if (w > mag)mag = w;
-      }
-    for (joint = 0; joint < (ch == 2 ? 2u : 1u); joint++)for (ci = 0; ci < (effort == 1 ? 15u : (unsigned)(sizeof(chains) / sizeof(chains[0]))); ci++) {
-        const cats_wv_chain_v1754 *chain = chains + ci;
-        const int32_t *src = a;
-        int32_t *dst = r;
-        unsigned cross = 0;
-        if (ch == 1 && chain->m[0].term < 0)continue;
-        for (i = 0; i < b.frames; i++) {
-          a[i * ch] = v[i * ch];
-          if (ch == 2) {
-            a[2 * i + 1] = v[2 * i + 1];
-            if (joint) {
-              a[2 * i] -= a[2 * i + 1];
-              a[2 * i + 1] += (int32_t)cats_wv_floor(a[2 * i], 1);
-            }
-          }
-        }
-        for (k = 0; k < chain->count; k++) {
-          if (chain->m[k].term < 0) {
-            if (ch != 2)break;
-            cross = 1;
-          }
-          if (!cats_wv_forward_v1754(src, dst, b.frames, ch, chain->m[k]))break;
-          src = dst;
-          dst = dst == a ? r : a;
-        }
-        if (k != chain->count)continue;
-        for (k = 0; k < 2; k++)cats_wv_trial_v1754(base->p, &b, chain, src, post, mag, crc, joint, cross, k, best, st);
-      }
-  }
-done: free(v);
-  free(a);
-  free(r);
-}
-/* effort 0: exact legacy bytes; 1: <=2-pass + common bits + false stereo;
- * 2: <=4-pass + cross-channel. max_bytes=0 means no additional cap.
- * New API publishes output and stats only on success. Caller frees output. */
-static inline int cats_wavpack_encode_lossless_v1754(const int32_t *pcm, size_t frames, const cats_wavpack_format *f,
-    unsigned float_mode, unsigned effort, size_t max_bytes, uint8_t **output, size_t *bytes, cats_wavpack_lossless_stats_v1754 *stats)
-{
-  cats_wv_buf out = {NULL, 0, 0, 0};
-  cats_wavpack_lossless_stats_v1754 st;
-  size_t i, at;
-  unsigned block, ch, start, flags;
-  uint32_t mask;
-  int rc = CATS_WAVPACK_INVALID;
-  if (!output || !bytes || !pcm || !cats_wv_valid(f) || float_mode > 1 || effort > 2 || (float_mode && f->bits != 32) || !frames || frames >= UINT32_MAX || frames > SIZE_MAX / f->channels / sizeof(*pcm))return rc;
-  for (i = 0; i < frames * f->channels; i++)if (!cats_wv_inrange(pcm[i], f->bits))return rc;
-  memset(&st, 0, sizeof(st));
-  mask = f->channel_mask ? f->channel_mask : cats_wv_default_mask(f->channels);
-  block = f->block_frames ? f->block_frames : 8192;
-  for (at = 0; at < frames; at += block) {
-    unsigned count = (unsigned)((frames - at < block) ? frames - at : block);
-    for (start = 0; start < f->channels; start += ch) {
-      cats_wv_buf base = {NULL, 0, 0, 0}, best = {NULL, 0, 0, 0}, mono = {NULL, 0, 0, 0};
-      cats_wv_block b;
-      size_t baseline;
-      ch = f->channels == 2 ? 2 : cats_wv_pair(mask, start, f->channels);
-      flags = (start == 0 ? 0x800u : 0) | (start + ch == f->channels ? 0x1000u : 0);
-      rc = cats_wv_encode_block(&base, pcm, at, count, (unsigned)frames, f, start, ch, flags, mask, float_mode);
-      if (rc) {
-        free(base.p);
-        goto fail;
-      }
-      baseline = base.n;
-      st.baseline_bytes += baseline;
-      st.blocks++;
-      if (effort) {
-        cats_wv_optimize_block_v1754(&base, pcm, at, f->channels, start, effort, &best, &st);
-        if (ch == 2) {
-          for (i = 0; i < count; i++)if (pcm[(at + i) * f->channels + start] != pcm[(at + i) * f->channels + start + 1])break;
-          if (i == count && !cats_wv_encode_block(&mono, pcm, at, count, (unsigned)frames, f, start, 1, flags, mask, float_mode)) {
-            cats_wv_w32(mono.p + 24, (cats_wv_r32(mono.p + 24) & ~4u) | UINT32_C(0x40000000));
-            cats_wv_optimize_block_v1754(&mono, pcm, at, f->channels, start, effort, &best, &st);
-            cats_wv_take_v1754(&best, &mono);
-          }
-          free(mono.p);
-        }
-      }
-      /* Legacy wins ties. */
-      if (!best.p || best.n >= base.n) {
-        free(best.p);
-        best = base;
-        memset(&base, 0, sizeof(base));
-      }
-      free(base.p);
-      if (cats_wv_parse(best.p, best.n, &b)) {
-        free(best.p);
-        rc = CATS_WAVPACK_CORRUPT;
-        goto fail;
-      }
-      if (best.n < baseline)st.improved_blocks++;
-      if (b.m[2].n > 1)st.cascade_blocks++;
-      if (b.m[2].n > st.max_passes)st.max_passes = b.m[2].n;
-      if (b.flags & 32)st.cross_blocks++;
-      if (b.flags & UINT32_C(0x40000000))st.false_stereo_blocks++;
-      if (b.bits < 32 && b.m[9].p && b.m[9].p[1])st.shifted_blocks++;
-      if (max_bytes && (out.n > max_bytes || best.n > max_bytes - out.n)) {
-        free(best.p);
-        rc = CATS_WAVPACK_MEMORY;
-        goto fail;
-      }
-      cats_wv_append(&out, best.p, best.n);
-      free(best.p);
-      if (out.err) {
-        rc = out.err;
-        goto fail;
-      }
-    }
-  }
-  st.selected_bytes = out.n;
-  *output = out.p;
-  *bytes = out.n;
-  if (stats) * stats = st;
-  return 0;
-fail: free(out.p);
-  return rc;
-}
+
 
 /* v1421: WavPack 4/5 hybrid integer PCM, bitrate-adaptive binary interval
  * refinement, separate correction stream and closed-loop decorrelation.
@@ -3221,177 +3034,8 @@ static inline int cats_wavpack_dff_read(const uint8_t *p, size_t n, size_t cap, 
 #define CATS_WAVPACK_STREAM_FLOAT 1u
 #define CATS_WAVPACK_STREAM_HYBRID 2u
 #define CATS_WAVPACK_STREAM_DSD 3u
-typedef struct cats_wavpack_stream_v1772 {
-  cats_wavpack_format pcm;
-  cats_wavpack_dsd_format dsd;
-  cats_wavpack_hybrid_options hybrid;
-  unsigned mode, effort, paired, block_frames, status;
-  uint32_t total, position;
-  uint64_t main_bytes, correction_bytes;
-} cats_wavpack_stream_v1772;
-typedef struct cats_wavpack_stream_packet_v1772 {
-  uint8_t *main, *correction;
-  size_t main_bytes, correction_bytes;
-  uint32_t index, frames;
-  cats_wavpack_lossless_stats_v1754 lossless;
-  cats_wavpack_hybrid_stats hybrid;
-  cats_wavpack_dsd_stats dsd;
-} cats_wavpack_stream_packet_v1772;
-static inline void cats_wavpack_stream_packet_free_v1772(cats_wavpack_stream_packet_v1772 *p)
-{
-  if (p) {
-    free(p->main);
-    free(p->correction);
-    memset(p, 0, sizeof(*p));
-  }
-}
-/* total_frames=0 means unknown. UINT32_MAX is the unknown-total sentinel. */
-static inline int cats_wavpack_stream_init_pcm_v1772(cats_wavpack_stream_v1772 *s,
-    const cats_wavpack_format *f, unsigned mode, unsigned effort,
-    const cats_wavpack_hybrid_options *hybrid, unsigned paired, uint32_t total_frames)
-{
-  cats_wavpack_stream_v1772 t;
-  if (!s || !cats_wv_valid(f) || mode > 2 || effort > 2 || paired > 1 || total_frames == UINT32_MAX ||
-      (mode == 1 && f->bits != 32) || (mode != 2 && (hybrid || paired)) ||
-      (mode == 2 && (!hybrid || hybrid->bitrate_q8 < 512 || hybrid->bitrate_q8 > 6144 || hybrid->effort > 2 ||
-                     hybrid->shaping_q10 < -1000 || hybrid->shaping_q10 > 1024 || hybrid->flags > 1 || effort != hybrid->effort)))return CATS_WAVPACK_INVALID;
-  memset(&t, 0, sizeof(t));
-  t.pcm = *f;
-  t.mode = mode;
-  t.effort = effort;
-  t.paired = paired;
-  if (hybrid)t.hybrid = *hybrid;
-  t.block_frames = f->block_frames ? f->block_frames : 8192;
-  t.pcm.block_frames = t.block_frames;
-  t.total = total_frames ? total_frames : UINT32_MAX;
-  t.status = 1;
-  *s = t;
-  return 0;
-}
-static inline int cats_wavpack_stream_init_dsd_v1772(cats_wavpack_stream_v1772 *s,
-    const cats_wavpack_dsd_format *f, unsigned effort, uint32_t total_frames)
-{
-  cats_wavpack_stream_v1772 t;
-  unsigned base, power;
-  if (!s || !f || effort > 3 || total_frames == UINT32_MAX || f->channels < 1 || f->channels > 8 ||
-      f->block_frames > CATS_WAVPACK_MAX_BLOCK || (f->channel_mask && cats_wv_pop(f->channel_mask) != f->channels) ||
-      !cats_wv_dsd_rate(f->bit_rate, &base, &power))return CATS_WAVPACK_INVALID;
-  memset(&t, 0, sizeof(t));
-  t.dsd = *f;
-  t.mode = 3;
-  t.effort = effort;
-  t.block_frames = f->block_frames ? f->block_frames : 16384;
-  t.dsd.block_frames = t.block_frames;
-  t.total = total_frames ? total_frames : UINT32_MAX;
-  t.status = 1;
-  *s = t;
-  return 0;
-}
-/* Only freshly generated private blocks are accepted. DSD file-level metadata
- * is emitted once; checksums are recalculated for both hybrid members and DSD. */
-static inline int cats_wv_stream_rebase_v1772(uint8_t *p, size_t *bytes, unsigned mode,
-    uint32_t index, uint32_t total, uint32_t frames, unsigned channels)
-{
-  size_t rd = 0, wr = 0;
-  unsigned ch = 0;
-  if (!p || !bytes || !*bytes)return CATS_WAVPACK_CORRUPT;
-  while (rd < *bytes) {
-    cats_wv_block b;
-    uint8_t *q;
-    size_t n, skip = 0, k;
-    uint32_t sum = UINT32_MAX;
-    int rc;
-    rc = cats_wv_parse_mode(p + rd, *bytes - rd, &b, mode == 3 ? 1 : mode == 2 ? 2 : 0);
-    if (rc)return rc;
-    if (b.index || b.total != frames || b.frames != frames || ch + b.ch > channels ||
-        ((b.flags & 0x800u) != 0) != (ch == 0) || ((b.flags & 0x1000u) != 0) != (ch + b.ch == channels))return CATS_WAVPACK_CORRUPT;
-    n = b.bytes;
-    q = p + rd;
-    if (mode == 3 && index && !ch) {
-      static const uint8_t filemeta[10] = {0x2a, 1, 3, 0x20, 0x68, 2, 'd', 'f', 'f', 0};
-      if (n < 42 || memcmp(q + 32, filemeta, sizeof(filemeta)))return CATS_WAVPACK_CORRUPT;
-      skip = sizeof(filemeta);
-    }
-    if ((mode == 2 || mode == 3) && (n < 38 || q[n - 6] != 0x2f || q[n - 5] != 2))return CATS_WAVPACK_CORRUPT;
-    if (skip)memmove(q + 32, q + 32 + skip, n - 32 - skip);
-    memmove(p + wr, q, n - skip);
-    q = p + wr;
-    rd += n;
-    n -= skip;
-    wr += n;
-    cats_wv_w32(q + 4, (uint32_t)(n - 8));
-    cats_wv_w32(q + 12, total);
-    cats_wv_w32(q + 16, index);
-    if (mode == 2 || mode == 3) {
-      for (k = 0; k < n - 6; k += 2)sum = sum * 3u+cats_wv_r16(q + k);
-      cats_wv_w32(q + n - 4, sum);
-    }
-    ch += b.ch;
-  }
-  if (ch != channels)return CATS_WAVPACK_CORRUPT;
-  *bytes = wr;
-  return 0;
-}
-/* 1..block_frames per push; DSD frame = one MSB-first byte per channel.
- * PCM is right-aligned int32; FLOAT is raw binary32 bits. Caps are per group,
- * zero unlimited. State and output untouched on failure. On success caller
- * owns both buffers; release packet before reusing it. */
-static inline int cats_wv_stream_push_v1772(cats_wavpack_stream_v1772 *s, const void *src,
-    size_t frames, size_t main_cap, size_t correction_cap, cats_wavpack_stream_packet_v1772 *out)
-{
-  cats_wavpack_stream_packet_v1772 p;
-  unsigned channels;
-  int rc;
-  if (!s || !out || !src || s->status != 1 || s->mode > 3 || !frames || frames > s->block_frames ||
-      frames > UINT32_MAX - 1u-s->position || (s->total != UINT32_MAX &&
-          (s->position > s->total || frames > s->total - s->position)) || (!s->paired && correction_cap))return CATS_WAVPACK_INVALID;
-  memset(&p, 0, sizeof(p));
-  p.index = s->position;
-  p.frames = (uint32_t)frames;
-  channels = s->mode == 3 ? s->dsd.channels : s->pcm.channels;
-  if (s->mode == 3)rc = cats_wavpack_dsd_encode((const uint8_t *)src, frames, &s->dsd, s->effort, &p.main, &p.main_bytes, &p.dsd);
-  else if (s->mode == 2)rc = cats_wavpack_encode_hybrid((const int32_t *)src, frames, &s->pcm, &s->hybrid, &p.main, &p.main_bytes,
-                               s->paired ? &p.correction : NULL, s->paired ? &p.correction_bytes : NULL, &p.hybrid);
-  else rc = cats_wavpack_encode_lossless_v1754((const int32_t*)src, frames, &s->pcm, s->mode == 1, s->effort, main_cap, &p.main, &p.main_bytes, &p.lossless);
-  if (rc)goto fail;
-  rc = cats_wv_stream_rebase_v1772(p.main, &p.main_bytes, s->mode, s->position, s->total, p.frames, channels);
-  if (rc)goto fail;
-  if (s->paired) {
-    rc = cats_wv_stream_rebase_v1772(p.correction, &p.correction_bytes, s->mode, s->position, s->total, p.frames, channels);
-    if (rc)goto fail;
-  }
-  if ((main_cap && p.main_bytes > main_cap) || (correction_cap && p.correction_bytes > correction_cap) ||
-      p.main_bytes > UINT64_MAX - s->main_bytes || p.correction_bytes > UINT64_MAX - s->correction_bytes) {
-    rc = CATS_WAVPACK_MEMORY;
-    goto fail;
-  }
-  s->position += p.frames;
-  s->main_bytes += p.main_bytes;
-  s->correction_bytes += p.correction_bytes;
-  *out = p;
-  return 0;
-fail: cats_wavpack_stream_packet_free_v1772(&p);
-  return rc;
-}
-static inline int cats_wavpack_stream_push_pcm_v1772(cats_wavpack_stream_v1772 *s, const int32_t *pcm,
-    size_t frames, size_t main_cap, size_t correction_cap, cats_wavpack_stream_packet_v1772 *out)
-{
-  if (!s || s->mode > 2)return CATS_WAVPACK_INVALID;
-  return cats_wv_stream_push_v1772(s, pcm, frames, main_cap, correction_cap, out);
-}
-static inline int cats_wavpack_stream_push_dsd_v1772(cats_wavpack_stream_v1772 *s, const uint8_t *dsd,
-    size_t frames, size_t main_cap, cats_wavpack_stream_packet_v1772 *out)
-{
-  if (!s || s->mode != 3)return CATS_WAVPACK_INVALID;
-  return cats_wv_stream_push_v1772(s, dsd, frames, main_cap, 0, out);
-}
-/* No trailer. Short known-length finish fails without changing state. */
-static inline int cats_wavpack_stream_finish_v1772(cats_wavpack_stream_v1772 *s)
-{
-  if (!s || s->status != 1 || !s->position || (s->total != UINT32_MAX && s->position != s->total))return CATS_WAVPACK_INVALID;
-  s->status = 2;
-  return 0;
-}
+
+
 #ifdef __cplusplus
 }
 #endif
@@ -3628,6 +3272,36 @@ static inline int cats_wavpack_audio_decode(const uint8_t *src, size_t n, cats_a
   return cats_wavpack_audio_decode_pair(src, n, NULL, 0, out);
 }
 
+/* ---- bit-exact widening shared by the lossless encoders (identical in each header; defined once) ---- */
+#ifndef CATS_COMMON_FIT_V1
+#define CATS_COMMON_FIT_V1
+/* PCM left-justified to a container of `bits` >= a->bits. Returns a->pcm itself when nothing has to move,
+ * else a malloc'd copy to free with cats__audio_unfit(). NULL: out of memory or a->bits > bits. */
+static inline const int32_t *cats__audio_fit(const cats_audio *a, unsigned bits)
+{
+  size_t i, n = a->frames * a->channels;
+  int32_t *o;
+  if (a->bits == bits) {
+    return a->pcm;
+  }
+  if (!a->bits || a->bits > bits) {
+    return NULL;
+  }
+  o = (int32_t *)malloc(n * sizeof *o + 4);
+  if (o) {
+    for (i = 0; i < n; i++) {
+      o[i] = (int32_t)((uint32_t)a->pcm[i] << (bits - a->bits));
+    }
+  }
+  return o;
+}
+static inline void cats__audio_unfit(const cats_audio *a, const int32_t *pcm)
+{
+  if (pcm != a->pcm) {
+    free((void *)pcm);
+  }
+}
+#endif /* CATS_COMMON_FIT_V1 */
 static inline int cats_wavpack_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
   cats_wavpack_format fm;
@@ -3638,12 +3312,15 @@ static inline int cats_wavpack_audio_encode(const cats_audio *in, const cats_opt
   memset(&fm, 0, sizeof fm);
   fm.sample_rate = in->sample_rate;
   fm.channels = in->channels;
-  fm.bits = in->bits;
+  fm.bits = (in->bits + 7) / 8 * 8;
   fm.block_frames = 4096;
-  if (cats_wavpack_encode(in->pcm, in->frames, &fm, out, out_n)) {
-    return CATS_ERR_ENCODE;
+  const int32_t *pcm = cats__audio_fit(in, fm.bits);
+  if (!pcm) {
+    return CATS_ERR_NOMEM;
   }
-  return CATS_OK;
+  int rc = cats_wavpack_encode(pcm, in->frames, &fm, out, out_n);
+  cats__audio_unfit(in, pcm);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 #endif /* CATS_WAVPACK_API_V1 */
 

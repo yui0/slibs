@@ -169,10 +169,189 @@ done:
   return ret;
 }
 
+static inline void cats_heic__put(uint8_t **p, uint32_t v, unsigned bytes)
+{
+  while (bytes--) *(*p)++ = (uint8_t)(v >> (8 * bytes));
+}
+static inline uint8_t *cats_heic__box(uint8_t **p, const char *type, int full, uint32_t flags)
+{
+  uint8_t *start = *p;
+  cats_heic__put(p, 0, 4);
+  memcpy(*p, type, 4);
+  *p += 4;
+  if (full) cats_heic__put(p, flags, 4);
+  return start;
+}
+static inline void cats_heic__end(uint8_t **p, uint8_t *start)
+{
+  uint8_t *q = start;
+  cats_heic__put(&q, (uint32_t)(*p - start), 4);
+}
+
+/* One HEVC intra picture (8-bit 4:2:0) in a HEIF file. Odd sizes are padded and cropped back by the clap property. Alpha is not kept. */
 static inline int cats_heic_image_encode(const cats_image *in, const cats_options *opt,
                                          uint8_t **out, size_t *out_n)
 {
-  (void)in; (void)opt; (void)out; (void)out_n;
-  return CATS_ERR_UNSUPPORTED;
+  cats_video v;
+  uint8_t *padded = NULL, *stream = NULL, *file, *p, *meta, *box, *iprp, *ipco, *extent;
+  const uint8_t *nal[3] = {0}, *slice = NULL;
+  size_t len[3] = {0}, slice_len = 0, bytes = 0;
+  int rc;
+  if (!in || !in->rgba || !in->width || !in->height || !out || !out_n) return CATS_ERR_ARG;
+  memset(&v, 0, sizeof v);
+  v.width = (in->width + 1) & ~1u;
+  v.height = (in->height + 1) & ~1u;
+  v.frames = 1;
+  v.rgba = in->rgba;
+  if (v.width != in->width || v.height != in->height) {
+    v.rgba = padded = (uint8_t *)malloc((size_t)v.width * v.height * 4);
+    if (!padded) return CATS_ERR_NOMEM;
+    for (size_t y = 0; y < v.height; y++) {
+      const uint8_t *src = in->rgba + (y < in->height ? y : in->height - 1) * in->width * 4;
+      uint8_t *dst = padded + y * v.width * 4;
+      memcpy(dst, src, (size_t)in->width * 4);
+      if (v.width != in->width) memcpy(dst + (size_t)in->width * 4, src + ((size_t)in->width - 1) * 4, 4);
+    }
+  }
+  rc = cats_hevc_video_encode(&v, opt, &stream, &bytes);
+  free(padded);
+  if (rc) return rc;
+  for (size_t i = 0; i + 3 < bytes;) { /* split at start codes */
+    size_t start, end;
+    if (stream[i] || stream[i + 1] || stream[i + 2] != 1) {
+      i++;
+      continue;
+    }
+    start = end = i + 3;
+    while (end + 2 < bytes && (stream[end] || stream[end + 1] || stream[end + 2] > 1)) end++;
+    if (end + 2 >= bytes) end = bytes;
+    unsigned type = (stream[start] >> 1) & 63;
+    if (type >= 32 && type <= 34) {
+      nal[type - 32] = stream + start;
+      len[type - 32] = end - start;
+    } else if (type < 32 && !slice) {
+      slice = stream + start;
+      slice_len = end - start;
+    }
+    i = end;
+  }
+  if (!nal[0] || !nal[1] || !nal[2] || !slice || len[1] < 15 || slice_len > UINT32_MAX - 4096 || len[0] + len[1] + len[2] > 2048 ||
+      !(file = (uint8_t *)malloc(slice_len + 4096))) {
+    free(stream);
+    return CATS_ERR_ENCODE;
+  }
+  p = file;
+  box = cats_heic__box(&p, "ftyp", 0, 0);
+  memcpy(p, "heic\0\0\0\0mif1heic", 16);
+  p += 16;
+  cats_heic__end(&p, box);
+  meta = cats_heic__box(&p, "meta", 1, 0);
+  box = cats_heic__box(&p, "hdlr", 1, 0);
+  cats_heic__put(&p, 0, 4);
+  memcpy(p, "pict", 4);
+  p += 4;
+  memset(p, 0, 13);
+  p += 13;
+  cats_heic__end(&p, box);
+  box = cats_heic__box(&p, "pitm", 1, 0);
+  cats_heic__put(&p, 1, 2);
+  cats_heic__end(&p, box);
+  box = cats_heic__box(&p, "iloc", 1, 0);
+  cats_heic__put(&p, 0x4400, 2); /* 4-byte offset and length, no base offset */
+  cats_heic__put(&p, 1, 2);
+  cats_heic__put(&p, 1, 2);
+  cats_heic__put(&p, 0, 2);
+  cats_heic__put(&p, 1, 2);
+  extent = p;
+  cats_heic__put(&p, 0, 4);
+  cats_heic__put(&p, (uint32_t)slice_len + 4, 4);
+  cats_heic__end(&p, box);
+  box = cats_heic__box(&p, "iinf", 1, 0);
+  cats_heic__put(&p, 1, 2);
+  uint8_t *infe = cats_heic__box(&p, "infe", 1, 2u << 24);
+  cats_heic__put(&p, 1, 2);
+  cats_heic__put(&p, 0, 2);
+  memcpy(p, "hvc1", 5);
+  p += 5;
+  cats_heic__end(&p, infe);
+  cats_heic__end(&p, box);
+  iprp = cats_heic__box(&p, "iprp", 0, 0);
+  ipco = cats_heic__box(&p, "ipco", 0, 0);
+  box = cats_heic__box(&p, "hvcC", 0, 0);
+  cats_heic__put(&p, 1, 1);
+  {
+    /* undo emulation prevention while copying general_profile .. general_level_idc */
+    size_t at = 3, got = 0, zeros = 0;
+    while (got < 12 && at < len[1]) {
+      uint8_t b = nal[1][at++];
+      if (zeros >= 2 && b == 3) {
+        zeros = 0;
+        continue;
+      }
+      zeros = b ? 0 : zeros + 1;
+      p[got++] = b;
+    }
+  }
+  p += 12;
+  cats_heic__put(&p, 0xf000, 2);
+  cats_heic__put(&p, 0xfc, 1);
+  cats_heic__put(&p, 0xfd, 1); /* 4:2:0 */
+  cats_heic__put(&p, 0xf8, 1); /* 8 bit */
+  cats_heic__put(&p, 0xf8, 1);
+  cats_heic__put(&p, 0, 2);
+  cats_heic__put(&p, 0x0f, 1); /* one temporal layer, 4-byte lengths */
+  cats_heic__put(&p, 3, 1);
+  for (unsigned i = 0; i < 3; i++) {
+    cats_heic__put(&p, 0x80 | (32 + i), 1);
+    cats_heic__put(&p, 1, 2);
+    cats_heic__put(&p, (uint32_t)len[i], 2);
+    memcpy(p, nal[i], len[i]);
+    p += len[i];
+  }
+  cats_heic__end(&p, box);
+  box = cats_heic__box(&p, "ispe", 1, 0);
+  cats_heic__put(&p, v.width, 4);
+  cats_heic__put(&p, v.height, 4);
+  cats_heic__end(&p, box);
+  box = cats_heic__box(&p, "pixi", 1, 0);
+  cats_heic__put(&p, 0x03080808, 4);
+  cats_heic__end(&p, box);
+  box = cats_heic__box(&p, "colr", 0, 0);
+  memcpy(p, "nclx\0\1\0\15\0\6\0", 11); /* BT.709 primaries, sRGB, BT.601 matrix, limited range */
+  p += 11;
+  cats_heic__end(&p, box);
+  int crop = v.width != in->width || v.height != in->height;
+  if (crop) {
+    box = cats_heic__box(&p, "clap", 0, 0);
+    cats_heic__put(&p, in->width, 4);
+    cats_heic__put(&p, 1, 4);
+    cats_heic__put(&p, in->height, 4);
+    cats_heic__put(&p, 1, 4);
+    cats_heic__put(&p, (uint32_t)-(int32_t)(v.width - in->width), 4); /* centre offset: half the padding, to the left and up */
+    cats_heic__put(&p, 2, 4);
+    cats_heic__put(&p, (uint32_t)-(int32_t)(v.height - in->height), 4);
+    cats_heic__put(&p, 2, 4);
+    cats_heic__end(&p, box);
+  }
+  cats_heic__end(&p, ipco);
+  box = cats_heic__box(&p, "ipma", 1, 0);
+  cats_heic__put(&p, 1, 4);
+  cats_heic__put(&p, 1, 2);
+  cats_heic__put(&p, crop ? 5 : 4, 1);
+  cats_heic__put(&p, 0x81020304, 4);
+  if (crop) cats_heic__put(&p, 0x85, 1);
+  cats_heic__end(&p, box);
+  cats_heic__end(&p, iprp);
+  cats_heic__end(&p, meta);
+  box = cats_heic__box(&p, "mdat", 0, 0);
+  cats_heic__put(&extent, (uint32_t)(p - file), 4);
+  cats_heic__put(&p, (uint32_t)slice_len, 4);
+  memcpy(p, slice, slice_len);
+  p += slice_len;
+  cats_heic__end(&p, box);
+  free(stream);
+  *out = file;
+  *out_n = (size_t)(p - file);
+  return CATS_OK;
 }
 #endif /* CATS_HEIC_H */

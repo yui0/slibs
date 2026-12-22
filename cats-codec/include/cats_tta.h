@@ -750,6 +750,36 @@ static inline int cats_tta_audio_decode(const uint8_t *src, size_t n, cats_audio
   out->bits = c.bits;
   return CATS_OK;
 }
+/* ---- bit-exact widening shared by the lossless encoders (identical in each header; defined once) ---- */
+#ifndef CATS_COMMON_FIT_V1
+#define CATS_COMMON_FIT_V1
+/* PCM left-justified to a container of `bits` >= a->bits. Returns a->pcm itself when nothing has to move,
+ * else a malloc'd copy to free with cats__audio_unfit(). NULL: out of memory or a->bits > bits. */
+static inline const int32_t *cats__audio_fit(const cats_audio *a, unsigned bits)
+{
+  size_t i, n = a->frames * a->channels;
+  int32_t *o;
+  if (a->bits == bits) {
+    return a->pcm;
+  }
+  if (!a->bits || a->bits > bits) {
+    return NULL;
+  }
+  o = (int32_t *)malloc(n * sizeof *o + 4);
+  if (o) {
+    for (i = 0; i < n; i++) {
+      o[i] = (int32_t)((uint32_t)a->pcm[i] << (bits - a->bits));
+    }
+  }
+  return o;
+}
+static inline void cats__audio_unfit(const cats_audio *a, const int32_t *pcm)
+{
+  if (pcm != a->pcm) {
+    free((void *)pcm);
+  }
+}
+#endif /* CATS_COMMON_FIT_V1 */
 static inline int cats_tta_audio_encode(const cats_audio *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
   cats_tta_config c;
@@ -761,10 +791,16 @@ static inline int cats_tta_audio_encode(const cats_audio *in, const cats_options
   c.sample_rate = in->sample_rate;
   c.channels = in->channels;
   c.bits = in->bits <= 8 ? 8 : in->bits <= 16 ? 16 : 24;
-  if (cats_tta_encode(in->pcm, in->frames, &c, out, out_n, &st)) {
-    return CATS_ERR_ENCODE;
+  if (in->bits > 24) {
+    return CATS_ERR_ENCODE; /* TTA1 has no 32-bit integer mode: refuse instead of truncating */
   }
-  return CATS_OK;
+  const int32_t *pcm = cats__audio_fit(in, c.bits);
+  if (!pcm) {
+    return CATS_ERR_NOMEM;
+  }
+  int rc = cats_tta_encode(pcm, in->frames, &c, out, out_n, &st);
+  cats__audio_unfit(in, pcm);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 #endif /* CATS_TTA_API_V1 */
 

@@ -661,9 +661,161 @@ static inline int cats_avif_image_decode(const uint8_t *src, size_t n, cats_imag
   return CATS_OK;
 }
 
+/* quality 100 is lossless (RGB); default 75. Alpha is kept when a pixel is not opaque. */
 static inline int cats_avif_image_encode(const cats_image *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
-  (void)in; (void)opt; (void)out; (void)out_n;
-  return CATS_ERR_UNSUPPORTED; /* AVIF is decode-only */
+  cats_av1_image_params p;
+  int q = opt && opt->quality > 0 ? opt->quality : 75;
+  if (!in || !in->rgba || !in->width || !in->height || !out || !out_n) return CATS_ERR_ARG;
+  memset(&p, 0, sizeof p);
+  p.kind = CATS_AV1_IMAGE_RGB;
+  p.width = in->width;
+  p.height = in->height;
+  p.depth = 8;
+  p.output_format = CATS_AV1_OUTPUT_AVIF;
+  p.qindex = q >= 100 ? 0 : (unsigned)((100 - q) * 5 / 2 + 1);
+  p.packed = in->rgba;
+  p.packed_stride = (size_t)in->width * 4;
+  p.packed_bytes = p.packed_stride * in->height;
+  p.has_alpha = cats__has_alpha(in) ? 1 : 0;
+  uint8_t *rgb = NULL;
+  if (!p.has_alpha) {
+    if (!(rgb = cats__pack_rgb(in))) return CATS_ERR_NOMEM;
+    p.packed = rgb;
+    p.packed_stride = (size_t)in->width * 3;
+    p.packed_bytes = p.packed_stride * in->height;
+  }
+  int rc = cats_av1_encode_image(&p, out, out_n);
+  free(rgb);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
+}
+
+/* AV1 video in IVF. The decoder covers key frames and intra-only frames; inter frames give CATS_ERR_UNSUPPORTED. */
+static inline int cats_av1_ivf_video_decode(const uint8_t *src, size_t n, cats_video *out)
+{
+  size_t at, count = 0, shown = 0;
+  a1dec *d;
+  int rc = CATS_OK;
+  if (!src || !out) return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  if (n < 32 || memcmp(src, "DKIF", 4) || memcmp(src + 8, "AV01", 4)) return CATS_ERR_FORMAT;
+#define CATS__LE32(q) ((uint32_t)(q)[3] << 24 | (uint32_t)(q)[2] << 16 | (uint32_t)(q)[1] << 8 | (q)[0])
+  for (at = 32; n - at >= 12; count++) {
+    size_t size = CATS__LE32(src + at);
+    if (size > n - at - 12) return CATS_ERR_DECODE;
+    at += size + 12;
+  }
+  if (!count) return CATS_ERR_DECODE;
+  d = (a1dec *)calloc(1, sizeof *d);
+  if (!d) return CATS_ERR_NOMEM;
+  at = 32;
+  for (size_t f = 0; f < count && !rc; f++) {
+    size_t size = CATS__LE32(src + at), used = 0;
+    int r = a1_decode_next(d, src + at + 12, size, &used);
+    at += size + 12;
+    if (r == 1) continue; /* nothing shown */
+    if (r) {
+      rc = CATS_ERR_UNSUPPORTED;
+      break;
+    }
+    if (!shown) {
+      out->width = d->UpscaledWidth;
+      out->height = d->FrameHeight;
+      uint64_t bytes = (uint64_t)out->width * out->height * 4;
+      if (!bytes || bytes > ((uint64_t)1 << 32) / count || !(out->rgba = (uint8_t *)malloc((size_t)bytes * count))) {
+        rc = CATS_ERR_NOMEM;
+        break;
+      }
+    } else if (d->UpscaledWidth != out->width || d->FrameHeight != out->height) {
+      rc = CATS_ERR_UNSUPPORTED;
+      break;
+    }
+    cats_avif__convert(d, d->matrix_coefficients == 2 ? 6 : d->matrix_coefficients, d->color_range,
+                       out->rgba + shown * out->width * out->height * 4, (size_t)out->width * 4, 0);
+    shown++;
+  }
+  a1_destroy(d);
+  if (!rc && !shown) rc = CATS_ERR_DECODE;
+  if (rc) {
+    free(out->rgba);
+    memset(out, 0, sizeof *out);
+    return rc;
+  }
+  out->frames = shown;
+  out->fps_num = CATS__LE32(src + 16);
+  out->fps_den = CATS__LE32(src + 20);
+#undef CATS__LE32
+  if (!out->fps_num || !out->fps_den) {
+    out->fps_num = 25;
+    out->fps_den = 1;
+  }
+  return CATS_OK;
+}
+
+/* Every picture is a key frame (4:2:0, BT.601): fast, seekable anywhere, larger than inter coding. */
+static inline int cats_av1_ivf_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  int q = opt && opt->quality > 0 ? opt->quality : 75, rc = CATS_OK;
+  uint8_t *yuv, *file = NULL;
+  size_t used = 32, cap = 0;
+  if (!in || !in->rgba || !in->width || !in->height || !in->frames || in->frames > UINT32_MAX || !out || !out_n) return CATS_ERR_ARG;
+  if (in->width > 65535 || in->height > 65535 || in->width > 2048 || in->height > 2048) return CATS_ERR_UNSUPPORTED;
+  if (q > 100) q = 100;
+  size_t w = in->width, h = in->height, cw = (w + 1) / 2, ch = (h + 1) / 2;
+  if (!(yuv = (uint8_t *)malloc(w * h + 2 * cw * ch))) return CATS_ERR_NOMEM;
+  for (size_t f = 0; f < in->frames && !rc; f++) {
+    cats_av1_image_params p;
+    uint8_t *one = NULL;
+    size_t bytes = 0;
+    cats__rgba_to_i420(in->rgba + f * w * h * 4, in->width, in->height, yuv);
+    memset(&p, 0, sizeof p);
+    p.kind = CATS_AV1_IMAGE_YUV;
+    p.width = in->width;
+    p.height = in->height;
+    p.depth = 8;
+    p.output_format = CATS_AV1_OUTPUT_IVF;
+    p.qindex = (unsigned)((100 - q) * 5 / 2 + 1);
+    p.sampling = 420;
+    p.cicp = 0x80010106u; /* limited range, BT.709 primaries and transfer, BT.601 matrix */
+    p.planes[0] = yuv;
+    p.planes[1] = yuv + w * h;
+    p.planes[2] = yuv + w * h + cw * ch;
+    p.strides[0] = w;
+    p.strides[1] = p.strides[2] = cw;
+    p.counts[0] = w * h;
+    p.counts[1] = p.counts[2] = cw * ch;
+    if (cats_av1_encode_image(&p, &one, &bytes) || bytes < 44) {
+      free(one);
+      rc = CATS_ERR_ENCODE;
+      break;
+    }
+    if (used + bytes > cap) {
+      size_t grown = cap ? cap * 2 : bytes * (in->frames < 16 ? in->frames : 16) + 4096;
+      while (grown < used + bytes) grown *= 2;
+      uint8_t *t = (uint8_t *)realloc(file, grown);
+      if (!t) {
+        free(one);
+        rc = CATS_ERR_NOMEM;
+        break;
+      }
+      file = t;
+      cap = grown;
+    }
+    if (!f) memcpy(file, one, 32);
+    memcpy(file + used, one + 32, bytes - 32); /* one IVF frame: 12-byte header and its temporal unit */
+    for (unsigned k = 0; k < 8; k++) file[used + 4 + k] = (uint8_t)((uint64_t)f >> (8 * k));
+    used += bytes - 32;
+    free(one);
+  }
+  free(yuv);
+  if (rc) {
+    free(file);
+    return rc;
+  }
+  uint32_t head[3] = {in->fps_num && in->fps_den ? in->fps_num : 25, in->fps_num && in->fps_den ? in->fps_den : 1, (uint32_t)in->frames};
+  for (unsigned k = 0; k < 12; k++) file[16 + k] = (uint8_t)(head[k / 4] >> (8 * (k % 4)));
+  *out = file;
+  *out_n = used;
+  return CATS_OK;
 }
 #endif /* CATS_AVIF_H */

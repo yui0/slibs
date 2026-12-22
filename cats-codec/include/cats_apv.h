@@ -128,14 +128,7 @@ static inline int cats_apv_format_valid(unsigned profile, unsigned chroma, unsig
   }
   return chroma >= 2 && chroma <= max_chroma && depth >= 10 && depth <= max_depth;
 }
-/* Smallest profile supporting the requested primary picture format, or 0.
- * 11-bit input uses the corresponding 12-bit profile without expanding samples. */
-static inline unsigned cats_apv_min_profile(unsigned chroma, unsigned depth)
-{
-  static const unsigned profiles[] = {33, 44, 55, 66, 77, 88, 99};
-  for (unsigned i = 0; i < sizeof(profiles) / sizeof(profiles[0]); i++)if (cats_apv_format_valid(profiles[i], chroma, depth))return profiles[i];
-  return 0;
-}
+
 static inline int cats_apv__layout_format(const cats_apv_config *c, cats_apv__info *a, unsigned chroma, unsigned depth)
 {
   size_t pixels;
@@ -193,11 +186,7 @@ static inline int cats_apv__default_format(unsigned profile, unsigned *chroma, u
   }
   return 1;
 }
-static inline int cats_apv__layout(const cats_apv_config *c, cats_apv__info *a)
-{
-  unsigned chroma, depth;
-  return c && cats_apv__default_format(c->profile, &chroma, &depth) && cats_apv__layout_format(c, a, chroma, depth);
-}
+
 /* Validates active components only. Unknown H.273 codes are not guessed. */
 static inline int cats_apv__options_valid(const cats_apv_options *o, const cats_apv__info *a)
 {
@@ -219,16 +208,7 @@ static inline int cats_apv__options_valid(const cats_apv_options *o, const cats_
   } else if (o->tile_qp_count)return 0;
   return 1;
 }
-static inline int cats_apv_options_valid(const cats_apv_config *c, const cats_apv_options *o)
-{
-  cats_apv__info a;
-  return cats_apv__layout(c, &a) && cats_apv__options_valid(o, &a);
-}
-static inline int cats_apv_format_options_valid(const cats_apv_config *c, unsigned chroma, unsigned depth, const cats_apv_options *o)
-{
-  cats_apv__info a;
-  return cats_apv__layout_format(c, &a, chroma, depth) && cats_apv__options_valid(o, &a);
-}
+
 static inline unsigned cats_apv__component_qp(const cats_apv_options *o, const cats_apv__info *a, unsigned qp, unsigned tile, unsigned k)
 {
   int q = (int)qp, hi = 51 + 6 * ((int)a->depth - 8);
@@ -238,16 +218,7 @@ static inline unsigned cats_apv__component_qp(const cats_apv_options *o, const c
   }
   return (unsigned)(q < 0 ? 0 : q > hi ? hi : q);
 }
-static inline size_t cats_apv_frame_samples(const cats_apv_config *c)
-{
-  cats_apv__info a;
-  return cats_apv__layout(c, &a) ? a.samples : 0;
-}
-static inline size_t cats_apv_format_frame_samples(const cats_apv_config *c, unsigned chroma, unsigned depth)
-{
-  cats_apv__info a;
-  return cats_apv__layout_format(c, &a, chroma, depth) ? a.samples : 0;
-}
+
 typedef struct {
   uint8_t *p;
   size_t bits, cap;
@@ -862,16 +833,7 @@ static inline int cats_apv__advanced_valid(const cats_apv_config *c, const cats_
   *extra = (adv->au_info ? 27u : 0u) + (m ? 12u+m : 0u);
   return 1;
 }
-static inline int cats_apv_advanced_options_valid(const cats_apv_config *c, const cats_apv_options *o, const cats_apv_advanced_options *adv)
-{
-  size_t extra;
-  return cats_apv_options_valid(c, o) && cats_apv__advanced_valid(c, adv, &extra);
-}
-static inline int cats_apv_format_advanced_options_valid(const cats_apv_config *c, unsigned chroma, unsigned depth, const cats_apv_options *o, const cats_apv_advanced_options *adv)
-{
-  size_t extra;
-  return cats_apv_format_options_valid(c, chroma, depth, o) && cats_apv__advanced_valid(c, adv, &extra);
-}
+
 static inline int cats_apv__assemble(cats_apv__buf *b, const cats_apv_advanced_options *adv, size_t extra)
 {
   size_t base = b->bits / 8, pad = 0;
@@ -1335,1576 +1297,11 @@ static inline int cats_apv_decode_primary_au(const uint8_t *src, size_t bytes, s
 done: free(dst);
   return rc;
 }
-/* v1458 explicit compatibility and bitrate budget. The rate is the raw AU
- * stream rate (includes size fields/metadata/filler, excludes container bytes).
- * A constant rate ceiling is conservative; it is not a VBV/HRD model.
- * level_idc=0 selects automatic level/band; otherwise the specified pair
- * is signaled verbatim after enforcing its exact sample/data-rate limits.
- * target_bps=0 uses the selected level/band limit (or maximum auto limit).
- * constant_au=1 pads every AU to floor(target_bps / (8*fps)); no overshoot.
- * Zero-init opts into automatic rate ceiling without changing legacy APIs. */
-typedef struct {
-  uint64_t target_bps;
-  unsigned level_idc, band_idc, constant_au;
-} cats_apv_rate_config;
-static inline int cats_apv_rate_frame_limit(const cats_apv_config *c, const cats_apv_rate_config *r, size_t *limit)
-{
-  uint64_t luma = 0, bps = 0, cap;
-  unsigned level, band;
-  if (!c || !r || !limit || !c->width || !c->height || c->width > 8192 || c->height > 8192 || !c->fps_num || !c->fps_den || c->fps_num > 1000000u || c->fps_den > 1000000u || (uint64_t)c->fps_num > 240ull * c->fps_den || c->fps_num < 4ull * c->fps_den || r->constant_au > 1 || (!r->level_idc && r->band_idc))return -1;
-  level = r->level_idc ? r->level_idc : 213;
-  band = r->level_idc ? r->band_idc : 3;
-  if (!cats_apv__level_limits(level, band, &luma, &bps))return -1;
-  if ((uint64_t)c->width * c->height * c->fps_num > luma * c->fps_den)return -3;
-  if (r->target_bps && r->target_bps < bps)bps = r->target_bps;
-  if (r->constant_au && (!r->target_bps || r->target_bps > bps))return -3;
-  /* Table 4 maximum times 1e6 fits uint64_t; round down to whole bytes. */
-  cap = bps * c->fps_den / (8ull * c->fps_num);
-  if (!cap)return -3;
-  if (cap >= UINT32_MAX) {
-    if (r->constant_au)return -3;
-    cap = UINT32_MAX - 1u;
-  }
-  if (c->max_frame_bytes && c->max_frame_bytes < cap) {
-    if (r->constant_au)return -3;
-    cap = c->max_frame_bytes;
-  }
-  *limit = (size_t)cap;
-  return 0;
-}
-static inline int cats_apv_encode_format_rate(const uint16_t *src, size_t samples, size_t frames, const cats_apv_config *c, unsigned chroma, unsigned depth, const cats_apv_options *o, const cats_apv_advanced_options *adv, unsigned strength, const cats_apv_rate_config *rate, uint8_t **out, size_t *out_bytes, cats_apv_stats *stats)
-{
-  cats_apv_config cfg;
-  cats_apv_advanced_options a;
-  cats_apv_stats st = {0, 0, 0, 0, 0, 0, 0};
-  size_t cap = 0, bytes = 0;
-  uint8_t *raw = NULL;
-  int rc;
-  if (!c || !rate || !out || !out_bytes)return -1;
-  rc = cats_apv_rate_frame_limit(c, rate, &cap);
-  if (rc)return rc;
-  cfg = *c;
-  cfg.max_frame_bytes = cap;
-  memset(&a, 0, sizeof(a));
-  if (adv)a = *adv;
-  if (a.fixed_au_bytes > cap || (rate->constant_au && a.fixed_au_bytes && a.fixed_au_bytes != cap))return -3;
-  if (rate->constant_au)a.fixed_au_bytes = cap;
-  rc = cats_apv_encode_format_rdo(src, samples, frames, &cfg, chroma, depth, o, &a, strength, &raw, &bytes, &st);
-  if (rc)return rc;
-  if (rate->level_idc) {
-    /* Automatic minimum level selection is not ordered in both dimensions;
-     * emit the caller's independently constrained pair in all frame_info.
-     * Layout is the encoder's own known output, not externally supplied data. */
-    for (size_t pos = 0; pos < bytes;) {
-      size_t n = ((size_t)raw[pos] << 24) | ((size_t)raw[pos + 1] << 16) | ((size_t)raw[pos + 2] << 8) | raw[pos + 3];
-      size_t shift = a.au_info ? 27u : 0u;
-      raw[pos + 17 + shift] = (uint8_t)rate->level_idc;
-      raw[pos + 18 + shift] = (uint8_t)(rate->band_idc << 5);
-      if (shift) {
-        raw[pos + 23] = (uint8_t)rate->level_idc;
-        raw[pos + 24] = (uint8_t)(rate->band_idc << 5);
-      }
-      pos += n + 4;
-    }
-    st.level_idc = rate->level_idc;
-    st.band_idc = rate->band_idc;
-  }
-  *out = raw;
-  *out_bytes = bytes;
-  if (stats) * stats = st;
-  return 0;
-}
-/* v1458: APV ISO BMFF binding, based on the public OpenAPV apv_isobmff.md.
- * Each sample is one complete Appendix A raw AU (length prefix included).
- * Single video track, constant frame rate, fast-start moov, 64-bit offsets.
- * Remux validates framing/header metadata, not the entropy payload. */
-typedef struct {
-  unsigned width, height, chroma, depth, fps_num, fps_den;
-  size_t frames, raw_bytes;
-} cats_apv_mp4_info;
-static inline uint32_t cats_apv__be32(const uint8_t *p)
-{
-  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-static inline uint64_t cats_apv__be64(const uint8_t *p)
-{
-  return ((uint64_t)cats_apv__be32(p) << 32) | cats_apv__be32(p + 4);
-}
-static inline unsigned cats_apv__be16(const uint8_t *p)
-{
-  return ((unsigned)p[0] << 8) | p[1];
-}
-/* Get one primary picture header without allocating or reconstructing samples.
- * Deliberately reject other coded-picture PBUs for the current primary profiles. */
-static inline int cats_apv__au_header(const uint8_t *src, size_t bytes, size_t *used, cats_apv_picture_info *pi)
-{
-  size_t pos = 8, end;
-  uint32_t n;
-  int found = 0;
-  cats_apv_picture_info q;
-  cats_apv__info a;
-  if (!src || bytes < 8)return 0;
-  n = cats_apv__be32(src);
-  if (n < 4 || n == UINT32_MAX || n > bytes - 4 || memcmp(src + 4, "aPv1", 4))return 0;
-  end = (size_t)n + 4;
-  memset(&q, 0, sizeof(q));
-  while (pos < end) {
-    uint32_t size;
-    unsigned type, group;
-    if (end - pos < 8)return 0;
-    size = cats_apv__be32(src + pos);
-    pos += 4;
-    if (size < 4 || size == UINT32_MAX || size > end - pos)return 0;
-    type = src[pos];
-    group = cats_apv__be16(src + pos + 1);
-    if (src[pos + 3])return 0;
-    if (type == 2 || (type >= 25 && type <= 27))return 0; /* other picture types */
-    if (type == 1) {
-      cats_apv_config c = {0, 0, 0, 0, 30, 1, 1048575, 1048575, 0};
-      if (found || !group || group == 65535 || size < 18)return 0;
-      /* Read only the fixed frame_info and color description prefix. */
-      cats_apv__reader r = {src + pos + 4, (size_t)cats_apv__min(size - 4, 64) * 8, 0, 0};
-      q.profile = c.profile = cats_apv__read(&r, 8);
-      q.level_idc = cats_apv__read(&r, 8);
-      q.band_idc = cats_apv__read(&r, 3);
-      if (!cats_apv__read_zero(&r, 5) || q.level_idc < 30 || q.level_idc > 213 || (q.level_idc % 30 != 0 && q.level_idc % 30 != 3) || q.band_idc > 3)return 0;
-      q.width = c.width = cats_apv__read(&r, 24);
-      q.height = c.height = cats_apv__read(&r, 24);
-      q.chroma = cats_apv__read(&r, 4);
-      q.depth = cats_apv__read(&r, 4) +8;
-      q.capture_time_distance = cats_apv__read(&r, 8);
-      if (!cats_apv__read_zero(&r, 16) || !cats_apv__layout_format(&c, &a, q.chroma, q.depth))return 0;
-      q.components = a.components;
-      q.group_id = group;
-      q.primaries = q.transfer = q.matrix = 2;
-      q.color_present = cats_apv__read(&r, 1);
-      if (q.color_present) {
-        q.primaries = cats_apv__read(&r, 8);
-        q.transfer = cats_apv__read(&r, 8);
-        q.matrix = cats_apv__read(&r, 8);
-        q.full_range = cats_apv__read(&r, 1);
-      }
-      if (r.bad)return 0;
-      found = 1;
-    }
-    pos += size;
-  }
-  if (!found)return 0;
-  *used = end;
-  *pi = q;
-  return 1;
-}
-static inline int cats_apv__same_format(const cats_apv_picture_info *a, const cats_apv_picture_info *b)
-{
-  return a->width == b->width && a->height == b->height && a->chroma == b->chroma && a->depth == b->depth;
-}
-static inline int cats_apv__same_record(const cats_apv_picture_info *a, const cats_apv_picture_info *b, int ignore_distance)
-{
-  return cats_apv__same_format(a, b) && a->profile == b->profile && a->level_idc == b->level_idc && a->band_idc == b->band_idc &&
-         (ignore_distance || a->capture_time_distance == b->capture_time_distance) && a->color_present == b->color_present &&
-         (!a->color_present || (a->primaries == b->primaries && a->transfer == b->transfer && a->matrix == b->matrix && a->full_range == b->full_range));
-}
-static inline void cats_apv__mp4u(cats_apv__buf *b, uint32_t x)
-{
-  cats_apv__put(b, 32, x);
-}
-static inline void cats_apv__mp4u64(cats_apv__buf *b, uint64_t x)
-{
-  cats_apv__mp4u(b, (uint32_t)(x >> 32));
-  cats_apv__mp4u(b, (uint32_t)x);
-}
-static inline void cats_apv__mp4zero(cats_apv__buf *b, size_t n)
-{
-  if (cats_apv__grow(b, n)) {
-    memset(b->p + b->bits / 8, 0, n);
-    b->bits += 8 * n;
-  }
-}
-static inline size_t cats_apv__mp4box(cats_apv__buf *b, const char *tag)
-{
-  size_t p = b->bits / 8;
-  cats_apv__mp4u(b, 0);
-  cats_apv__bytes(b, (const uint8_t*)tag, 4);
-  return p;
-}
-static inline void cats_apv__mp4end(cats_apv__buf *b, size_t p)
-{
-  cats_apv__patch(b, p, b->bits / 8 - p);
-}
-static inline void cats_apv__mp4matrix(cats_apv__buf *b)
-{
-  for (unsigned i = 0; i < 9; i++)cats_apv__mp4u(b, i == 0 || i == 4 ? 0x10000u : i == 8 ? 0x40000000u : 0);
-}
-/* Caller owns the malloc'ed output; output arguments untouched on error.
- * A constant frame format is required. Distinct profile/level/color/capture
- * records are listed verbatim (<=255), not guessed from the first frame. */
-static inline int cats_apv__mux_timed(const uint8_t *raw, size_t bytes, unsigned fps_num, unsigned fps_den, const uint32_t *durations, size_t count, int init_only, uint8_t **out, size_t *out_bytes, cats_apv_mp4_info *info)
-{
-  cats_apv_picture_info records[255], pi;
-  unsigned nr = 0;
-  size_t nframes = 0, pos = 0, used, moov, trak, mdia, minf, stbl, box, sub, entry, offset;
-  uint64_t duration = 0;
-  uint32_t constant = 0, runs = 0, delta = 0;
-  int variable = 0;
-  cats_apv__buf b = {NULL, 0, 0, 0};
-  cats_apv_mp4_info mi;
-  int rc = -1;
-  if (!raw || !bytes || !out || !out_bytes || !fps_num || (!durations && (!fps_den || fps_num > 1000000u || fps_den > 1000000u || (uint64_t)fps_num > 240ull * fps_den || fps_num < 4ull * fps_den)) || (durations && (!count || count > UINT32_MAX)))return -1;
-  while (pos < bytes) {
-    unsigned j;
-    if (!cats_apv__au_header(raw + pos, bytes - pos, &used, &pi) || used >= UINT32_MAX || nframes == UINT32_MAX || (nr && !cats_apv__same_format(records, &pi)))return -1;
-    if (!nframes)constant = (uint32_t)used;
-    else if (constant != used)constant = 0;
-    for (j = 0; j < nr; j++)if (cats_apv__same_record(&records[j], &pi, 0))break;
-    if (j == nr) {
-      if (nr == 255)return -1;
-      records[nr++] = pi;
-    }
-    nframes++;
-    pos += used;
-  }
-  if (!nframes || (durations && count != nframes) || (init_only && nframes != 1))return -1;
-  if (durations) {
-    for (size_t i = 0; i < count; i++) {
-      uint32_t d = durations[i];
-      if (!d)return -1;
-      if (!i || d != delta) {
-        runs++;
-        if (i)variable = 1;
-      }
-      delta = d;
-      duration += d;
-    }
-  } else {
-    duration = (uint64_t)nframes * fps_den;
-    delta = fps_den;
-    runs = 1;
-  }
-  if (init_only)duration = 0;
-  mi.width = records[0].width;
-  mi.height = records[0].height;
-  mi.chroma = records[0].chroma;
-  mi.depth = records[0].depth;
-  mi.fps_num = fps_num;
-  mi.fps_den = variable ? 0 : delta;
-  mi.frames = nframes;
-  mi.raw_bytes = bytes;
-  box = cats_apv__mp4box(&b, "ftyp");
-  cats_apv__bytes(&b, (const uint8_t*)(init_only ? "iso6" : "isom"), 4);
-  cats_apv__mp4u(&b, 512);
-  if (init_only)cats_apv__bytes(&b, (const uint8_t *)"iso6iso5", 8);
-  else cats_apv__bytes(&b, (const uint8_t*)"isomiso2mp41", 12);
-  cats_apv__mp4end(&b, box);
-  moov = cats_apv__mp4box(&b, "moov");
-  box = cats_apv__mp4box(&b, "mvhd");
-  cats_apv__mp4u(&b, 0x01000000);
-  cats_apv__mp4zero(&b, 16);
-  cats_apv__mp4u(&b, fps_num);
-  cats_apv__mp4u64(&b, duration);
-  cats_apv__mp4u(&b, 0x10000);
-  cats_apv__put(&b, 16, 0x100);
-  cats_apv__mp4zero(&b, 10);
-  cats_apv__mp4matrix(&b);
-  cats_apv__mp4zero(&b, 24);
-  cats_apv__mp4u(&b, 2);
-  cats_apv__mp4end(&b, box);
-  trak = cats_apv__mp4box(&b, "trak");
-  box = cats_apv__mp4box(&b, "tkhd");
-  cats_apv__mp4u(&b, 0x01000007);
-  cats_apv__mp4zero(&b, 16);
-  cats_apv__mp4u(&b, 1);
-  cats_apv__mp4u(&b, 0);
-  cats_apv__mp4u64(&b, duration);
-  cats_apv__mp4zero(&b, 16);
-  cats_apv__mp4matrix(&b);
-  cats_apv__mp4u(&b, mi.width << 16);
-  cats_apv__mp4u(&b, mi.height << 16);
-  cats_apv__mp4end(&b, box);
-  mdia = cats_apv__mp4box(&b, "mdia");
-  box = cats_apv__mp4box(&b, "mdhd");
-  cats_apv__mp4u(&b, 0x01000000);
-  cats_apv__mp4zero(&b, 16);
-  cats_apv__mp4u(&b, fps_num);
-  cats_apv__mp4u64(&b, duration);
-  cats_apv__put(&b, 16, 0x55c4);
-  cats_apv__put(&b, 16, 0);
-  cats_apv__mp4end(&b, box);
-  box = cats_apv__mp4box(&b, "hdlr");
-  cats_apv__mp4zero(&b, 8);
-  cats_apv__bytes(&b, (const uint8_t*)"vide", 4);
-  cats_apv__mp4zero(&b, 12);
-  cats_apv__bytes(&b, (const uint8_t*)"cats APV", 9);
-  cats_apv__mp4end(&b, box);
-  minf = cats_apv__mp4box(&b, "minf");
-  box = cats_apv__mp4box(&b, "vmhd");
-  cats_apv__mp4u(&b, 1);
-  cats_apv__mp4zero(&b, 8);
-  cats_apv__mp4end(&b, box);
-  box = cats_apv__mp4box(&b, "dinf");
-  sub = cats_apv__mp4box(&b, "dref");
-  cats_apv__mp4u(&b, 0);
-  cats_apv__mp4u(&b, 1);
-  entry = cats_apv__mp4box(&b, "url ");
-  cats_apv__mp4u(&b, 1);
-  cats_apv__mp4end(&b, entry);
-  cats_apv__mp4end(&b, sub);
-  cats_apv__mp4end(&b, box);
-  stbl = cats_apv__mp4box(&b, "stbl");
-  box = cats_apv__mp4box(&b, "stsd");
-  cats_apv__mp4u(&b, 0);
-  cats_apv__mp4u(&b, 1);
-  sub = cats_apv__mp4box(&b, "apv1");
-  cats_apv__mp4zero(&b, 6);
-  cats_apv__put(&b, 16, 1);
-  cats_apv__mp4zero(&b, 16);
-  cats_apv__put(&b, 16, mi.width);
-  cats_apv__put(&b, 16, mi.height);
-  cats_apv__mp4u(&b, 0x480000);
-  cats_apv__mp4u(&b, 0x480000);
-  cats_apv__mp4u(&b, 0);
-  cats_apv__put(&b, 16, 1);
-  /* Pascal string length counts the ten bytes of "APV Coding". */
-  cats_apv__put(&b, 8, 10);
-  cats_apv__bytes(&b, (const uint8_t*)"APV Coding", 10);
-  cats_apv__mp4zero(&b, 21);
-  cats_apv__put(&b, 16, 24);
-  cats_apv__put(&b, 16, 65535);
-  entry = cats_apv__mp4box(&b, "apvC");
-  cats_apv__mp4u(&b, 0);
-  cats_apv__put(&b, 8, 1);
-  cats_apv__put(&b, 8, 1);
-  cats_apv__put(&b, 8, 1);
-  cats_apv__put(&b, 8, nr);
-  for (unsigned i = 0; i < nr; i++) {
-    const cats_apv_picture_info *r = &records[i];
-    cats_apv__put(&b, 8, (r->color_present << 1) | (unsigned)init_only);
-    cats_apv__put(&b, 8, r->profile);
-    cats_apv__put(&b, 8, r->level_idc);
-    cats_apv__put(&b, 8, r->band_idc);
-    cats_apv__mp4u(&b, r->width);
-    cats_apv__mp4u(&b, r->height);
-    cats_apv__put(&b, 8, (r->chroma << 4) | (r->depth - 8));
-    cats_apv__put(&b, 8, r->capture_time_distance);
-    if (r->color_present) {
-      cats_apv__put(&b, 8, r->primaries);
-      cats_apv__put(&b, 8, r->transfer);
-      cats_apv__put(&b, 8, r->matrix);
-      cats_apv__put(&b, 8, r->full_range << 7);
-    }
-  }
-  cats_apv__mp4end(&b, entry);
-  /* Optional nclx only if all samples declare the same colour description. */
-  if (records[0].color_present) {
-    unsigned i;
-    for (i = 1; i < nr; i++)if (!records[i].color_present || records[i].primaries != records[0].primaries || records[i].transfer != records[0].transfer || records[i].matrix != records[0].matrix || records[i].full_range != records[0].full_range)break;
-    if (i == nr) {
-      entry = cats_apv__mp4box(&b, "colr");
-      cats_apv__bytes(&b, (const uint8_t*)"nclx", 4);
-      cats_apv__put(&b, 16, records[0].primaries);
-      cats_apv__put(&b, 16, records[0].transfer);
-      cats_apv__put(&b, 16, records[0].matrix);
-      cats_apv__put(&b, 8, records[0].full_range << 7);
-      cats_apv__mp4end(&b, entry);
-    }
-  }
-  cats_apv__mp4end(&b, sub);
-  cats_apv__mp4end(&b, box);
-  box = cats_apv__mp4box(&b, "stts");
-  cats_apv__mp4u(&b, 0);
-  cats_apv__mp4u(&b, init_only ? 0 : runs);
-  if (init_only) {} else if (durations) {
-    for (size_t start = 0; start < count;) {
-      size_t end = start + 1;
-      while (end < count && durations[end] == durations[start])end++;
-      cats_apv__mp4u(&b, (uint32_t)(end - start));
-      cats_apv__mp4u(&b, durations[start]);
-      start = end;
-    }
-  } else {
-    cats_apv__mp4u(&b, (uint32_t)nframes);
-    cats_apv__mp4u(&b, fps_den);
-  }
-  cats_apv__mp4end(&b, box);
-  /* No stss: all APV samples are sync samples. One contiguous chunk. */
-  box = cats_apv__mp4box(&b, "stsc");
-  cats_apv__mp4u(&b, 0);
-  cats_apv__mp4u(&b, init_only ? 0 : 1);
-  if (!init_only) {
-    cats_apv__mp4u(&b, 1);
-    cats_apv__mp4u(&b, (uint32_t)nframes);
-    cats_apv__mp4u(&b, 1);
-  }
-  cats_apv__mp4end(&b, box);
-  box = cats_apv__mp4box(&b, "stsz");
-  cats_apv__mp4u(&b, 0);
-  cats_apv__mp4u(&b, init_only ? 0 : constant);
-  cats_apv__mp4u(&b, init_only ? 0 : (uint32_t)nframes);
-  if (!init_only && !constant)for (pos = 0; pos < bytes; pos += used) {
-      used = (size_t)cats_apv__be32(raw + pos) +4;
-      cats_apv__mp4u(&b, (uint32_t)used);
-    }
-  cats_apv__mp4end(&b, box);
-  box = cats_apv__mp4box(&b, "co64");
-  cats_apv__mp4u(&b, 0);
-  cats_apv__mp4u(&b, init_only ? 0 : 1);
-  offset = b.bits / 8;
-  if (!init_only)cats_apv__mp4u64(&b, 0);
-  cats_apv__mp4end(&b, box);
-  cats_apv__mp4end(&b, stbl);
-  cats_apv__mp4end(&b, minf);
-  cats_apv__mp4end(&b, mdia);
-  cats_apv__mp4end(&b, trak);
-  if (init_only) {
-    box = cats_apv__mp4box(&b, "mvex");
-    sub = cats_apv__mp4box(&b, "trex");
-    cats_apv__mp4u(&b, 0);
-    cats_apv__mp4u(&b, 1);
-    cats_apv__mp4u(&b, 1);
-    cats_apv__mp4u(&b, 0);
-    cats_apv__mp4u(&b, 0);
-    cats_apv__mp4u(&b, 0x02000000);
-    cats_apv__mp4end(&b, sub);
-    cats_apv__mp4end(&b, box);
-  }
-  cats_apv__mp4end(&b, moov);
-  if (init_only) {
-    if (b.bad) {
-      rc = -2;
-      goto done;
-    }
-    *out = b.p;
-    *out_bytes = b.bits / 8;
-    b.p = NULL;
-    rc = 0;
-    goto done;
-  }
-  rc = -2;
-  if (b.bad || bytes > UINT64_MAX - 16 || b.bits / 8 > SIZE_MAX - 16)goto done;
-  {
-    uint64_t v = (uint64_t)(b.bits / 8) +16;
-    for (unsigned i = 0; i < 8; i++)b.p[offset + i] = (uint8_t)(v >> (56 - 8 * i));
-  }
-  cats_apv__mp4u(&b, 1);
-  cats_apv__bytes(&b, (const uint8_t*)"mdat", 4);
-  cats_apv__mp4u64(&b, (uint64_t)bytes + 16);
-  cats_apv__bytes(&b, raw, bytes);
-  if (b.bad)goto done;
-  *out = b.p;
-  *out_bytes = b.bits / 8;
-  if (info) * info = mi;
-  b.p = NULL;
-  rc = 0;
-done: free(b.p);
-  return rc;
-}
-/* CFR API stays byte-identical. Timed remux preserves the supplied raw AU
- * bytes (including capture_time_distance); the caller supplies the timeline.
- * In VFR info, fps_num is the timescale and fps_den=0 is the VFR sentinel. */
-static inline int cats_apv_mux_mp4(const uint8_t *raw, size_t bytes, unsigned fps_num, unsigned fps_den, uint8_t **out, size_t *out_bytes, cats_apv_mp4_info *info)
-{
-  return cats_apv__mux_timed(raw, bytes, fps_num, fps_den, NULL, 0, 0, out, out_bytes, info);
-}
-static inline int cats_apv_mux_mp4_timed(const uint8_t *raw, size_t bytes, uint32_t timescale, const uint32_t *durations, size_t count, uint8_t **out, size_t *out_bytes, cats_apv_mp4_info *info)
-{
-  if (!durations)return -1;
-  return cats_apv__mux_timed(raw, bytes, timescale, 0, durations, count, 0, out, out_bytes, info);
-}
-/* VFR native encoder. Per-AU rate cap uses its display interval (not a
- * sliding-window HRD). Exact media ticks, fractional-ms carry for APV's
- * 8-bit previous-capture interval. Existing 4..240 fps and 1e6 tick/s
- * limits apply to each interval. Signaling uses a common level/band able
- * to cover the maximum luma and coded rates of every encoded interval.
- * c->fps_num/fps_den are ignored: durations are authoritative. */
-static inline int cats_apv_encode_format_timed_rate(const uint16_t *src, size_t samples, size_t frames, const cats_apv_config *c, unsigned chroma, unsigned depth, const cats_apv_options *o, const cats_apv_advanced_options *adv, unsigned strength, const cats_apv_rate_config *rate, uint32_t timescale, const uint32_t *durations, uint8_t **out, size_t *out_bytes, cats_apv_stats *stats)
-{
-  cats_apv__info a;
-  cats_apv_config cfg;
-  cats_apv_stats st = {0, 0, 0, 0, 0, 0, 0}, one;
-  cats_apv__buf all = {NULL, 0, 0, 0};
-  uint8_t *raw = NULL;
-  size_t n = 0, cap;
-  uint64_t peak_luma = 0, peak_bits = 0, phase = 0;
-  unsigned distance = 0;
-  int rc = -1;
-  size_t shift = adv && adv->au_info ? 27u : 0u;
-  if (!c || !rate || !src || !out || !out_bytes || !frames || frames > UINT32_MAX || !durations || !timescale || timescale > 1000000u)return -1;
-  cfg = *c;
-  cfg.fps_num = timescale;
-  cfg.fps_den = durations[0];
-  if (!cats_apv__layout_format(&cfg, &a, chroma, depth) || frames > SIZE_MAX / a.samples || samples != frames * a.samples || samples > SIZE_MAX / sizeof(*src))return -1;
-  /* Validate the whole schedule before any frame allocation. */
-  for (size_t i = 0; i < frames; i++) {
-    cfg.fps_den = durations[i];
-    rc = cats_apv_rate_frame_limit(&cfg, rate, &cap);
-    if (rc)return rc;
-    if (adv && (adv->fixed_au_bytes > cap || (rate->constant_au && adv->fixed_au_bytes && adv->fixed_au_bytes != cap)))return -3;
-  }
-  for (size_t i = 0; i < frames; i++) {
-    uint64_t luma, bits;
-    cfg.fps_den = durations[i];
-    rc = cats_apv_encode_format_rate(src + i * a.samples, a.samples, 1, &cfg, chroma, depth, o, adv, strength, rate, &raw, &n, &one);
-    if (rc)goto done;
-    /* frame_info starts at 16; capture_time_distance is byte 10 of it. */
-    raw[26 + shift] = (uint8_t)distance;
-    if (shift)raw[32] = (uint8_t)distance;
-    phase += (uint64_t)durations[i] * 1000;
-    distance = (unsigned)(phase / timescale);
-    phase %= timescale;
-    luma = (uint64_t)cfg.width * cfg.height * timescale;
-    bits = (uint64_t)n * 8 * timescale;
-    luma = luma / cfg.fps_den + (luma % cfg.fps_den != 0);
-    bits = bits / cfg.fps_den + (bits % cfg.fps_den != 0);
-    if (luma > peak_luma)peak_luma = luma;
-    if (bits > peak_bits)peak_bits = bits;
-    rc = -2;
-    if (n > SIZE_MAX - st.bytes || one.tiles > SIZE_MAX - st.tiles || one.nonzero_ac > SIZE_MAX - st.nonzero_ac)goto done;
-    cats_apv__bytes(&all, raw, n);
-    if (all.bad)goto done;
-    free(raw);
-    raw = NULL;
-    st.frames++;
-    st.bytes += n;
-    st.tiles += one.tiles;
-    st.nonzero_ac += one.nonzero_ac;
-    if (one.max_qp > st.max_qp)st.max_qp = one.max_qp;
-  }
-  if (rate->level_idc) {
-    st.level_idc = rate->level_idc;
-    st.band_idc = rate->band_idc;
-  } else for (unsigned i = 0; i < 14 && !st.level_idc; i++)for (unsigned j = 0; j < 4; j++) {
-        unsigned lv = 30u * (i / 2 + 1) +3u * (i % 2);
-        uint64_t luma = 0, bits = 0;
-        if (!cats_apv__level_limits(lv, j, &luma, &bits)) {
-          rc = -3;
-          goto done;
-        }
-        if (luma >= peak_luma && bits >= peak_bits) {
-          st.level_idc = lv;
-          st.band_idc = j;
-          break;
-        }
-      }
-  if (!st.level_idc) {
-    rc = -3;
-    goto done;
-  }
-  for (size_t pos = 0; pos < st.bytes;) {
-    size_t len = (size_t)cats_apv__be32(all.p + pos) +4;
-    all.p[pos + 17 + shift] = (uint8_t)st.level_idc;
-    all.p[pos + 18 + shift] = (uint8_t)(st.band_idc << 5);
-    if (shift) {
-      all.p[pos + 23] = (uint8_t)st.level_idc;
-      all.p[pos + 24] = (uint8_t)(st.band_idc << 5);
-    }
-    pos += len;
-  }
-  *out = all.p;
-  *out_bytes = st.bytes;
-  if (stats) * stats = st;
-  all.p = NULL;
-  rc = 0;
-done: free(raw);
-  free(all.p);
-  return rc;
-}
-static inline int cats_apv_encode_format_timed_rate_mp4(const uint16_t *src, size_t samples, size_t frames, const cats_apv_config *c, unsigned chroma, unsigned depth, const cats_apv_options *o, const cats_apv_advanced_options *adv, unsigned strength, const cats_apv_rate_config *rate, uint32_t timescale, const uint32_t *durations, uint8_t **out, size_t *out_bytes, cats_apv_stats *stats)
-{
-  uint8_t *raw = NULL;
-  size_t n = 0;
-  cats_apv_stats st;
-  int rc;
-  if (!out || !out_bytes)return -1;
-  rc = cats_apv_encode_format_timed_rate(src, samples, frames, c, chroma, depth, o, adv, strength, rate, timescale, durations, &raw, &n, &st);
-  if (!rc)rc = cats_apv_mux_mp4_timed(raw, n, timescale, durations, frames, out, out_bytes, NULL);
-  free(raw);
-  if (!rc && stats) * stats = st;
-  return rc;
-}
-/* Direct native encoder + lossless container packaging. stats->bytes is the
- * raw APV byte count, out_bytes is the complete MP4 file size. */
-static inline int cats_apv_encode_format_mp4(const uint16_t *src, size_t samples, size_t frames, const cats_apv_config *c, unsigned chroma, unsigned depth, const cats_apv_options *o, const cats_apv_advanced_options *adv, unsigned strength, uint8_t **out, size_t *out_bytes, cats_apv_stats *stats)
-{
-  uint8_t *raw = NULL;
-  size_t bytes = 0;
-  cats_apv_stats st;
-  int rc;
-  if (!c || !out || !out_bytes)return -1;
-  rc = cats_apv_encode_format_rdo(src, samples, frames, c, chroma, depth, o, adv, strength, &raw, &bytes, &st);
-  if (!rc)rc = cats_apv_mux_mp4(raw, bytes, c->fps_num, c->fps_den, out, out_bytes, NULL);
-  free(raw);
-  if (!rc && stats) * stats = st;
-  return rc;
-}
-static inline int cats_apv_encode_format_rate_mp4(const uint16_t *src, size_t samples, size_t frames, const cats_apv_config *c, unsigned chroma, unsigned depth, const cats_apv_options *o, const cats_apv_advanced_options *adv, unsigned strength, const cats_apv_rate_config *rate, uint8_t **out, size_t *out_bytes, cats_apv_stats *stats)
-{
-  uint8_t *raw = NULL;
-  size_t bytes = 0;
-  cats_apv_stats st;
-  int rc;
-  if (!c || !out || !out_bytes)return -1;
-  rc = cats_apv_encode_format_rate(src, samples, frames, c, chroma, depth, o, adv, strength, rate, &raw, &bytes, &st);
-  if (!rc)rc = cats_apv_mux_mp4(raw, bytes, c->fps_num, c->fps_den, out, out_bytes, NULL);
-  free(raw);
-  if (!rc && stats) * stats = st;
-  return rc;
-}
-/* v1460: incremental primary picture encoder. No frame history is needed by
- * APV. An explicit level/band keeps the configuration stable without looking
- * ahead. Borrowed option arrays/metadata must remain immutable and valid until
- * the last push. State and output arguments are unchanged on any error.
- * burst_bytes=0 exactly preserves the v1459 per-interval rate algorithm.
- * A nonzero burst permits spending saved whole bytes from earlier intervals;
- * credits start at zero, are bounded, and never exceed the independent RFC
- * level/band and application per-AU limits. This is NOT normative HRD/VBV. */
-typedef struct {
-  cats_apv_config config;
-  cats_apv_options options;
-  cats_apv_advanced_options advanced;
-  cats_apv_rate_config rate;
-  unsigned chroma, depth, strength, fragmented, initialized;
-  uint32_t timescale, frames;
-  size_t frame_samples, burst_bytes;
-  uint64_t ticks, phase, credit, rate_phase;
-  unsigned previous_distance;
-} cats_apv_stream;
-static inline int cats_apv_stream_init(cats_apv_stream *s, const cats_apv_config *c, unsigned chroma, unsigned depth, const cats_apv_options *o, const cats_apv_advanced_options *adv, unsigned strength, const cats_apv_rate_config *rate, uint32_t timescale, unsigned fragmented, size_t burst_bytes)
-{
-  cats_apv_stream t;
-  cats_apv__info a;
-  cats_apv_config cfg;
-  size_t extra;
-  uint64_t luma, bps;
-  if (!s || !c || !rate || !timescale || timescale > 1000000u || fragmented > 1 || strength > 8 || !rate->level_idc || rate->constant_au > 1 || !cats_apv__level_limits(rate->level_idc, rate->band_idc, &luma, &bps) || burst_bytes >= UINT32_MAX)return -1;
-  if (burst_bytes && (!rate->target_bps || rate->target_bps > bps || rate->constant_au))return -1;
-  if (rate->constant_au && (!rate->target_bps || rate->target_bps > bps))return -1;
-  cfg = *c;
-  cfg.fps_num = 30;
-  cfg.fps_den = 1;
-  if (!cats_apv__layout_format(&cfg, &a, chroma, depth) || !cats_apv__options_valid(o, &a))return -1;
-  /* The actual interval cap is checked before each push. */
-  if (!cfg.max_frame_bytes)cfg.max_frame_bytes = UINT32_MAX - 1u;
-  if (!cats_apv__advanced_valid(&cfg, adv, &extra))return -1;
-  memset(&t, 0, sizeof(t));
-  t.config = *c;
-  if (o)t.options = *o;
-  if (adv)t.advanced = *adv;
-  t.rate = *rate;
-  t.chroma = chroma;
-  t.depth = depth;
-  t.strength = strength;
-  t.fragmented = fragmented;
-  t.timescale = timescale;
-  t.frame_samples = a.samples;
-  t.burst_bytes = burst_bytes;
-  t.initialized = 1;
-  *s = t;
-  return 0;
-}
-/* Append one sync sample, with explicit duration and size, relative moof
- * addressing and a 64-bit decode time. Each output is an independent media
- * segment when preceded by the initial ftyp/moov. */
-static inline int cats_apv__fragment(cats_apv__buf *b, const uint8_t *raw, size_t n, uint32_t sequence, uint64_t ticks, uint32_t duration)
-{
-  size_t moof, box, traf, offset;
-  if (!raw || !n || n >= UINT32_MAX || !sequence || !duration || b->bad)return 0;
-  moof = cats_apv__mp4box(b, "moof");
-  box = cats_apv__mp4box(b, "mfhd");
-  cats_apv__mp4u(b, 0);
-  cats_apv__mp4u(b, sequence);
-  cats_apv__mp4end(b, box);
-  traf = cats_apv__mp4box(b, "traf");
-  box = cats_apv__mp4box(b, "tfhd");
-  cats_apv__mp4u(b, 0x020000);
-  cats_apv__mp4u(b, 1);
-  cats_apv__mp4end(b, box);
-  box = cats_apv__mp4box(b, "tfdt");
-  cats_apv__mp4u(b, 0x01000000);
-  cats_apv__mp4u64(b, ticks);
-  cats_apv__mp4end(b, box);
-  box = cats_apv__mp4box(b, "trun");
-  cats_apv__mp4u(b, 0x000301);
-  cats_apv__mp4u(b, 1);
-  offset = b->bits / 8;
-  cats_apv__mp4u(b, 0);
-  cats_apv__mp4u(b, duration);
-  cats_apv__mp4u(b, (uint32_t)n);
-  cats_apv__mp4end(b, box);
-  cats_apv__mp4end(b, traf);
-  cats_apv__mp4end(b, moof);
-  if (b->bad || b->bits / 8 - moof > 0x7fffffffu-16u)return 0;
-  cats_apv__patch(b, offset, b->bits / 8 - moof + 16);
-  cats_apv__mp4u(b, 1);
-  cats_apv__bytes(b, (const uint8_t*)"mdat", 4);
-  cats_apv__mp4u64(b, (uint64_t)n + 16);
-  cats_apv__bytes(b, raw, n);
-  return !b->bad;
-}
-/* Input is exactly one planar uint16 frame. In fragmented mode first success
- * returns init + media segment, later calls return just moof + mdat. Outputs
- * are owned by caller; stats describe one raw AU, not container overhead. */
-static inline int cats_apv_stream_push(cats_apv_stream *s, const uint16_t *src, size_t samples, uint32_t duration, uint8_t **out, size_t *out_bytes, cats_apv_stats *stats)
-{
-  cats_apv_stream t;
-  cats_apv_config cfg;
-  cats_apv_rate_config rate;
-  cats_apv_stats st;
-  cats_apv__buf b = {NULL, 0, 0, 0};
-  uint8_t *raw = NULL,*init = NULL;
-  size_t n = 0, ni = 0, cap;
-  uint64_t available = 0;
-  int rc;
-  if (!s || s->initialized != 1 || !src || samples != s->frame_samples || !out || !out_bytes || !duration || s->frames == UINT32_MAX || s->ticks > UINT64_MAX - duration)return -1;
-  t = *s;
-  cfg = t.config;
-  cfg.fps_num = t.timescale;
-  cfg.fps_den = duration;
-  rate = t.rate;
-  if (t.burst_bytes) {
-    /* RFC limit and caller cap remain hard even when saved credit is spent. */
-    rate.target_bps = 0;
-    rate.constant_au = 0;
-    rc = cats_apv_rate_frame_limit(&cfg, &rate, &cap);
-    if (rc)return rc;
-    uint64_t denom = 8ull * t.timescale, units = t.rate.target_bps * duration + t.rate_phase;
-    available = units / denom + t.credit;
-    t.rate_phase = units % denom;
-    if (available < cap)cap = (size_t)available;
-    if (!cap)return -3;
-    cfg.max_frame_bytes = cap;
-  }
-  rc = cats_apv_encode_format_rate(src, samples, 1, &cfg, t.chroma, t.depth, &t.options, &t.advanced, t.strength, &rate, &raw, &n, &st);
-  if (rc)return rc;
-  if (t.burst_bytes) {
-    if (n > available) {
-      rc = -3;
-      goto done;
-    }
-    t.credit = available - n;
-    if (t.credit > t.burst_bytes)t.credit = t.burst_bytes;
-  }
-  /* Preserve the previous capture interval (also in the optional AU-info). */
-  raw[26 + (t.advanced.au_info ? 27u : 0u)] = (uint8_t)t.previous_distance;
-  if (t.advanced.au_info)raw[32] = (uint8_t)t.previous_distance;
-  if (t.fragmented) {
-    if (!t.frames) {
-      rc = cats_apv__mux_timed(raw, n, t.timescale, 0, &duration, 1, 1, &init, &ni, NULL);
-      if (rc)goto done;
-      cats_apv__bytes(&b, init, ni);
-    }
-    if (!cats_apv__fragment(&b, raw, n, t.frames + 1, t.ticks, duration)) {
-      rc = -2;
-      goto done;
-    }
-  }
-  t.phase += (uint64_t)duration * 1000;
-  t.previous_distance = (unsigned)(t.phase / t.timescale);
-  t.phase %= t.timescale;
-  t.ticks += duration;
-  t.frames++;
-  if (t.fragmented) {
-    *out = b.p;
-    *out_bytes = b.bits / 8;
-    b.p = NULL;
-  } else {
-    *out = raw;
-    *out_bytes = n;
-    raw = NULL;
-  }
-  *s = t;
-  if (stats) * stats = st;
-  rc = 0;
-done: free(raw);
-  free(init);
-  free(b.p);
-  return rc;
-}
-/* v1739: opt-in measured picture refinement, with no change to the v1460
- * state layout. Every trial starts from the same committed stream state.
- * Score visible reconstructed samples, including alpha (APV is lossy).
- * Existing rate/level limits and fixed-AU padding apply to every candidate. */
-typedef struct {
-  unsigned trials;       /* 1..32 extra native encode attempts */
-  unsigned use_budget;   /* 0: baseline AU ceiling; 1: explicit rate/cap */
-  unsigned tile_mask;    /* bits 0..2: 16x8, 32x16, 64x32 MB */
-  unsigned components;   /* 1: also explore component QP offsets */
-} cats_apv_pixel_config_v1739;
-typedef struct {
-  uint64_t baseline_sse, selected_sse;
-  size_t baseline_bytes;
-  unsigned attempts, decoded_candidates, selected_qp, selected_strength;
-  unsigned selected_tile_width_mbs, selected_tile_height_mbs;
-  int selected_offsets[4];
-} cats_apv_pixel_stats_v1739;
-static inline int cats_apv__score_v1739(const uint8_t *p, size_t n, const uint16_t *src, size_t samples, uint64_t *score)
-{
-  uint16_t *dec = NULL;
-  size_t count = 0, used = 0;
-  uint64_t e = 0;
-  int rc = cats_apv_decode_primary_au(p, n, samples, &dec, &count, &used, NULL);
-  if (rc || count != samples || used != n) {
-    free(dec);
-    return -2;
-  }
-  for (size_t i = 0; i < count; i++) {
-    int64_t d = (int64_t)src[i] - dec[i];
-    e += (uint64_t)(d * d);
-  }
-  free(dec);
-  *score = e;
-  return 0;
-}
-static inline int cats_apv_stream_push_pixels_v1739(cats_apv_stream *s, const uint16_t *src, size_t samples, uint32_t duration, const cats_apv_pixel_config_v1739 *opt, uint8_t **out, size_t *out_bytes, cats_apv_stats *stats, cats_apv_pixel_stats_v1739 *pixels)
-{
-  cats_apv_stream base, best, trial;
-  cats_apv_stats st, bestst;
-  cats_apv_pixel_stats_v1739 ps;
-  cats_apv__buf b = {NULL, 0, 0, 0};
-  uint8_t *raw = NULL,*cand = NULL,*init = NULL;
-  size_t n = 0, cn = 0, ni = 0;
-  unsigned maxq, geometry, component_count;
-  uint64_t e;
-  int rc;
-  /* Candidate list is deterministic. Baseline is always retained as fallback.
-   * Type 0: geometry, 1: requested QP, 2: RDO strength, 3: offsets. */
-  static const int plan[][3] = {
-    {0, 0, 0}, {0, 1, 0}, {0, 2, 0}, {1, -4, 0}, {1, 4, 0}, {2, 0, 0}, {2, 2, 0},
-    {3, -3, 0}, {3, 3, 0}, {3, -3, 1}, {3, 3, 1}, {1, -1, 0}, {1, 1, 0}, {2, 1, 0},
-    {1, -8, 0}, {1, 8, 0}, {2, 4, 0}, {3, -6, 0}, {3, 6, 0}, {3, -3, 2}, {3, 3, 2},
-    {1, -2, 0}, {1, 2, 0}, {2, 8, 0}, {0, 0, -4}, {0, 1, -4}, {0, 2, -4},
-    {0, 0, 4}, {0, 1, 4}, {0, 2, 4}, {1, -12, 0}, {1, 12, 0}
-  };
-  static const unsigned tw[] = {16, 32, 64}, th[] = {8, 16, 32};
-  if (!s || !opt || !src || !out || !out_bytes || !opt->trials || opt->trials > 32 || opt->use_budget > 1 || opt->tile_mask > 7 || opt->components > 1)return -1;
-  base = *s;
-  base.fragmented = 0;
-  best = base;
-  rc = cats_apv_stream_push(&best, src, samples, duration, &raw, &n, &bestst);
-  if (rc)return rc;
-  memset(&ps, 0, sizeof(ps));
-  rc = cats_apv__score_v1739(raw, n, src, samples, &ps.baseline_sse);
-  if (rc)goto done;
-  ps.selected_sse = ps.baseline_sse;
-  ps.baseline_bytes = n;
-  ps.selected_qp = base.config.qp;
-  ps.selected_strength = base.strength;
-  ps.selected_tile_width_mbs = base.config.tile_width_mbs ? base.config.tile_width_mbs : 32;
-  ps.selected_tile_height_mbs = base.config.tile_height_mbs ? base.config.tile_height_mbs : 16;
-  memcpy(ps.selected_offsets, base.options.qp_offset, sizeof(ps.selected_offsets));
-  maxq = 51 + 6 * (base.depth - 8);
-  component_count = base.chroma == 0 ? 1 : base.chroma == 4 ? 4 : 3;
-  geometry = base.options.tile_qp_offsets ? 0 : opt->tile_mask;
-  for (size_t k = 0; k < sizeof(plan) / sizeof(plan[0]) && ps.attempts < opt->trials; k++) {
-    int type = plan[k][0], v = plan[k][1], other = plan[k][2], q = (int)base.config.qp;
-    trial = base;
-    if (type == 0) {
-      if (!(geometry & (1u << v)))continue;
-      trial.config.tile_width_mbs = tw[v];
-      trial.config.tile_height_mbs = th[v];
-      q += other;
-      if (tw[v] == (base.config.tile_width_mbs ? base.config.tile_width_mbs : 32) && th[v] == (base.config.tile_height_mbs ? base.config.tile_height_mbs : 16) && !other)continue;
-    } else if (type == 1)q += v;
-    else if (type == 2) {
-      if ((unsigned)v == base.strength)continue;
-      trial.strength = (unsigned)v;
-    } else {
-      if (!opt->components || component_count == 1 || (other == 2 && component_count != 4))continue;
-      /* Offset a single group while balancing the other channels. Existing
-       * application offsets are the center of the search, not overwritten. */
-      for (unsigned c = 0; c < component_count; c++) {
-        int d = other == 0 ? (c == 0 ? v : -v / 2) : other == 1 ? ((c == 1 || c == 2) ? v : -v / 2) : (c == 3 ? v : -v / 2);
-        int z = base.options.qp_offset[c] + d;
-        trial.options.qp_offset[c] = z < -75 ? -75 : z > 75 ? 75 : z;
-      }
-    }
-    if (q < 0)q = 0;
-    if (q > (int)maxq)q = (int)maxq;
-    trial.config.qp = (unsigned)q;
-    if (type == 1 && trial.config.qp == base.config.qp)continue;
-    /* Preserve the original caller budget as well as saved-credit limits.
-     * With no explicit budget, the budget policy also uses baseline size. */
-    if (!opt->use_budget || (!base.rate.target_bps && !base.config.max_frame_bytes && !base.advanced.fixed_au_bytes)) {
-      if (!trial.config.max_frame_bytes || trial.config.max_frame_bytes > ps.baseline_bytes)trial.config.max_frame_bytes = ps.baseline_bytes;
-    }
-    ps.attempts++;
-    rc = cats_apv_stream_push(&trial, src, samples, duration, &cand, &cn, &st);
-    if (rc == -3 || rc == -1) {
-      free(cand);
-      cand = NULL;
-      continue;
-    }
-    if (rc)goto done;
-    rc = cats_apv__score_v1739(cand, cn, src, samples, &e);
-    if (rc)goto done;
-    ps.decoded_candidates++;
-    if ((opt->use_budget || cn <= ps.baseline_bytes) && (e < ps.selected_sse || (e == ps.selected_sse && cn < n))) {
-      free(raw);
-      raw = cand;
-      cand = NULL;
-      n = cn;
-      best = trial;
-      bestst = st;
-      ps.selected_sse = e;
-      ps.selected_qp = trial.config.qp;
-      ps.selected_strength = trial.strength;
-      ps.selected_tile_width_mbs = trial.config.tile_width_mbs ? trial.config.tile_width_mbs : 32;
-      ps.selected_tile_height_mbs = trial.config.tile_height_mbs ? trial.config.tile_height_mbs : 16;
-      memcpy(ps.selected_offsets, trial.options.qp_offset, sizeof(ps.selected_offsets));
-    }
-    free(cand);
-    cand = NULL;
-  }
-  /* Package only the winning AU. Restore persistent controls: geometry,
-   * offsets and requested QP changes are local to this picture. */
-  best.config = s->config;
-  best.options = s->options;
-  best.strength = s->strength;
-  best.fragmented = s->fragmented;
-  if (s->fragmented) {
-    if (!s->frames) {
-      rc = cats_apv__mux_timed(raw, n, s->timescale, 0, &duration, 1, 1, &init, &ni, NULL);
-      if (rc)goto done;
-      cats_apv__bytes(&b, init, ni);
-    }
-    if (!cats_apv__fragment(&b, raw, n, s->frames + 1, s->ticks, duration)) {
-      rc = -2;
-      goto done;
-    }
-    *out = b.p;
-    *out_bytes = b.bits / 8;
-    b.p = NULL;
-  } else {
-    *out = raw;
-    *out_bytes = n;
-    raw = NULL;
-  }
-  *s = best;
-  if (stats) * stats = bestst;
-  if (pixels) * pixels = ps;
-  rc = 0;
-done: free(raw);
-  free(cand);
-  free(init);
-  free(b.p);
-  return rc;
-}
 
-/* v1771: measured picture quantization-matrix selection. All matrices are
- * component-major 8x8 raster order and use the existing RFC 9924 syntax.
- * The caller's matrix (or implicit flat 16) is the baseline. No candidate
- * state or stack matrix pointer escapes the call. */
-typedef struct {
-  unsigned preset_mask; /* bits 0..3: implicit flat, low/high freq, component */
-  unsigned use_budget;  /* 0: no larger than baseline; 1: explicit rate/cap */
-  const uint8_t *custom_matrix;
-  size_t custom_bytes; /* optional candidate 5 */
-} cats_apv_matrix_config_v1771;
-typedef struct {
-  unsigned attempted_mask, valid_mask, selected; /* bit/id 0: baseline; 1..4 presets; 5 custom */
-  uint64_t sse[6];
-  size_t bytes[6]; /* valid only where valid_mask has a bit */
-} cats_apv_matrix_report_v1771;
-/* Returns 0 for a valid explicit preset (2..4). Preset 1 is implicit flat
- * and must omit the matrix flag, saving 64 bytes per component. */
-static inline int cats_apv_matrix_preset_v1771(unsigned preset, unsigned chroma, uint8_t *matrix, size_t bytes)
-{
-  unsigned nc = chroma == 0 ? 1 : chroma == 4 ? 4 : chroma == 2 || chroma == 3 ? 3 : 0;
-  if (!matrix || !nc || bytes != 64u * nc || preset < 2 || preset > 4)return -1;
-  for (unsigned k = 0; k < nc; k++)for (unsigned y = 0; y < 8; y++)for (unsigned x = 0; x < 8; x++) {
-        unsigned f = x + y, v = 16;
-        if (preset == 2)v = 8u+2u * f; /* protect DC and low frequencies */
-        else if (preset == 3)v = 30u-(3u * f) / 2u; /* give high frequencies relatively finer steps */
-        else v = (k == 1 || k == 2) ? 24u : 12u; /* preserve luma and alpha relative to chroma */
-        matrix[k * 64u+y * 8u+x] = (uint8_t)v;
-      }
-  return 0;
-}
-static inline int cats_apv_stream_push_matrix_v1771(cats_apv_stream *s, const uint16_t *src, size_t samples, uint32_t duration, const cats_apv_matrix_config_v1771 *opt, uint8_t **out, size_t *out_bytes, cats_apv_stats *stats, cats_apv_matrix_report_v1771 *report)
-{
-  cats_apv_stream base, best, trial;
-  cats_apv_stats bestst, st;
-  cats_apv_matrix_report_v1771 r;
-  cats_apv__buf b = {NULL, 0, 0, 0};
-  uint8_t matrix[256],*raw = NULL,*cand = NULL,*init = NULL;
-  size_t n = 0, cn = 0, ni = 0, mb;
-  unsigned mask;
-  int rc = 0, have = 0;
-  if (!s || s->initialized != 1 || !src || !out || !out_bytes || !opt || opt->preset_mask > 15 || opt->use_budget > 1)return -1;
-  mb = 64u * (s->chroma == 0 ? 1u : s->chroma == 4 ? 4u : 3u);
-  if (opt->custom_matrix) {
-    if (opt->custom_bytes != mb)return -1;
-    for (size_t i = 0; i < mb; i++)if (!opt->custom_matrix[i])return -1;
-  } else if (opt->custom_bytes)return -1;
-  memset(&r, 0, sizeof(r));
-  base = *s;
-  base.fragmented = 0;
-  mask = 1u | (opt->preset_mask << 1) | (opt->custom_matrix ? 32u : 0u);
-  for (unsigned i = 0; i < 6; i++)if (mask & (1u << i)) {
-      trial = base;
-      if (i == 1) {
-        trial.options.quant_matrices = NULL;
-        trial.options.quant_matrix_bytes = 0;
-      } else if (i >= 2 && i <= 4) {
-        if (cats_apv_matrix_preset_v1771(i, base.chroma, matrix, mb)) {
-          rc = -1;
-          goto done;
-        }
-        trial.options.quant_matrices = matrix;
-        trial.options.quant_matrix_bytes = mb;
-      } else if (i == 5) {
-        trial.options.quant_matrices = opt->custom_matrix;
-        trial.options.quant_matrix_bytes = mb;
-      }
-      if (i && (r.valid_mask & 1u) && (!opt->use_budget || (!base.rate.target_bps && !base.config.max_frame_bytes && !base.advanced.fixed_au_bytes))) {
-        if (!trial.config.max_frame_bytes || trial.config.max_frame_bytes > r.bytes[0])trial.config.max_frame_bytes = r.bytes[0];
-      }
-      r.attempted_mask |= 1u << i;
-      rc = cats_apv_stream_push(&trial, src, samples, duration, &cand, &cn, &st);
-      /* Only a true budget failure may be rescued. Invalid source/options and
-       * allocation failures remain hard failures. Never skip an invalid input. */
-      if (rc == -3) {
-        if (!i && !opt->use_budget)goto done;
-        continue;
-      }
-      if (rc)goto done;
-      rc = cats_apv__score_v1739(cand, cn, src, samples, &r.sse[i]);
-      if (rc)goto done;
-      r.valid_mask |= 1u << i;
-      r.bytes[i] = cn;
-      if (!have || r.sse[i] < r.sse[r.selected] || (r.sse[i] == r.sse[r.selected] && cn < n)) {
-        free(raw);
-        raw = cand;
-        cand = NULL;
-        n = cn;
-        best = trial;
-        bestst = st;
-        r.selected = i;
-        have = 1;
-      }
-      free(cand);
-      cand = NULL;
-    }
-  if (!have) {
-    rc = -3;
-    goto done;
-  }
-  /* Restore persistent controls including the caller's original pointers. */
-  best.config = s->config;
-  best.options = s->options;
-  best.fragmented = s->fragmented;
-  if (s->fragmented) {
-    if (!s->frames) {
-      rc = cats_apv__mux_timed(raw, n, s->timescale, 0, &duration, 1, 1, &init, &ni, NULL);
-      if (rc)goto done;
-      cats_apv__bytes(&b, init, ni);
-    }
-    if (!cats_apv__fragment(&b, raw, n, s->frames + 1, s->ticks, duration)) {
-      rc = -2;
-      goto done;
-    }
-    *out = b.p;
-    *out_bytes = b.bits / 8;
-    b.p = NULL;
-  } else {
-    *out = raw;
-    *out_bytes = n;
-    raw = NULL;
-  }
-  *s = best;
-  if (stats) * stats = bestst;
-  if (report) * report = r;
-  rc = 0;
-done: free(raw);
-  free(cand);
-  free(init);
-  free(b.p);
-  return rc;
-}
-/* Native input adapter for common planar video. Input chroma codes use APV
- * numbering except 1 = input-only 4:2:0. Samples are unshifted unsigned codes.
- * Output is 400/422/444/4444; 420 is promoted to 422 by replicating each
- * chroma row twice (no implicit colorspace/range conversion). Depth increase
- * shifts codes left; reduction rounds to nearest and clips to legal range.
- * All inputs are validated before any output is written. Buffers must not alias.
- * Width must be even for 420/422; odd heights use ceil(h/2) source rows. */
-static inline int cats_apv_convert_planar_v1771(const uint16_t *src, size_t samples, unsigned width, unsigned height, unsigned src_chroma, unsigned src_depth, unsigned dst_depth, uint16_t *dst, size_t capacity, size_t *written)
-{
-  size_t y, c, need, inneed;
-  unsigned nc = src_chroma == 0 ? 1u : src_chroma == 4 ? 4u : 3u;
-  if (!src || !dst || !written || !width || !height || width > 8192 || height > 8192 || src_chroma > 4 || src_depth < 8 || src_depth > 16 || dst_depth < 10 || dst_depth > 12 || (src_chroma == 0 && dst_depth != 10) || ((src_chroma == 1 || src_chroma == 2) && (width & 1)))return -1;
-  y = (size_t)width * height;
-  c = (src_chroma == 1 || src_chroma == 2) ? y / 2u : y;
-  need = y + c * (nc - 1u);
-  inneed = src_chroma == 1 ? y + (size_t)width * ((height + 1u) / 2u) : need;
-  if (samples != inneed || capacity < need)return -1;
-  for (size_t i = 0; i < inneed; i++)if (src[i] > ((1u << src_depth) -1u))return -1;
-  for (unsigned k = 0; k < nc; k++) {
-    unsigned pw = k && (src_chroma == 1 || src_chroma == 2) ? width / 2u : width;
-    size_t ph = k && src_chroma == 1 ? (height + 1u) / 2u : height, so = k ? y + (k - 1u) * (size_t)pw * ph : 0, doff = k ? y + (k - 1u) * c : 0;
-    for (unsigned row = 0; row < height; row++)for (unsigned x = 0; x < pw; x++) {
-        unsigned v = src[so + (size_t)(k && src_chroma == 1 ? row / 2u : row) * pw + x];
-        if (src_depth < dst_depth)v <<= dst_depth - src_depth;
-        else if (src_depth > dst_depth) {
-          unsigned shift = src_depth - dst_depth;
-          v = (v + (1u << (shift-1u)))>>shift;
-          if (v >= (1u << dst_depth))v = (1u << dst_depth) -1u;
-        }
-        dst[doff + (size_t)row * pw + x] = (uint16_t)v;
-      }
-  }
-  *written = need;
-  return 0;
-}
 
-/* Bounded ISO BMFF box walker; sizes include header, including largesize. */
-typedef struct {
-  const uint8_t *p;
-  size_t n;
-  uint32_t tag;
-} cats_apv__box;
 #define CATS_APV__TAG(a,b,c,d) (((uint32_t)(a)<<24)|((uint32_t)(b)<<16)|((uint32_t)(c)<<8)|(uint32_t)(d))
-static inline int cats_apv__nextbox(const uint8_t *p, size_t n, size_t *at, cats_apv__box *b)
-{
-  size_t left, head = 8;
-  uint64_t len;
-  if (*at > n)return -1;
-  left = n - *at;
-  if (!left)return 0;
-  if (left < 8)return -1;
-  p += *at;
-  len = cats_apv__be32(p);
-  b->tag = cats_apv__be32(p + 4);
-  if (len == 1) {
-    if (left < 16)return -1;
-    len = cats_apv__be64(p + 8);
-    head = 16;
-  } else if (!len)len = left;
-  if (len < head || len > left)return -1;
-  b->p = p + head;
-  b->n = (size_t)len - head;
-  *at += (size_t)len;
-  return 1;
-}
-/* Returns -1 on malformed or duplicate box, 0 if absent, 1 if unique. */
-static inline int cats_apv__getbox(const cats_apv__box *parent, uint32_t tag, cats_apv__box *dst)
-{
-  size_t pos = 0;
-  cats_apv__box b;
-  int r, found = 0;
-  while ((r = cats_apv__nextbox(parent->p, parent->n, &pos, &b)) > 0)if (b.tag == tag) {
-      if (found)return -1;
-      *dst = b;
-      found = 1;
-    }
-  return r < 0 ? -1 : found;
-}
-static inline int cats_apv__mp4records(const cats_apv__box *conf, cats_apv_picture_info *records, uint8_t *ignore, unsigned *count, unsigned w, unsigned h)
-{
-  size_t pos = 8;
-  const uint8_t *p = conf->p;
-  unsigned nr;
-  /* Only a primary-picture configuration entry is supported. */
-  if (conf->n < 8 || cats_apv__be32(p) || p[4] != 1 || p[5] != 1 || p[6] != 1 || !p[7])return 0;
-  nr = p[7];
-  for (unsigned i = 0; i < nr; i++) {
-    cats_apv_picture_info *r = records + i;
-    unsigned flags;
-    if (conf->n - pos < 14)return 0;
-    flags = p[pos];
-    if (flags & 252)return 0;
-    memset(r, 0, sizeof(*r));
-    ignore[i] = (uint8_t)(flags & 1);
-    r->color_present = (flags >> 1) & 1;
-    r->profile = p[pos + 1];
-    r->level_idc = p[pos + 2];
-    r->band_idc = p[pos + 3];
-    r->width = cats_apv__be32(p + pos + 4);
-    r->height = cats_apv__be32(p + pos + 8);
-    r->chroma = p[pos + 12] >> 4;
-    r->depth = (p[pos + 12] & 15) +8;
-    r->capture_time_distance = p[pos + 13];
-    if (r->width != w || r->height != h || r->band_idc > 3 || r->level_idc < 30 || r->level_idc > 213 || (r->level_idc % 30 != 0 && r->level_idc % 30 != 3) || !cats_apv_format_valid(r->profile, r->chroma, r->depth) || (i && !cats_apv__same_format(records, r)))return 0;
-    pos += 14;
-    r->primaries = r->transfer = r->matrix = 2;
-    if (r->color_present) {
-      if (conf->n - pos < 4 || (p[pos + 3] & 127))return 0;
-      r->primaries = p[pos];
-      r->transfer = p[pos + 1];
-      r->matrix = p[pos + 2];
-      r->full_range = p[pos + 3] >> 7;
-      pos += 4;
-    }
-  }
-  if (pos != conf->n)return 0;
-  *count = nr;
-  return 1;
-}
-/* Find one APV video track. Other tracks are ignored, not copied. A track
- * with multiple sample descriptions is outside this extractor's scope. */
-static inline int cats_apv__apvtrack(const cats_apv__box *trak, cats_apv__box *stbl, cats_apv__box *mdhd, cats_apv__box *entry)
-{
-  cats_apv__box mdia, hdlr, minf, sd, e;
-  size_t pos = 8;
-  int r;
-  if (cats_apv__getbox(trak, CATS_APV__TAG('m', 'd', 'i', 'a'), &mdia) != 1)return -1;
-  if (cats_apv__getbox(&mdia, CATS_APV__TAG('h', 'd', 'l', 'r'), &hdlr) != 1 || hdlr.n < 12)return -1;
-  if (cats_apv__be32(hdlr.p + 8) != CATS_APV__TAG('v', 'i', 'd', 'e'))return 0;
-  if (cats_apv__getbox(&mdia, CATS_APV__TAG('m', 'd', 'h', 'd'), mdhd) != 1 || cats_apv__getbox(&mdia, CATS_APV__TAG('m', 'i', 'n', 'f'), &minf) != 1 || cats_apv__getbox(&minf, CATS_APV__TAG('s', 't', 'b', 'l'), stbl) != 1 || cats_apv__getbox(stbl, CATS_APV__TAG('s', 't', 's', 'd'), &sd) != 1 || sd.n < 8 || cats_apv__be32(sd.p))return -1;
-  unsigned n = cats_apv__be32(sd.p + 4), found = 0;
-  for (unsigned i = 0; i < n; i++) {
-    r = cats_apv__nextbox(sd.p, sd.n, &pos, &e);
-    if (r != 1)return -1;
-    if (e.tag == CATS_APV__TAG('a', 'p', 'v', '1')) {
-      if (found)return -1;
-      *entry = e;
-      found = 1;
-    }
-  }
-  if (pos != sd.n)return -1;
-  if (!found)return 0;
-  if (n != 1 || entry->n < 78 || cats_apv__be16(entry->p + 6) != 1)return -1;
-  /* Only self-contained media data is accepted. */
-  {
-    cats_apv__box dinf, dref, url;
-    size_t p = 8;
-    if (cats_apv__getbox(&minf, CATS_APV__TAG('d', 'i', 'n', 'f'), &dinf) != 1 || cats_apv__getbox(&dinf, CATS_APV__TAG('d', 'r', 'e', 'f'), &dref) != 1 || dref.n < 8 || cats_apv__be32(dref.p) || !cats_apv__be32(dref.p + 4) || cats_apv__nextbox(dref.p, dref.n, &p, &url) != 1 || url.tag != CATS_APV__TAG('u', 'r', 'l', ' ') || url.n != 4 || cats_apv__be32(url.p) != 1)return -1;
-  }
-  return 1;
-}
-/* Extract sample bytes without transcoding from a non-fragmented CFR APV
- * track with a single apv1 description. stco/co64 and fixed/variable stsz,
- * multiple chunks and interleaving are accepted; one mdat is required.
- * max_raw_bytes bounds allocation. No presentation edits are applied. */
-typedef struct {
-  uint32_t timescale;
-  uint64_t total_ticks;
-  size_t count;
-  uint32_t *durations;
-} cats_apv_mp4_timing;
-static inline int cats_apv__demux_timed(const uint8_t *src, size_t bytes, size_t max_raw_bytes, uint8_t **out, size_t *out_bytes, cats_apv_mp4_info *info, cats_apv_mp4_timing *timing)
-{
-  cats_apv__box root = {src, bytes, 0}, moov, mdat, b, stbl = {NULL, 0, 0}, mdhd = {NULL, 0, 0}, entry = {NULL, 0, 0}, conf, sz, sc, co, ts, ss;
-  cats_apv_picture_info records[255], pi;
-  uint8_t ignore[255];
-  unsigned nr = 0, w, h, scale, delta = 0, constant, ns, nc, nsc, offset_size, nt;
-  size_t pos = 0, media_start, media_end, previous_end = 0, total = 0;
-  uint64_t time_count = 0, duration = 0, declared_duration = 0;
-  int found = 0, r, rc = -1, variable = 0;
-  uint8_t *dst = NULL;
-  uint32_t *durations = NULL;
-  cats_apv_mp4_info mi;
-  if (!src || !bytes || !max_raw_bytes || !out || !out_bytes)return -1;
-  if (cats_apv__getbox(&root, CATS_APV__TAG('m', 'o', 'o', 'v'), &moov) != 1 || cats_apv__getbox(&root, CATS_APV__TAG('m', 'd', 'a', 't'), &mdat) != 1 || cats_apv__getbox(&root, CATS_APV__TAG('m', 'o', 'o', 'f'), &b) != 0)return -1;
-  media_start = (size_t)(mdat.p - src);
-  media_end = media_start + mdat.n;
-  if (cats_apv__getbox(&moov, CATS_APV__TAG('m', 'v', 'e', 'x'), &b) != 0)return -1;
-  while ((r = cats_apv__nextbox(moov.p, moov.n, &pos, &b)) > 0)if (b.tag == CATS_APV__TAG('t', 'r', 'a', 'k')) {
-      cats_apv__box s, m, e;
-      int t = cats_apv__apvtrack(&b, &s, &m, &e);
-      if (t < 0)return -1;
-      if (t) {
-        if (found)return -1;
-        stbl = s;
-        mdhd = m;
-        entry = e;
-        found = 1;
-      }
-    }
-  if (r < 0 || !found)return -1;
-  w = cats_apv__be16(entry.p + 24);
-  h = cats_apv__be16(entry.p + 26);
-  {
-    cats_apv__box children = {entry.p + 78, entry.n - 78, 0};
-    if (!w || !h || cats_apv__getbox(&children, CATS_APV__TAG('a', 'p', 'v', 'C'), &conf) != 1 || !cats_apv__mp4records(&conf, records, ignore, &nr, w, h))return -1;
-  }
-  if (mdhd.n < 24)return -1;
-  if (cats_apv__be32(mdhd.p) == 0) {
-    scale = cats_apv__be32(mdhd.p + 12);
-    declared_duration = cats_apv__be32(mdhd.p + 16);
-  } else if (cats_apv__be32(mdhd.p) == 0x01000000 && mdhd.n >= 36) {
-    scale = cats_apv__be32(mdhd.p + 20);
-    declared_duration = cats_apv__be64(mdhd.p + 24);
-  } else return -1;
-  if (!scale)return -1;
-  if (cats_apv__getbox(&stbl, CATS_APV__TAG('s', 't', 's', 'z'), &sz) != 1 || sz.n < 12 || cats_apv__be32(sz.p) || cats_apv__getbox(&stbl, CATS_APV__TAG('s', 't', 's', 'c'), &sc) != 1 || sc.n < 8 || cats_apv__be32(sc.p) || cats_apv__getbox(&stbl, CATS_APV__TAG('s', 't', 't', 's'), &ts) != 1 || ts.n < 8 || cats_apv__be32(ts.p) || cats_apv__getbox(&stbl, CATS_APV__TAG('c', 't', 't', 's'), &b) != 0)return -1;
-  constant = cats_apv__be32(sz.p + 4);
-  ns = cats_apv__be32(sz.p + 8);
-  nsc = cats_apv__be32(sc.p + 4);
-  nt = cats_apv__be32(ts.p + 4);
-  if (!ns || !nsc || !nt || (!constant && ((sz.n - 12) % 4 || ns != (sz.n - 12) / 4)) || (constant && sz.n != 12) || (sc.n - 8) % 12 || nsc != (sc.n - 8) / 12 || (ts.n - 8) % 8 || nt != (ts.n - 8) / 8 || ns > mdat.n / 8)return -1;
-  for (unsigned i = 0; i < nt; i++) {
-    const uint8_t *p = ts.p + 8 + (size_t)i * 8;
-    unsigned cnt = cats_apv__be32(p), d = cats_apv__be32(p + 4);
-    if (!cnt || !d)return -1;
-    if (i && d != delta) {
-      if (!timing)return -1;
-      variable = 1;
-    }
-    delta = d;
-    time_count += cnt;
-    if (time_count > ns)return -1;
-    duration += (uint64_t)cnt * d;
-  }
-  if (time_count != ns || (timing && duration != declared_duration))return -1;
-  r = cats_apv__getbox(&stbl, CATS_APV__TAG('c', 'o', '6', '4'), &co);
-  if (r < 0)return -1;
-  if (r) {
-    offset_size = 8;
-    if (cats_apv__getbox(&stbl, CATS_APV__TAG('s', 't', 'c', 'o'), &b) != 0)return -1;
-  } else {
-    offset_size = 4;
-    if (cats_apv__getbox(&stbl, CATS_APV__TAG('s', 't', 'c', 'o'), &co) != 1)return -1;
-  }
-  if (co.n < 8 || cats_apv__be32(co.p))return -1;
-  nc = cats_apv__be32(co.p + 4);
-  if (!nc || (co.n - 8) % offset_size || nc != (co.n - 8) / offset_size || nc > ns || nsc > nc)return -1;
-  r = cats_apv__getbox(&stbl, CATS_APV__TAG('s', 't', 's', 's'), &ss);
-  if (r < 0)return -1;
-  if (r) {
-    if (ss.n < 8 || cats_apv__be32(ss.p) || cats_apv__be32(ss.p + 4) != ns || (ss.n - 8) % 4 || (ss.n - 8) / 4 != ns)return -1;
-    for (unsigned i = 0; i < ns; i++)if (cats_apv__be32(ss.p + 8 + (size_t)i * 4) != i + 1)return -1;
-  }
-  for (unsigned i = 0; i < nsc; i++) {
-    const uint8_t *p = sc.p + 8 + (size_t)i * 12;
-    unsigned start = cats_apv__be32(p);
-    if (!start || start > nc || (!i && start != 1) || (i && start <= cats_apv__be32(p - 12)) || !cats_apv__be32(p + 4) || cats_apv__be32(p + 8) != 1)return -1;
-  }
-  /* Two passes: validate every sample and compute exact allocation before copy. */
-  for (unsigned pass = 0; pass < 2; pass++) {
-    unsigned idx = 0, map = 0;
-    size_t written = 0;
-    previous_end = media_start;
-    for (unsigned j = 0; j < nc; j++) {
-      const uint8_t *p = co.p + 8 + (size_t)j * offset_size;
-      uint64_t off = offset_size == 8 ? cats_apv__be64(p) : cats_apv__be32(p);
-      size_t at;
-      if (off < previous_end || off > media_end)goto done;
-      at = (size_t)off;
-      if (map + 1 < nsc && cats_apv__be32(sc.p + 8 + (size_t)(map + 1) * 12) == j + 1)map++;
-      unsigned count = cats_apv__be32(sc.p + 12 + (size_t)map * 12);
-      if (count > ns - idx)goto done;
-      for (unsigned k = 0; k < count; k++, idx++) {
-        size_t n = constant ? constant : cats_apv__be32(sz.p + 12 + (size_t)idx * 4), used;
-        unsigned t;
-        if (n < 8 || n > media_end - at || written > max_raw_bytes || n > max_raw_bytes - written)goto done;
-        if (!pass) {
-          if (!cats_apv__au_header(src + at, n, &used, &pi) || used != n)goto done;
-          for (t = 0; t < nr; t++)if (cats_apv__same_record(records + t, &pi, ignore[t]))break;
-          if (t == nr)goto done;
-        } else {
-          if (written > total || n > total - written)goto done;
-          memcpy(dst + written, src + at, n);
-        }
-        written += n;
-        at += n;
-      }
-      previous_end = at;
-    }
-    if (idx != ns)goto done;
-    if (!pass) {
-      total = written;
-      dst = (uint8_t*)malloc(total);
-      if (!dst) {
-        rc = -2;
-        goto done;
-      }
-    } else if (written != total)goto done;
-  }
-  if (timing) {
-    size_t at = 0;
-#if SIZE_MAX <= UINT32_MAX
-    if (ns > SIZE_MAX / sizeof(*durations)) {
-      rc = -2;
-      goto done;
-    }
-#endif
-    durations = (uint32_t*)malloc((size_t)ns * sizeof(*durations));
-    if (!durations) {
-      rc = -2;
-      goto done;
-    }
-    for (unsigned i = 0; i < nt; i++) {
-      const uint8_t *p = ts.p + 8 + (size_t)i * 8;
-      unsigned cnt = cats_apv__be32(p), d = cats_apv__be32(p + 4);
-      for (unsigned j = 0; j < cnt; j++)durations[at++] = d;
-    }
-  }
-  mi.width = w;
-  mi.height = h;
-  mi.chroma = records[0].chroma;
-  mi.depth = records[0].depth;
-  mi.fps_num = scale;
-  mi.fps_den = variable ? 0 : delta;
-  mi.frames = ns;
-  mi.raw_bytes = total;
-  *out = dst;
-  *out_bytes = total;
-  if (info) * info = mi;
-  if (timing) {
-    timing->timescale = scale;
-    timing->total_ticks = duration;
-    timing->count = ns;
-    timing->durations = durations;
-    durations = NULL;
-  }
-  dst = NULL;
-  rc = 0;
-done: free(durations);
-  free(dst);
-  return rc;
-}
-/* CFR legacy extractor keeps rejecting VFR. Timed extractor returns an
- * owned duration array in addition to raw bytes; free both on success.
- * Timing describes the media decode timeline, not presentation edits. */
-static inline int cats_apv_demux_mp4(const uint8_t *src, size_t bytes, size_t max_raw_bytes, uint8_t **out, size_t *out_bytes, cats_apv_mp4_info *info)
-{
-  return cats_apv__demux_timed(src, bytes, max_raw_bytes, out, out_bytes, info, NULL);
-}
-static inline int cats_apv_demux_mp4_timed(const uint8_t *src, size_t bytes, size_t max_raw_bytes, uint8_t **out, size_t *out_bytes, cats_apv_mp4_info *info, cats_apv_mp4_timing *timing)
-{
-  if (!timing)return -1;
-  return cats_apv__demux_timed(src, bytes, max_raw_bytes, out, out_bytes, info, timing);
-}
-/* For the deliberately limited fragmented profile, do not silently ignore
- * extra sample-group, encryption, or addressing boxes with new semantics. */
-static inline int cats_apv__exact_children(const cats_apv__box *parent, unsigned expected)
-{
-  size_t pos = 0;
-  unsigned count = 0;
-  cats_apv__box b;
-  int r;
-  while ((r = cats_apv__nextbox(parent->p, parent->n, &pos, &b)) > 0) {
-    if (++count > expected)return 0;
-  }
-  return r == 0 && count == expected;
-}
-/* v1460 bounded extractor for single-track fragmented primary APV.
- * Accepts the emitted profile: empty init tables, one traf/trun per moof,
- * explicit per-sample durations/sizes, default-base-is-moof, contiguous
- * decode timestamps and one immediately following mdat. No edits, hybrid
- * tables, encryption, other tracks or arbitrary fragment layouts. */
-static inline int cats_apv_demux_fmp4_timed(const uint8_t *src, size_t bytes, size_t max_raw_bytes, uint8_t **out, size_t *out_bytes, cats_apv_mp4_info *info, cats_apv_mp4_timing *timing)
-{
-  cats_apv__box ftyp, moov, trak, stbl, mdhd, entry = {NULL, 0, 0}, conf, mvex, trex, b;
-  cats_apv_picture_info records[255], pi;
-  uint8_t ignore[255];
-  unsigned nr, w, h, scale;
-  size_t first = 0, total = 0, frames = 0;
-  uint64_t ticks = 0;
-  uint8_t *dst = NULL;
-  uint32_t *durations = NULL, first_delta = 0;
-  int rc = -1, variable = 0;
-  if (!src || !bytes || !max_raw_bytes || !out || !out_bytes || !timing)return -1;
-  if (cats_apv__nextbox(src, bytes, &first, &ftyp) != 1 || ftyp.tag != CATS_APV__TAG('f', 't', 'y', 'p') || ftyp.n < 8 || cats_apv__nextbox(src, bytes, &first, &moov) != 1 || moov.tag != CATS_APV__TAG('m', 'o', 'o', 'v'))return -1;
-  if (cats_apv__getbox(&moov, CATS_APV__TAG('t', 'r', 'a', 'k'), &trak) != 1 || !cats_apv__exact_children(&trak, 2) || cats_apv__apvtrack(&trak, &stbl, &mdhd, &entry) != 1 || !cats_apv__exact_children(&stbl, 5) || cats_apv__getbox(&trak, CATS_APV__TAG('e', 'd', 't', 's'), &b) != 0)return -1;
-  if (cats_apv__getbox(&trak, CATS_APV__TAG('t', 'k', 'h', 'd'), &b) != 1 || b.n < 24)return -1;
-  if (b.p[0] == 1) {
-    if (b.n < 36 || cats_apv__be32(b.p + 20) != 1 || cats_apv__be64(b.p + 28))return -1;
-  } else if (b.p[0] || cats_apv__be32(b.p + 12) != 1 || cats_apv__be32(b.p + 20))return -1;
-  if (mdhd.n < 24)return -1;
-  if (cats_apv__be32(mdhd.p) == 0) {
-    scale = cats_apv__be32(mdhd.p + 12);
-    if (cats_apv__be32(mdhd.p + 16))return -1;
-  } else if (cats_apv__be32(mdhd.p) == 0x01000000 && mdhd.n >= 36) {
-    scale = cats_apv__be32(mdhd.p + 20);
-    if (cats_apv__be64(mdhd.p + 24))return -1;
-  } else return -1;
-  if (!scale)return -1;
-  w = cats_apv__be16(entry.p + 24);
-  h = cats_apv__be16(entry.p + 26);
-  {
-    cats_apv__box children = {entry.p + 78, entry.n - 78, 0};
-    if (!w || !h || cats_apv__getbox(&children, CATS_APV__TAG('a', 'p', 'v', 'C'), &conf) != 1 || !cats_apv__mp4records(&conf, records, ignore, &nr, w, h))return -1;
-    int color = cats_apv__getbox(&children, CATS_APV__TAG('c', 'o', 'l', 'r'), &b);
-    if (color < 0 || !cats_apv__exact_children(&children, 1u+(unsigned)color))return -1;
-  }
-  if (cats_apv__getbox(&moov, CATS_APV__TAG('m', 'v', 'e', 'x'), &mvex) != 1 || !cats_apv__exact_children(&mvex, 1) || cats_apv__getbox(&mvex, CATS_APV__TAG('t', 'r', 'e', 'x'), &trex) != 1 || trex.n != 24 || cats_apv__be32(trex.p) || cats_apv__be32(trex.p + 4) != 1 || cats_apv__be32(trex.p + 8) != 1 || cats_apv__be32(trex.p + 12) || cats_apv__be32(trex.p + 16) || cats_apv__be32(trex.p + 20) != 0x02000000)return -1;
-  {
-    const uint32_t tags[] = {CATS_APV__TAG('s', 't', 't', 's'), CATS_APV__TAG('s', 't', 's', 'c')};
-    for (unsigned i = 0; i < 2; i++)if (cats_apv__getbox(&stbl, tags[i], &b) != 1 || b.n != 8 || cats_apv__be64(b.p))return -1;
-  }
-  if (cats_apv__getbox(&stbl, CATS_APV__TAG('s', 't', 's', 'z'), &b) != 1 || b.n != 12 || cats_apv__be64(b.p) || cats_apv__be32(b.p + 8))return -1;
-  {
-    int r = cats_apv__getbox(&stbl, CATS_APV__TAG('c', 'o', '6', '4'), &b);
-    cats_apv__box q;
-    int u = cats_apv__getbox(&stbl, CATS_APV__TAG('s', 't', 'c', 'o'), &q);
-    if (r < 0 || u < 0 || r + u != 1)return -1;
-    if (u)b = q;
-    if (b.n != 8 || cats_apv__be64(b.p))return -1;
-  }
-  if (cats_apv__getbox(&stbl, CATS_APV__TAG('c', 't', 't', 's'), &b) != 0 || cats_apv__getbox(&stbl, CATS_APV__TAG('s', 't', 's', 's'), &b) != 0)return -1;
-  for (unsigned pass = 0; pass < 2; pass++) {
-    size_t pos = first, written = 0, count = 0;
-    uint64_t elapsed = 0;
-    uint32_t seq = 0;
-    while (pos < bytes) {
-      cats_apv__box moof, mdat, mfhd, traf, tfhd, tfdt, trun;
-      size_t start = pos, off = 0;
-      uint32_t n;
-      if (cats_apv__nextbox(src, bytes, &pos, &moof) != 1 || moof.tag != CATS_APV__TAG('m', 'o', 'o', 'f') || cats_apv__nextbox(src, bytes, &pos, &mdat) != 1 || mdat.tag != CATS_APV__TAG('m', 'd', 'a', 't'))goto done;
-      if (!cats_apv__exact_children(&moof, 2) || cats_apv__getbox(&moof, CATS_APV__TAG('m', 'f', 'h', 'd'), &mfhd) != 1 || mfhd.n != 8 || cats_apv__be32(mfhd.p) || seq == UINT32_MAX || cats_apv__be32(mfhd.p + 4) != ++seq || cats_apv__getbox(&moof, CATS_APV__TAG('t', 'r', 'a', 'f'), &traf) != 1)goto done;
-      if (!cats_apv__exact_children(&traf, 3) || cats_apv__getbox(&traf, CATS_APV__TAG('t', 'f', 'h', 'd'), &tfhd) != 1 || tfhd.n != 8 || cats_apv__be32(tfhd.p) != 0x020000 || cats_apv__be32(tfhd.p + 4) != 1 || cats_apv__getbox(&traf, CATS_APV__TAG('t', 'f', 'd', 't'), &tfdt) != 1 || tfdt.n < 8)goto done;
-      if (cats_apv__be32(tfdt.p) == 0) {
-        if (tfdt.n != 8 || cats_apv__be32(tfdt.p + 4) != elapsed)goto done;
-      } else if (cats_apv__be32(tfdt.p) == 0x01000000) {
-        if (tfdt.n != 12 || cats_apv__be64(tfdt.p + 4) != elapsed)goto done;
-      } else goto done;
-      if (cats_apv__getbox(&traf, CATS_APV__TAG('t', 'r', 'u', 'n'), &trun) != 1 || trun.n < 12 || cats_apv__be32(trun.p) != 0x301 || (trun.n - 12) % 8)goto done;
-      n = cats_apv__be32(trun.p + 4);
-      if (!n || n != (trun.n - 12) / 8 || cats_apv__be32(trun.p + 8) > 0x7fffffffu || (size_t)(mdat.p - src) - start != cats_apv__be32(trun.p + 8))goto done;
-      for (uint32_t j = 0; j < n; j++) {
-        const uint8_t *p = trun.p + 12 + (size_t)j * 8;
-        uint32_t d = cats_apv__be32(p), len = cats_apv__be32(p + 4);
-        size_t used;
-        unsigned k;
-        if (!d || len < 8 || len > mdat.n - off || elapsed > UINT64_MAX - d || len > max_raw_bytes - written || count == SIZE_MAX)goto done;
-        if (!pass) {
-          if (!cats_apv__au_header(mdat.p + off, len, &used, &pi) || used != len)goto done;
-          for (k = 0; k < nr; k++)if (cats_apv__same_record(records + k, &pi, ignore[k]))break;
-          if (k == nr)goto done;
-          if (!count)first_delta = d;
-          else if (d != first_delta)variable = 1;
-        } else {
-          if (count >= frames || len > total - written)goto done;
-          memcpy(dst + written, mdat.p + off, len);
-          durations[count] = d;
-        }
-        count++;
-        elapsed += d;
-        written += len;
-        off += len;
-      }
-      if (off != mdat.n)goto done;
-    }
-    if (!pass) {
-      if (!count || count > SIZE_MAX / sizeof(*durations))goto done;
-      frames = count;
-      total = written;
-      ticks = elapsed;
-      dst = (uint8_t*)malloc(total);
-      durations = (uint32_t*)malloc(frames * sizeof(*durations));
-      if (!dst || !durations) {
-        rc = -2;
-        goto done;
-      }
-    } else if (count != frames || written != total || elapsed != ticks)goto done;
-  }
-  if (info) {
-    cats_apv_mp4_info mi = {w, h, records[0].chroma, records[0].depth, scale, variable ? 0 : first_delta, frames, total};
-    *info = mi;
-  }
-  timing->timescale = scale;
-  timing->total_ticks = ticks;
-  timing->count = frames;
-  timing->durations = durations;
-  durations = NULL;
-  *out = dst;
-  *out_bytes = total;
-  dst = NULL;
-  rc = 0;
-done: free(dst);
-  free(durations);
-  return rc;
-}
+
+
 #undef CATS_APV__TAG
 #ifdef __cplusplus
 }
@@ -3161,26 +1558,220 @@ static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t
   }
 }
 #endif
+/* ---- RGBA8 frames <-> planar YUV in uint16_t, limited range (identical in each header; defined once) ---- */
+#ifndef CATS_COMMON_YUV16_V1
+#define CATS_COMMON_YUV16_V1
+/* matrix: 5/6 = BT.601, 9 = BT.2020, anything else BT.709 (H.273 numbers) */
+static inline void cats__yuv_coeffs(unsigned matrix, double *kr, double *kb)
+{
+  *kr = matrix == 5 || matrix == 6 ? 0.299 : matrix == 9 ? 0.2627 : 0.2126;
+  *kb = matrix == 5 || matrix == 6 ? 0.114 : matrix == 9 ? 0.0593 : 0.0722;
+}
+/* All frames of v as Y, Cb, Cr planes with chroma subsampled by hs x vs (1 or 2). NULL: no memory or too large. */
+static inline uint16_t *cats__video_to_yuv16(const cats_video *v, unsigned hs, unsigned vs, unsigned depth, unsigned matrix, size_t *samples)
+{
+  size_t w = v->width, h = v->height, cw = (w + hs - 1) / hs, ch = (h + vs - 1) / vs, one = w * h + 2 * cw * ch;
+  if (!one || v->frames > (SIZE_MAX / 8) / one) return NULL;
+  uint16_t *out = (uint16_t *)malloc(one * v->frames * sizeof *out);
+  double kr, kb;
+  float unit = (float)(1u << (depth - 8));
+  if (!out) return NULL;
+  cats__yuv_coeffs(matrix, &kr, &kb);
+  const float yr = (float)(kr * 219 / 255) * unit, yb = (float)(kb * 219 / 255) * unit, yg = (float)((1 - kr - kb) * 219 / 255) * unit;
+  const float cu = (float)(112 / 255.0 / (1 - kb)) * unit, cv = (float)(112 / 255.0 / (1 - kr)) * unit;
+  const float fr = (float)kr, fb = (float)kb, fg = (float)(1 - kr - kb), y0 = 16 * unit + 0.5f, c0 = 128 * unit + 0.5f;
+  for (size_t f = 0; f < v->frames; f++) {
+    const uint8_t *src = v->rgba + f * w * h * 4;
+    uint16_t *py = out + f * one, *pu = py + w * h, *pv = pu + cw * ch;
+    for (size_t i = 0; i < w * h; i++) {
+      const uint8_t *p = src + i * 4;
+      py[i] = (uint16_t)(y0 + yr * p[0] + yg * p[1] + yb * p[2]);
+    }
+    for (size_t y = 0; y < ch; y++) {
+      for (size_t x = 0; x < cw; x++) {
+        unsigned r = 0, g = 0, b = 0, n = 0;
+        for (size_t sy = y * vs; sy < y * vs + vs && sy < h; sy++) {
+          for (size_t sx = x * hs; sx < x * hs + hs && sx < w; sx++, n++) {
+            const uint8_t *p = src + (sy * w + sx) * 4;
+            r += p[0];
+            g += p[1];
+            b += p[2];
+          }
+        }
+        float k = 1.0f / (float)n, luma = (fr * (float)r + fg * (float)g + fb * (float)b) * k;
+        pu[y * cw + x] = (uint16_t)(c0 + cu * ((float)b * k - luma));
+        pv[y * cw + x] = (uint16_t)(c0 + cv * ((float)r * k - luma));
+      }
+    }
+  }
+  *samples = one * v->frames;
+  return out;
+}
+/* One planar frame to RGBA8. alpha: optional plane of adepth bits. */
+static inline void cats__yuv16_to_rgba(const uint16_t *yuv, unsigned w, unsigned h, unsigned hs, unsigned vs, unsigned depth, unsigned matrix, int full,
+                                       const uint16_t *alpha, unsigned adepth, uint8_t *rgba)
+{
+  size_t cw = ((size_t)w + hs - 1) / hs, ch = ((size_t)h + vs - 1) / vs;
+  const uint16_t *pu = yuv + (size_t)w * h, *pv = pu + cw * ch;
+  double kr, kb, unit = (double)(1u << (depth - 8)), top = (double)((1u << depth) - 1);
+  cats__yuv_coeffs(matrix, &kr, &kb);
+  const float ys = (float)(full ? 255 / top : 255 / (219 * unit)), cs = (float)(full ? 255 / top : 255 / (224 * unit));
+  const float y0 = full ? 0 : (float)(16 * unit), c0 = (float)(128 * unit);
+  const float rv = (float)(2 * (1 - kr)) * cs, bu = (float)(2 * (1 - kb)) * cs;
+  const float gu = (float)(kb / (1 - kr - kb)) * bu, gv = (float)(kr / (1 - kr - kb)) * rv;
+  for (size_t y = 0; y < h; y++) {
+    for (size_t x = 0; x < w; x++) {
+      size_t c = y / vs * cw + x / hs, i = y * w + x;
+      float l = ((float)yuv[i] - y0) * ys + 0.5f, u = (float)pu[c] - c0, v = (float)pv[c] - c0, q[3];
+      q[0] = l + rv * v;
+      q[1] = l - gu * u - gv * v;
+      q[2] = l + bu * u;
+      for (unsigned k = 0; k < 3; k++) rgba[i * 4 + k] = (uint8_t)(q[k] < 0 ? 0 : q[k] > 255 ? 255 : q[k]);
+      rgba[i * 4 + 3] = alpha ? (uint8_t)((alpha[i] * 255u + (1u << (adepth - 1))) / ((1u << adepth) - 1)) : 255;
+    }
+  }
+}
+static inline int cats__video_alloc(cats_video *v, unsigned w, unsigned h, size_t frames, uint32_t num, uint32_t den)
+{
+  size_t one = (size_t)w * h * 4;
+  if (!one || !frames || one / 4 / w != h || frames > ((size_t)1 << 32) / one) return CATS_ERR_DECODE;
+  v->rgba = (uint8_t *)malloc(one * frames);
+  if (!v->rgba) return CATS_ERR_NOMEM;
+  v->width = w;
+  v->height = h;
+  v->frames = frames;
+  v->fps_num = num && den ? num : 25;
+  v->fps_den = num && den ? den : 1;
+  return CATS_OK;
+}
+static inline int cats__video_ok(const cats_video *in, uint8_t **out, size_t *out_n)
+{
+  return in && in->rgba && in->width && in->height && in->frames && out && out_n;
+}
+static inline void cats__video_fps(const cats_video *in, unsigned *num, unsigned *den)
+{
+  int ok = in->fps_num && in->fps_den;
+  *num = ok ? in->fps_num : 25;
+  *den = ok ? in->fps_den : 1;
+}
+/* options->quality 1..100 (0 or no options: def) to a quantiser between worst (1) and best (100) */
+static inline unsigned cats__quant(const cats_options *opt, int def, unsigned best, unsigned worst)
+{
+  int q = opt && opt->quality > 0 ? opt->quality : def;
+  if (q > 100) q = 100;
+  return best + (unsigned)((worst - best) * (unsigned)(100 - q) + 49) / 99;
+}
+#endif /* CATS_COMMON_YUV16_V1 */
+/* Frame rate of the first video track of a QuickTime/MP4 file: its media timescale over the first sample's duration. */
+#ifndef CATS_COMMON_MOV_FPS_V1
+#define CATS_COMMON_MOV_FPS_V1
+static inline void cats__mov_fps(const uint8_t *p, size_t n, uint32_t *num, uint32_t *den)
+{
+#define CATS__BE32(q) ((uint32_t)(q)[0] << 24 | (uint32_t)(q)[1] << 16 | (uint32_t)(q)[2] << 8 | (q)[3])
+  uint32_t scale = 0;
+  size_t at = 0, end = n;
+  while (end - at >= 8) {
+    uint64_t size = CATS__BE32(p + at);
+    const uint8_t *t = p + at + 4;
+    size_t head = 8;
+    if (size == 1 && end - at >= 16) {
+      size = (uint64_t)CATS__BE32(p + at + 8) << 32 | CATS__BE32(p + at + 12);
+      head = 16;
+    } else if (!size) size = end - at;
+    if (size < head || size > end - at) return;
+    if (!memcmp(t, "moov", 4) || !memcmp(t, "trak", 4) || !memcmp(t, "mdia", 4) || !memcmp(t, "minf", 4) || !memcmp(t, "stbl", 4)) {
+      at += head; /* containers: walk their children in place */
+      continue;
+    }
+    if (!memcmp(t, "mdhd", 4) && size >= 32) scale = CATS__BE32(p + at + (p[at + 8] ? 28 : 20));
+    if (!memcmp(t, "stts", 4) && size >= 24 && scale) {
+      uint32_t d = CATS__BE32(p + at + 20), a = scale, b = d;
+      if (!d) return;
+      while (b) {
+        uint32_t r = a % b;
+        a = b;
+        b = r;
+      }
+      *num = scale / a;
+      *den = d / a;
+      return;
+    }
+    at += (size_t)size;
+  }
+#undef CATS__BE32
+}
+#endif /* CATS_COMMON_MOV_FPS_V1 */
 #ifndef CATS_APV_API_V1
 #define CATS_APV_API_V1
 
 static inline int cats_apv_video_decode(const uint8_t *src, size_t n, cats_video *out)
 {
-  (void)src;
-  (void)n;
-  if (out) {
+  size_t at = 0, frames = 0, px = 0;
+  int rc = CATS_OK;
+  if (!src || !out) return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  if (n < 8 || memcmp(src + 4, "aPv1", 4)) return CATS_ERR_FORMAT;
+  /* Every access unit starts with its size: count them first, so that the frames are allocated once. */
+  while (n - at >= 4) {
+    size_t size = (size_t)src[at] << 24 | (size_t)src[at + 1] << 16 | (size_t)src[at + 2] << 8 | src[at + 3];
+    if (size > n - at - 4) return CATS_ERR_DECODE;
+    at += size + 4;
+    frames++;
+  }
+  at = 0;
+  for (size_t f = 0; f < frames && !rc; f++) {
+    cats_apv_picture_info info;
+    uint16_t *yuv = NULL;
+    size_t samples = 0, used = 0;
+    if (cats_apv_decode_primary_au(src + at, n - at, (size_t)1 << 28, &yuv, &samples, &used, &info)) rc = CATS_ERR_DECODE;
+    else if (!f && !(rc = cats__video_alloc(out, info.width, info.height, frames, 30, 1))) px = (size_t)info.width * info.height;
+    if (!rc && (info.width != out->width || info.height != out->height || samples < px)) rc = CATS_ERR_DECODE;
+    if (!rc) {
+      uint8_t *q = out->rgba + f * px * 4;
+      unsigned hs = info.chroma == 2 ? 2 : 1;
+      size_t color = px + 2 * (((size_t)info.width + hs - 1) / hs) * info.height;
+      if (samples >= color)
+        cats__yuv16_to_rgba(yuv, info.width, info.height, hs, 1, info.depth, info.color_present ? info.matrix : 1, info.color_present && info.full_range,
+                            info.components == 4 ? yuv + color : NULL, info.depth, q);
+      else
+        for (size_t i = 0; i < px; i++, q += 4) {
+          int v = ((int)yuv[i] - (16 << (info.depth - 8))) * 255 / (219 << (info.depth - 8));
+          q[0] = q[1] = q[2] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+          q[3] = 255;
+        }
+    }
+    free(yuv);
+    at += used;
+  }
+  if (rc) {
+    free(out->rgba);
     memset(out, 0, sizeof *out);
   }
-  return CATS_ERR_UNSUPPORTED;
+  return rc;
 }
 
+/* Raw APV access units (RFC 9924), profile 422-10, BT.709. The raw stream carries no frame rate. */
 static inline int cats_apv_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
-  (void)in;
-  (void)opt;
-  (void)out;
-  (void)out_n;
-  return CATS_ERR_UNSUPPORTED;
+  cats_apv_config c;
+  cats_apv_options o;
+  cats_apv_stats st;
+  size_t samples;
+  if (!cats__video_ok(in, out, out_n)) return CATS_ERR_ARG;
+  if (in->width & 1) return CATS_ERR_UNSUPPORTED; /* 4:2:2 */
+  memset(&c, 0, sizeof c);
+  memset(&o, 0, sizeof o);
+  c.width = in->width;
+  c.height = in->height;
+  c.profile = 33;
+  c.qp = cats__quant(opt, 75, 8, 51);
+  cats__video_fps(in, &c.fps_num, &c.fps_den);
+  o.color_present = o.primaries = o.transfer = o.matrix = 1;
+  uint16_t *yuv = cats__video_to_yuv16(in, 2, 1, 10, 1, &samples);
+  if (!yuv) return CATS_ERR_NOMEM;
+  int rc = cats_apv_encode_ex(yuv, samples, in->frames, &c, &o, out, out_n, &st);
+  free(yuv);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 #endif /* CATS_APV_API_V1 */
 

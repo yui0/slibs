@@ -135,13 +135,6 @@ static inline void cats_bwe_reset_at(cats_bwe *b, uint64_t at)
 }
 static inline void cats_bwe_reset(cats_bwe *b) { cats_bwe_reset_at(b, 0); }
 
-/* a new track: also forget the cutoff statistics */
-static inline void cats_bwe_restart(cats_bwe *b)
-{
-  memset(b->P, 0, sizeof b->P);
-  memset(b->pn, 0, sizeof b->pn);
-  cats_bwe_reset(b);
-}
 
 /* Return zero for silence or no usable donor band. A negative result
  * vetoes extension, including on the other side of a stereo pair. */

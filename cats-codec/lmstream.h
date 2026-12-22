@@ -7,9 +7,11 @@
  *
  * SPDX-License-Identifier: MPL-2.0
  *
- * lmstream: incremental audio for plain audio files (wav / flac / mp3 / adts aac) held in memory.
+ * lmstream: incremental audio for plain audio files (wav / flac / dsf / dff / mp3 / adts aac) held in memory.
  *   XA *a = xa_open(map, n);          NULL if the format is not handled here
- *   xa_seek(a, frame); xa_read(a, floats, frames);   interleaved float32, 0 at end
+ *   xa_seek(a, frame); xa_read(a, buf, frames);   interleaved 4-byte samples, returns 0 at end:
+ *     a->bits != 0  lossless source: int32, left-justified, `bits` significant (nothing is rounded)
+ *     a->bits == 0  float32
  * wav is converted on the fly. flac / mp3 / adts are indexed once (frame offsets), then short runs of
  * frames are handed to the whole-file libcats decoder, with a few frames of pre-roll where the codec
  * carries state between frames (mp3 bit reservoir, aac overlap). Use one thread per handle.
@@ -22,6 +24,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include "libcats/codec.h"
+/* whole-file decoders used for the lossy slices; override with ones that keep more than 16 bits */
+#ifndef XA_DECODE_MP3
+#define XA_DECODE_MP3 cats_shared_mp3_decode
+#endif
+#ifndef XA_DECODE_AAC
+#define XA_DECODE_AAC cats_shared_aac_decode
+#endif
+#ifndef XA_DECODE_AC3
+#define XA_DECODE_AC3 cats_shared_ac3_decode
+#endif
+#ifndef XA_DECODE_EAC3
+#define XA_DECODE_EAC3 cats_shared_eac3_decode
+#endif
+#include "cats_dsd.h"
 #ifdef XA_WITH_OPUS
 #include "cats_opus.h"                /* native CELT/SILK decoder: Ogg Opus is decoded packet by packet */
 #endif
@@ -29,13 +45,14 @@
 #ifndef XA_OPUS_DECODE
 #define XA_OPUS_DECODE NULL           /* define to cats_opus_audio_decode (after including cats_opus.h) to play opus */
 #endif
-typedef enum { XA_WAV, XA_SLICE, XA_OPUS } XAKind;
+typedef enum { XA_WAV, XA_SLICE, XA_OPUS, XA_DSD } XAKind;
 
 typedef struct {
   XAKind kind;
   const uint8_t *f;
   size_t n;
   unsigned rate, ch;
+  unsigned bits;                  /* lossless source: significant bits of the int32 output; 0: float32 output */
   uint64_t frames, pos;           /* total PCM frames; next frame to deliver */
   /* wav */
   size_t data_off, data_len;
@@ -56,6 +73,7 @@ typedef struct {
   size_t buf_n, buf_i, buf_cap;   /* PCM frames */
   uint8_t *tmp;
   size_t tmp_cap;
+  cats_dsd_stream *dsd;           /* dsf / dff */
   /* ogg opus: packets are copied into pool (off[] indexes it), decoded by odec */
   uint8_t *pool;
   void *odec;
@@ -67,6 +85,7 @@ static void xa_close(XA *a)
 {
   if (!a) return;
   free(a->off); free(a->spos); free(a->head); free(a->buf); free(a->tmp); free(a->pool); free(a->odec);
+  cats_dsd_stream_close(a->dsd);
   free(a);
 }
 
@@ -100,32 +119,54 @@ static XA *xa_open_wav(const uint8_t *f, size_t n)
   if (!a) return NULL;
   a->kind = XA_WAV; a->f = f; a->n = n;
   a->rate = rate; a->ch = ch; a->bps = bits; a->block = align; a->is_float = tag == 3;
+  a->bits = a->is_float ? 0 : bits;
   a->data_off = doff; a->data_len = dlen / align * align;
   a->frames = a->data_len / align;
   return a;
 }
 
-static size_t xa_read_wav(XA *a, float *out, size_t frames)
+static size_t xa_read_wav(XA *a, void *out, size_t frames)
 {
   if (a->pos >= a->frames) return 0;
   if (frames > a->frames - a->pos) frames = (size_t)(a->frames - a->pos);
   const uint8_t *p = a->f + a->data_off + (size_t)a->pos * a->block;
   size_t cnt = frames * a->ch;
+  int32_t *o = (int32_t *)out;
+  float *fo = (float *)out;
   for (size_t i = 0; i < cnt; i++, p += a->bps / 8) {
-    float v;
     switch (a->bps) {
-    case 8: v = ((int)p[0] - 128) / 128.0f; break;
-    case 16: v = (int16_t)xa_u16(p) / 32768.0f; break;
-    case 24: v = ((int32_t)(p[0] << 8 | p[1] << 16 | (uint32_t)p[2] << 24) >> 8) / 8388608.0f; break;
+    case 8: o[i] = (int32_t)((uint32_t)(p[0] ^ 0x80) << 24); break;      /* unsigned */
+    case 16: o[i] = (int32_t)((uint32_t)xa_u16(p) << 16); break;
+    case 24: o[i] = (int32_t)((uint32_t)p[0] << 8 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 24); break;
     default:
-      if (a->is_float && a->bps == 64) { double d; memcpy(&d, p, 8); v = (float)d; }
-      else if (a->is_float) { uint32_t u = xa_u32(p); memcpy(&v, &u, 4); }
-      else v = (int32_t)xa_u32(p) / 2147483648.0f;
+      if (!a->is_float) o[i] = (int32_t)xa_u32(p);
+      else if (a->bps == 64) { double d; memcpy(&d, p, 8); fo[i] = (float)d; }
+      else memcpy(&fo[i], p, 4);
     }
-    out[i] = v;
   }
   a->pos += frames;
   return frames;
+}
+
+/* ---------------------------------------------------------------- dsf / dff */
+
+static XA *xa_open_dsd(const uint8_t *f, size_t n)
+{
+  cats_dsd_stream *s;
+  if (cats_dsd_stream_open(f, n, 0, 0, &s) != CATS_OK) return NULL;
+  XA *a = s->frames ? (XA *)calloc(1, sizeof *a) : NULL;
+  if (!a) { cats_dsd_stream_close(s); return NULL; }
+  a->kind = XA_DSD; a->f = f; a->n = n; a->dsd = s;
+  a->rate = s->pcm_rate; a->ch = s->info.channels; a->bits = 24; a->frames = s->frames;
+  return a;
+}
+
+static size_t xa_read_dsd(XA *a, int32_t *out, size_t frames)
+{
+  size_t n = cats_dsd_stream_read(a->dsd, frames, out);
+  for (size_t i = 0; i < n * a->ch; i++) out[i] = (int32_t)((uint32_t)out[i] << 8);
+  a->pos += n;
+  return n;
 }
 
 /* ---------------------------------------------------------------- frame indexes */
@@ -204,7 +245,7 @@ static int xa_index_mp3(XA *a)
   a->off = x.off; a->spos = x.spos; a->count = x.n;
   a->rate = rate; a->ch = ch; a->frames = pos;
   a->patch = layer == 3;                    /* Layer III: first frame of a slice cannot borrow earlier bytes */
-  a->decode = cats_shared_mp3_decode;
+  a->decode = XA_DECODE_MP3;
   a->pre = 3; a->run = 40;
   return 0;
 fail:
@@ -236,7 +277,7 @@ static int xa_index_adts(XA *a)
   x.off[x.n] = at; x.spos[x.n] = pos;
   a->off = x.off; a->spos = x.spos; a->count = x.n;
   a->rate = rates[fi]; a->ch = ch == 7 ? 8 : ch; a->frames = pos;
-  a->decode = cats_shared_aac_decode;
+  a->decode = XA_DECODE_AAC;
   a->pre = 2; a->run = 24;
   return 0;
 fail:
@@ -310,6 +351,7 @@ static int xa_index_flac(XA *a)
   x.off[x.n] = n; x.spos[x.n] = total;
   a->off = x.off; a->spos = x.spos; a->count = x.n;
   a->rate = rate; a->ch = ch; a->frames = total;
+  a->bits = ((s[12] & 1u) << 4 | s[13] >> 4) + 1;
   /* stream header with unknown length and no md5, then the frames of each slice */
   a->head = (uint8_t *)malloc(42);
   if (!a->head) goto fail;
@@ -375,7 +417,7 @@ static int xa_index_ac3(XA *a)
   a->off = x.off; a->spos = x.spos; a->count = x.n;
   a->rate = rate; a->frames = pos;
   a->ch = 0;                                      /* learned from the first decoded slice */
-  a->decode = eac3 ? cats_shared_eac3_decode : cats_shared_ac3_decode;
+  a->decode = eac3 ? XA_DECODE_EAC3 : XA_DECODE_AC3;
   a->pre = 1; a->run = 16;
   (void)spf; (void)unit;
   {                                               /* channel count: decode one short run */
@@ -462,7 +504,12 @@ static int xa_fill(XA *a)
     }
     double sc = ldexp(1.0, -(int)(au.bits ? au.bits - 1 : 15));
     const int32_t *src = au.pcm + (size_t)skip * a->ch;
-    for (size_t i = 0; i < m * a->ch; i++) a->buf[i] = (float)(src[i] * sc);
+    if (a->bits) {
+      int32_t *o = (int32_t *)(void *)a->buf;
+      for (size_t i = 0; i < m * a->ch; i++) o[i] = (int32_t)((uint32_t)src[i] << (32 - au.bits));
+    } else {
+      for (size_t i = 0; i < m * a->ch; i++) a->buf[i] = (float)(src[i] * sc);
+    }
     a->buf_n = m; a->buf_i = 0;
     cats_audio_free(&au);
     return 0;
@@ -470,7 +517,7 @@ static int xa_fill(XA *a)
   return -1;
 }
 
-static size_t xa_read_slice(XA *a, float *out, size_t frames)
+static size_t xa_read_slice(XA *a, void *out, size_t frames)
 {
   size_t done = 0;
   while (done < frames) {
@@ -481,7 +528,7 @@ static size_t xa_read_slice(XA *a, float *out, size_t frames)
     }
     size_t m = a->buf_n - a->buf_i;
     if (m > frames - done) m = frames - done;
-    memcpy(out + done * a->ch, a->buf + a->buf_i * a->ch, m * a->ch * sizeof(float));
+    memcpy((float *)out + done * a->ch, a->buf + a->buf_i * a->ch, m * a->ch * sizeof(float));
     a->buf_i += m; done += m; a->pos += m;
   }
   return done;
@@ -635,6 +682,8 @@ static XA *xa_open(const uint8_t *f, size_t n)
   if (!f || n < 64) return NULL;
   XA *a = xa_open_wav(f, n);
   if (a) return a;
+  a = xa_open_dsd(f, n);
+  if (a) return a;
 #ifdef XA_WITH_OPUS
   a = xa_open_opus(f, n);
   if (a) return a;
@@ -655,6 +704,7 @@ static void xa_seek(XA *a, uint64_t frame)
   if (frame > a->frames) frame = a->frames;
   a->pos = frame;
   if (a->kind == XA_WAV) return;
+  if (a->kind == XA_DSD) { cats_dsd_stream_seek(a->dsd, frame); return; }
 #ifdef XA_WITH_OPUS
   if (a->kind == XA_OPUS) { xa_seek_opus(a, frame); return; }
 #endif
@@ -668,11 +718,12 @@ static void xa_seek(XA *a, uint64_t frame)
   a->buf_i = a->buf_n = 0;
 }
 
-static size_t xa_read(XA *a, float *out, size_t frames)
+static size_t xa_read(XA *a, void *out, size_t frames)
 {
 #ifdef XA_WITH_OPUS
-  if (a->kind == XA_OPUS) return xa_read_opus(a, out, frames);
+  if (a->kind == XA_OPUS) return xa_read_opus(a, (float *)out, frames);
 #endif
+  if (a->kind == XA_DSD) return xa_read_dsd(a, (int32_t *)out, frames);
   return a->kind == XA_WAV ? xa_read_wav(a, out, frames) : xa_read_slice(a, out, frames);
 }
 

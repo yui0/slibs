@@ -142,70 +142,8 @@ static inline int cats_pnm_decode(const uint8_t *data, size_t data_size,
   info->bytes = need;
   return 0;
 }
-/* v947: packed binary PBM (P4), standard 1=black bit order (MSB first).
- * Input/output pixels are unpacked bytes 0 or 1, not RGB/luminance values.
- * Source is fully validated before publishing any bytes. */
-static inline int cats_pnm_pbm_encode(const uint8_t*pixels, size_t capacity,
-                                      size_t stride, unsigned width, unsigned height, cats_pnm_sink sink, void*user,
-                                      size_t*written)
-{
-  char header[64];
-  uint8_t row[8192];
-  size_t row_n, y, x, total = 0u;
-  int hn;
-  if (written) * written = 0u;
-  if (!written || !pixels || !sink || !width || !height || width > 65535u || height > 65535u ||
-      stride < width || stride > (SIZE_MAX - width) / (height - 1u ? height - 1u : 1u) ||
-      capacity < (size_t)(height - 1u) * stride + width)return -1;
-  row_n = (width + 7u) / 8u;
-  for (y = 0u; y < height; y++)for (x = 0u; x < width; x++)
-      if (pixels[y * stride + x] > 1u)return -1;
-  hn = snprintf(header, sizeof(header), "P4\n%u %u\n", width, height);
-  if (hn <= 0 || (size_t)hn >= sizeof(header) || row_n > SIZE_MAX / height ||
-      row_n * height > SIZE_MAX - (size_t)hn)return -1;
-  if (sink(user, (const uint8_t *)header, (size_t)hn))return -3;
-  total = (size_t)hn;
-  for (y = 0u; y < height; y++) {
-    memset(row, 0, row_n);
-    for (x = 0u; x < width; x++)
-      row[x >> 3u] |= (uint8_t)(pixels[y * stride + x] << (7u-(x & 7u)));
-    if (sink(user, row, row_n))return -3;
-    total += row_n;
-  }
-  *written = total;
-  return 0;
-}
-static inline int cats_pnm_pbm_decode(const uint8_t*data, size_t bytes,
-                                      uint8_t*pixels, size_t capacity, cats_pnm_info*info)
-{
-  size_t pos = 2u, row_n, need, x, y;
-  unsigned w, h;
-  if (!data || !info || bytes < 8u || data[0] != 'P' || data[1] != '4' ||
-      cats_pnm__number(data, bytes, &pos, &w) ||
-      cats_pnm__number(data, bytes, &pos, &h) || !w || !h ||
-      w > 65535u || h > 65535u || pos >= bytes)return -1;
-  if (data[pos] != ' ' && data[pos] != '\t' && data[pos] != '\n' && data[pos] != '\r')return -1;
-  if (data[pos++] == '\r' && pos < bytes && data[pos] == '\n')pos++;
-  row_n = ((size_t)w + 7u) / 8u;
-  if (row_n > SIZE_MAX / h || row_n * h != bytes - pos || w > SIZE_MAX / h)return -1;
-  need = (size_t)w * h;
-  if (pixels) {
-    if (capacity < need)return -2;
-    /* Reject in-place and overlapping inputs before writing. */
-    if ((uintptr_t)pixels <= (uintptr_t)data) {
-      if ((uintptr_t)data - (uintptr_t)pixels < need)return -1;
-    } else if ((uintptr_t)pixels - (uintptr_t)data < bytes)return -1;
-    for (y = 0u; y < h; y++)for (x = 0u; x < w; x++)
-        pixels[(size_t)y * w + x] = (uint8_t)((data[pos + y * row_n + (x >> 3u)] >>
-                                               (7u-(x & 7u))) & 1u);
-  }
-  info->width = w;
-  info->height = h;
-  info->channels = 1u;
-  info->depth = 1u;
-  info->bytes = need;
-  return 0;
-}
+
+
 #ifdef __cplusplus
 }
 #endif

@@ -77,6 +77,59 @@ static double fit(const cats_audio *a, unsigned ch, const double *freqs, int nf,
   return 10 * log10(sig / res);
 }
 
+/* DoP words must give back the exact DSD bits, whatever the container; seeking must be exact. */
+static int check_dop_and_seek(const uint8_t *dsf, size_t dsf_n, const uint8_t *dff, size_t dff_n)
+{
+  const uint8_t *file[2] = { dsf, dff };
+  const size_t size[2] = { dsf_n, dff_n };
+  int bad = 0, k;
+  for (k = 0; k < 2; k++) {
+    cats_dsd_info in;
+    cats_dsd_stream *s = NULL;
+    cats_audio all;
+    int32_t w[2 * 777], pcm[2 * 500];
+    uint64_t at = 0, i, frames;
+    size_t n;
+    int phase = 0, marker = 0x05;
+    unsigned c;
+    if (cats_dsd_probe(file[k], size[k], &in) || in.channels != 2) return 1;
+    frames = cats_dsd_dop_frames(&in);
+    while ((n = cats_dsd_dop_read(file[k], &in, at, 777, 0, w, &phase)) != 0) {
+      for (i = 0; i < n; i++, marker ^= 0xFF) {
+        for (c = 0; c < 2; c++) {
+          unsigned bit, v = (unsigned)w[i * 2 + c];
+          bad += (v >> 16) != (unsigned)marker;
+          for (bit = 0; bit < 16; bit++) {   /* read the file bit by bit, independently of the library */
+            uint64_t b = (at + i) * 16 + bit, by = b / 8;
+            const uint8_t *d = file[k] + in.data_off;
+            unsigned want;
+            if (b >= in.samples) break;
+            want = k ? (d[by * 2 + c] >> (7 - b % 8)) & 1u
+                     : (d[(by / 4096 * 2 + c) * 4096 + by % 4096] >> (b % 8)) & 1u;
+            bad += ((v >> (15 - bit)) & 1u) != want;
+          }
+        }
+      }
+      at += n;
+    }
+    bad += at != frames;
+    phase = 0;
+    bad += cats_dsd_dop_read(file[k], &in, 5, 2, 1, w, &phase) != 2 || w[0] != 0x056969 || w[2] != 0xFA6969;
+    if (cats_dsd_audio_decode(file[k], size[k], &all) || cats_dsd_stream_open(file[k], size[k], 0, 0, &s)) return 1;
+    for (i = 0; i < 12; i++) {
+      uint64_t pos = i == 11 ? all.frames - 100 : all.frames * i / 11;
+      size_t want = all.frames - pos < 500 ? (size_t)(all.frames - pos) : 500;
+      cats_dsd_stream_seek(s, pos);
+      n = cats_dsd_stream_read(s, 500, pcm);
+      bad += n != want || memcmp(pcm, all.pcm + pos * 2, n * 2 * sizeof *pcm) != 0;
+    }
+    cats_dsd_stream_close(s);
+    cats_audio_free(&all);
+  }
+  printf("DoP and seek: %s\n", bad ? "FAIL" : "exact");
+  return bad != 0;
+}
+
 int main(void)
 {
   const unsigned rate = 44100;
@@ -134,6 +187,7 @@ int main(void)
       printf("  FAIL R channel\n");
       fails++;
     }
+    fails += check_dop_and_seek(dsf, dsf_n, dff, dff_n);
     cats_audio_free(&out);
     cats_audio_free(&out2);
     cats_free(dsf);

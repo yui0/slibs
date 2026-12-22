@@ -194,60 +194,8 @@ static int encode_packet(OpusEncoder *enc, const float *pcm, int frames,
   if (limit < 16 * enc->channels)
     return OPUS_BUFFER_TOO_SMALL;
 
-  /* Prefer 5 ms CELT subframes where the packet budget permits. Longer
-   * subframes give the entropy coder enough bytes at lower rates. */
-  static const int sizes[] = {120, 240, 480, 960};
-  int chunk = 0, count = 0, each = 0;
-  for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
-    if (frames % sizes[i])
-      continue;
-    count = frames / sizes[i];
-    each = (limit - 2) / count + 1;
-    if (each >= 16 * enc->channels) {
-      chunk = sizes[i];
-      break;
-    }
-  }
-  if (!chunk)
-    return OPUS_BUFFER_TOO_SMALL;
-  if (count == 1)
-    each = limit;
-  if (each > 1276)
-    each = 1276;
-  if (enc->channels == 2 && chunk == 240 && each > 36)
-    each = 36;
-  if (enc->channels == 2 && chunk == 480 && each > 45)
-    each = 45;
-  if (chunk == 960 && each > (enc->channels == 1 ? 41 : 49))
-    each = enc->channels == 1 ? 41 : 49;
-  if (enc->channels == 1 && chunk == 480 && each > 31)
-    each = 31;
-  cats_opus_celt_frame_encoder_v1625 next = enc->core;
-  cats_opus_celt_frame_config_v1625 config = {(unsigned)enc->channels, (unsigned)chunk, 20000, (unsigned)each};
-  uint8_t packets[24][1276];
-  cats_opus_packet pieces[24];
-  for (int i = 0; i < count; i++) {
-    cats_opus_celt_frame_packet_v1625 info;
-    float scaled[960 * 2];
-    for (int j = 0; j < chunk * enc->channels; j++) {
-      float x = pcm[i * chunk * enc->channels + j];
-      if (!isfinite(x))
-        return OPUS_BAD_ARG;
-      scaled[j] = fmaxf(-1, fminf(1, x)) * 32768;
-    }
-    if (cats_opus_celt_frame_encode_input_v1731(&next, scaled,
-        1, (size_t)chunk, &config, 0, 1, 0, packets[i], sizeof(packets[i]), &info))
-      return OPUS_INTERNAL_ERROR;
-    pieces[i].data = packets[i];
-    pieces[i].bytes = info.packet_bytes;
-  }
-  size_t bytes = pieces[0].bytes;
-  if (count == 1)
-    memcpy(out, packets[0], bytes);
-  else if (cats_opus_repacketize(pieces, (unsigned)count, out, (size_t)cap, &bytes))
-    return OPUS_BUFFER_TOO_SMALL;
-  enc->core = next;
-  return (int)bytes;
+  int bytes = cats_opus_celt_packet_encode(&enc->core, (unsigned)enc->channels, pcm, frames, limit, out, (size_t)cap);
+  return bytes >= 0 ? bytes : bytes == -1 ? OPUS_BAD_ARG : bytes == -2 ? OPUS_BUFFER_TOO_SMALL : OPUS_INTERNAL_ERROR;
 }
 
 opus_int32 opus_encode_float(OpusEncoder *enc, const float *pcm, int frames,

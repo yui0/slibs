@@ -22,24 +22,6 @@
 #define CATS_Y4M_SINGLE_DISTRIBUTION_V961
 #include <stddef.h>
 #include <stdint.h>
-/* entry: cats_y4m.h */
-/* SPDX-License-Identifier: MPL-2.0
- * YUV4MPEG2 (Y4M) stream reader/writer. Raw planar YUV, NOT compression.
- * Native C99, 8/10/12-bit 420/422/444/mono. No external SDK or runtime.
- * All buffers owned by caller, no allocations, streaming offset is explicit.
- */
-#ifndef CATS_Y4M_H
-#define CATS_Y4M_H
-
-/* ---- inlined from cats_native_y4m.h ---- */
-/* SPDX-License-Identifier: MPL-2.0 */
-/* cats_native_y4m.h: dependency-free YUV4MPEG2 (Y4M) video frame reader/writer, C99.
- * Supports progressive 8/10/12/14/16-bit planar 4:2:0, 4:2:2, 4:4:4 and mono.
- * A frame is caller-owned packed Y, U, V planar data, 16-bit samples little-endian.
- * RGB conversion uses BT.601 studio range and point-sampled chroma.
- */
-#ifndef CATS_NATIVE_Y4M_H
-#define CATS_NATIVE_Y4M_H
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -47,15 +29,34 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#ifndef CATS_NATIVE_Y4M_H_P1
+#define CATS_NATIVE_Y4M_H_P1
 #define CATS_NATIVE_Y4M_OK 0
 #define CATS_NATIVE_Y4M_BAD -1
+#endif /* CATS_NATIVE_Y4M_H_P1 */
+
+#ifndef CATS_NATIVE_Y4M_H_P2
+#define CATS_NATIVE_Y4M_H_P2
 #define CATS_NATIVE_Y4M_TRUNCATED -2
+#endif /* CATS_NATIVE_Y4M_H_P2 */
+
+#ifndef CATS_NATIVE_Y4M_H_P3
+#define CATS_NATIVE_Y4M_H_P3
 #define CATS_NATIVE_Y4M_SPACE -3
 #define CATS_NATIVE_Y4M_UNSUPPORTED -4
+#endif /* CATS_NATIVE_Y4M_H_P3 */
+
+#ifndef CATS_NATIVE_Y4M_H_P4
+#define CATS_NATIVE_Y4M_H_P4
 #define CATS_NATIVE_Y4M_420 0
 #define CATS_NATIVE_Y4M_422 1
 #define CATS_NATIVE_Y4M_444 2
 #define CATS_NATIVE_Y4M_MONO 3
+#endif /* CATS_NATIVE_Y4M_H_P4 */
+
+#ifndef CATS_NATIVE_Y4M_H_P5
+#define CATS_NATIVE_Y4M_H_P5
 
 typedef struct {
   unsigned width, height, fps_num, fps_den, sar_num, sar_den;
@@ -63,6 +64,11 @@ typedef struct {
   unsigned full_range; /* 1 if XCOLORRANGE=FULL (often gray Y4M); default 0 */
   size_t plane_size[3], frame_bytes, header_bytes;
 } cats_native_y4m_info;
+#endif /* CATS_NATIVE_Y4M_H_P5 */
+
+#ifndef CATS_NATIVE_Y4M_H_P6
+#define CATS_NATIVE_Y4M_H_P6
+
 static inline int cats_native_y4m_num(const unsigned char *p, size_t n, unsigned *out)
 {
   size_t i;
@@ -77,6 +83,7 @@ static inline int cats_native_y4m_num(const unsigned char *p, size_t n, unsigned
   *out = v;
   return CATS_NATIVE_Y4M_OK;
 }
+
 static inline int cats_native_y4m_ratio(const unsigned char *p, size_t n, unsigned *a, unsigned *b)
 {
   size_t i;
@@ -84,6 +91,7 @@ static inline int cats_native_y4m_ratio(const unsigned char *p, size_t n, unsign
   if (cats_native_y4m_num(p, i, a) || cats_native_y4m_num(p + i + 1, n - i - 1, b) || !*b)return CATS_NATIVE_Y4M_BAD;
   return CATS_NATIVE_Y4M_OK;
 }
+
 static inline int cats_native_y4m_chroma(const unsigned char *p, size_t n, unsigned *ch, unsigned *bits)
 {
   /* Chroma-location suffixes 420jpeg, 420mpeg2 and 420paldv have the same plane sizes. */
@@ -143,6 +151,11 @@ static inline int cats_native_y4m_chroma(const unsigned char *p, size_t n, unsig
   }
   return CATS_NATIVE_Y4M_UNSUPPORTED;
 }
+#endif /* CATS_NATIVE_Y4M_H_P6 */
+
+#ifndef CATS_NATIVE_Y4M_H_P7
+#define CATS_NATIVE_Y4M_H_P7
+
 static inline int cats_native_y4m_layout(cats_native_y4m_info *q)
 {
   size_t cw, ch, a, b, c;
@@ -168,6 +181,11 @@ static inline int cats_native_y4m_layout(cats_native_y4m_info *q)
   q->frame_bytes = a + b + c;
   return CATS_NATIVE_Y4M_OK;
 }
+#endif /* CATS_NATIVE_Y4M_H_P7 */
+
+#ifndef CATS_NATIVE_Y4M_H_P8
+#define CATS_NATIVE_Y4M_H_P8
+
 static inline int cats_native_y4m_parse(const uint8_t *p, size_t n, cats_native_y4m_info *out)
 {
   size_t end = 0, start, i;
@@ -231,6 +249,7 @@ static inline int cats_native_y4m_parse(const uint8_t *p, size_t n, cats_native_
   *out = q;
   return CATS_NATIVE_Y4M_OK;
 }
+
 /* Scan a FRAME record. *offset is positioned after global header / prior frame. */
 static inline int cats_native_y4m_next(const uint8_t *p, size_t n, const cats_native_y4m_info *q,
                                        size_t *offset, const uint8_t **frame)
@@ -251,12 +270,14 @@ static inline int cats_native_y4m_next(const uint8_t *p, size_t n, const cats_na
   *offset = end + q->frame_bytes;
   return CATS_NATIVE_Y4M_OK;
 }
+
 /* Writers return exact encoded length through *written, caller supplies buffer. */
 static inline int cats_native_y4m_format_header(char *out, size_t cap, const cats_native_y4m_info *q, const char *chroma)
 {
   int n = snprintf(out, cap, "YUV4MPEG2 W%u H%u F%u:%u Ip A%u:%u C%s%s\n", q->width, q->height, q->fps_num, q->fps_den, q->sar_num, q->sar_den, chroma, q->full_range ? " XCOLORRANGE=FULL" : "");
   return n < 0 || (size_t)n >= cap ? -1 : n;
 }
+
 static inline int cats_native_y4m_write_header(const cats_native_y4m_info *q, uint8_t *out, size_t cap, size_t *written)
 {
   char buf[160];
@@ -290,6 +311,7 @@ static inline int cats_native_y4m_write_header(const cats_native_y4m_info *q, ui
   *written = (size_t)count;
   return CATS_NATIVE_Y4M_OK;
 }
+
 static inline int cats_native_y4m_write_frame(const cats_native_y4m_info *q, const uint8_t *src, size_t size,
     uint8_t *out, size_t cap, size_t *written)
 {
@@ -301,14 +323,25 @@ static inline int cats_native_y4m_write_frame(const cats_native_y4m_info *q, con
   *written = 6 + q->frame_bytes;
   return CATS_NATIVE_Y4M_OK;
 }
+#endif /* CATS_NATIVE_Y4M_H_P8 */
+
+#ifndef CATS_NATIVE_Y4M_H_P9
+#define CATS_NATIVE_Y4M_H_P9
+
 static inline unsigned cats_native_y4m_sample(const uint8_t *p, size_t i, unsigned bytes)
 {
   return bytes == 1 ? p[i] : (unsigned)p[i * 2] | ((unsigned)p[i * 2 + 1] << 8);
 }
+#endif /* CATS_NATIVE_Y4M_H_P9 */
+
+#ifndef CATS_NATIVE_Y4M_H_P10
+#define CATS_NATIVE_Y4M_H_P10
+
 static inline uint8_t cats_native_y4m_clip(int a)
 {
   return (uint8_t)(a < 0 ? 0 : a > 255 ? 255 : a);
 }
+
 /* Limited-range BT.601 studio-range YCbCr to RGBA8, subsampling by nearest pixel.
  * Scaling uses the same integer coefficients as common video DSP implementations.
  */
@@ -347,50 +380,76 @@ static inline int cats_native_y4m_to_rgba(const cats_native_y4m_info *q, const u
     }
   return CATS_NATIVE_Y4M_OK;
 }
+#endif /* CATS_NATIVE_Y4M_H_P10 */
+
 #ifdef __cplusplus
 }
 #endif
-#endif
-
 
 /* ---- end cats_native_y4m.h ---- */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#ifndef CATS_Y4M_H_P1
+#define CATS_Y4M_H_P1
 typedef cats_native_y4m_info cats_y4m_info;
+#endif /* CATS_Y4M_H_P1 */
+
+#ifndef CATS_Y4M_H_P2
+#define CATS_Y4M_H_P2
+
 enum { CATS_Y4M_420 = CATS_NATIVE_Y4M_420, CATS_Y4M_422 = CATS_NATIVE_Y4M_422,
        CATS_Y4M_444 = CATS_NATIVE_Y4M_444, CATS_Y4M_MONO = CATS_NATIVE_Y4M_MONO
      };
+#endif /* CATS_Y4M_H_P2 */
+
+#ifndef CATS_Y4M_H_P3
+#define CATS_Y4M_H_P3
+
 static inline int cats_y4m_layout(cats_y4m_info *q)
 {
   return cats_native_y4m_layout(q);
 }
+#endif /* CATS_Y4M_H_P3 */
+
+#ifndef CATS_Y4M_H_P4
+#define CATS_Y4M_H_P4
+
 static inline int cats_y4m_probe(const uint8_t *data, size_t len, cats_y4m_info *q)
 {
   return cats_native_y4m_parse(data, len, q);
 }
+
 /* Decode next raw YUV frame at *position, advance only upon success. */
 static inline int cats_y4m_decode(const uint8_t *data, size_t len, const cats_y4m_info *q,
                                   size_t *position, const uint8_t **planes)
 {
   return cats_native_y4m_next(data, len, q, position, planes);
 }
+
 static inline int cats_y4m_encode_header(const cats_y4m_info *q,
     uint8_t *dst, size_t cap, size_t *written)
 {
   return cats_native_y4m_write_header(q, dst, cap, written);
 }
+
 static inline int cats_y4m_encode(const cats_y4m_info *q, const uint8_t *planes,
                                   size_t size, uint8_t *dst, size_t cap, size_t *written)
 {
   return cats_native_y4m_write_frame(q, planes, size, dst, cap, written);
 }
+
 static inline int cats_y4m_decode_rgba(const cats_y4m_info *q, const uint8_t *planes,
                                        size_t size, uint8_t *rgba, size_t rgba_bytes)
 {
   return cats_native_y4m_to_rgba(q, planes, size, rgba, rgba_bytes);
 }
+#endif /* CATS_Y4M_H_P4 */
+
+#ifndef CATS_Y4M_H_P5
+#define CATS_Y4M_H_P5
 
 /* v854: decode a complete raw high-depth Y4M frame into native planar u16
  * sample buffers. 8-bit source samples stay 0..255; high-depth samples are
@@ -442,12 +501,11 @@ static inline int cats_y4m_decode_planar_u16(const cats_y4m_info *info,
   }
   return CATS_NATIVE_Y4M_OK;
 }
+#endif /* CATS_Y4M_H_P5 */
 
 #ifdef __cplusplus
 }
 #endif
-#endif
-
 
 #endif /* CATS_Y4M_SINGLE_DISTRIBUTION_V961 */
 

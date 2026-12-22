@@ -121,6 +121,10 @@ test: build/api_test build/video_test build/avc_test build/avif_test build/heic_
 	./build/cats-ffmpeg -y -i build/test.jp2 -c:v libopenjpeg build/test.j2k
 	./build/cats-ffmpeg -y -i build/test.j2k build/test-jpeg2000.ppm
 	cmp build/filter.ppm build/test-jpeg2000.ppm
+	$(CC) $(CFLAGS) -Iinclude tests/bitperfect_test.c -lm -o build/bitperfect_test
+	./build/bitperfect_test
+	$(CC) $(CFLAGS) tests/lmaudio_test.c -lm -o build/lmaudio_test
+	./build/lmaudio_test
 	$(MAKE) -C libs test
 
 libs:

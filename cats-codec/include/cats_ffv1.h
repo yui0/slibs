@@ -85,12 +85,7 @@ static inline void cats_ffv1__be(cats_ffv1__buf*b, uint64_t v, unsigned n)
   for (unsigned i = 0; i < n; i++)p[n - 1 - i] = (uint8_t)(v >> (8 * i));
   cats_ffv1__append(b, p, n);
 }
-static inline void cats_ffv1__le(cats_ffv1__buf*b, uint64_t v, unsigned n)
-{
-  uint8_t p[8];
-  for (unsigned i = 0; i < n; i++)p[i] = (uint8_t)(v >> (8 * i));
-  cats_ffv1__append(b, p, n);
-}
+
 static inline uint32_t cats_ffv1__crc(const uint8_t*p, size_t n)
 {
   uint32_t c = 0;
@@ -1573,185 +1568,24 @@ fail: cats_ffv1__encstate_free(state, nx * ny);
   free(point.p);
   return -1;
 }
-/* RIFF AVI 1.0, 32-bit chunk sizes, video-only, FFV1 configuration
- * record appended to BITMAPINFOHEADER, idx1 entry for every keyframe. */
-static inline size_t cats_ffv1__riff(cats_ffv1__buf*b, const char*id)
-{
-  cats_ffv1__append(b, id, 4);
-  size_t off = b->n;
-  cats_ffv1__le(b, 0, 4);
-  return off;
-}
-static inline void cats_ffv1__patch(cats_ffv1__buf*b, size_t off, uint32_t n)
-{
-  if (b->bad || off > b->n || b->n - off < 4) {
-    b->bad = 1;
-    return;
-  }
-  for (unsigned i = 0; i < 4; i++)b->p[off + i] = (uint8_t)(n >> (8 * i));
-}
-static inline void cats_ffv1__close(cats_ffv1__buf*b, size_t off)
-{
-  if (b->bad || off > b->n || b->n - off < 4 || b->n - off - 4 > UINT32_MAX) {
-    b->bad = 1;
-    return;
-  }
-  size_t n = b->n - off - 4;
-  cats_ffv1__patch(b, off, (uint32_t)n);
-  if (n & 1)cats_ffv1__u8(b, 0);
-}
-static inline int cats_ffv1__encode_avi(const uint16_t*p, size_t samples, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats, unsigned adaptive, size_t*selected, unsigned gop)
-{
-  size_t chosen = 0, fs = cats_ffv1_frame_samples(c);
-  unsigned nx = 0, ny = 0;
-  void *state[64] = {NULL};
-  cats_ffv1__buf b = {NULL, 0, 0, 0}, idx = {NULL, 0, 0, 0}, cfg = {NULL, 0, 0, 0};
-  cats_ffv1_stats st = {0, 0, 0, 0, 0, 0};
-  if (!gop || !fs || ((adaptive & 2) && c->depth != 8) || !p || !out || !bytes || !samples || samples > SIZE_MAX / sizeof(uint16_t) || samples % fs || !c->fps_num || !c->fps_den || c->fps_num > 1000000 || c->fps_den > 1000000 || (uint64_t)c->fps_num > 240ull * c->fps_den || cats_ffv1__grid(c, &nx, &ny))return -1;
-  size_t frames = samples / fs;
-  if (frames > 1000000)return -1;
-  uint64_t us = (UINT64_C(1000000) * c->fps_den + c->fps_num / 2) / c->fps_num;
-  if (us > UINT32_MAX)return -1;
-  for (size_t i = 0; i < samples; i++)if (p[i] >= (1u << c->depth))return -1;
-  st.frames = frames;
-  st.slices = frames * nx * ny;
-  st.slices_x = nx;
-  st.slices_y = ny;
-  cats_ffv1__conf(&cfg, c, nx, ny, adaptive | (gop > 1 ? 4u : 0u));
-  if (cfg.bad)goto fail;
-  {
-    size_t riff = cats_ffv1__riff(&b, "RIFF");
-    cats_ffv1__append(&b, "AVI ", 4);
-    size_t hdrl = cats_ffv1__riff(&b, "LIST");
-    cats_ffv1__append(&b, "hdrl", 4);
-    size_t avih = cats_ffv1__riff(&b, "avih");
-    cats_ffv1__le(&b, us, 4);
-    cats_ffv1__le(&b, 0, 4);
-    cats_ffv1__le(&b, 0, 4);
-    cats_ffv1__le(&b, 0x10, 4);
-    cats_ffv1__le(&b, frames, 4);
-    cats_ffv1__le(&b, 0, 4);
-    cats_ffv1__le(&b, 1, 4);
-    size_t avbuf = b.n;
-    cats_ffv1__le(&b, 0, 4);
-    cats_ffv1__le(&b, c->width, 4);
-    cats_ffv1__le(&b, c->height, 4);
-    for (unsigned j = 0; j < 4; j++)cats_ffv1__le(&b, 0, 4);
-    cats_ffv1__close(&b, avih);
-    size_t strl = cats_ffv1__riff(&b, "LIST");
-    cats_ffv1__append(&b, "strl", 4);
-    size_t strh = cats_ffv1__riff(&b, "strh");
-    cats_ffv1__append(&b, "vidsFFV1", 8);
-    for (unsigned j = 0; j < 3; j++)cats_ffv1__le(&b, 0, 4);
-    cats_ffv1__le(&b, c->fps_den, 4);
-    cats_ffv1__le(&b, c->fps_num, 4);
-    cats_ffv1__le(&b, 0, 4);
-    cats_ffv1__le(&b, frames, 4);
-    size_t strbuf = b.n;
-    cats_ffv1__le(&b, 0, 4);
-    cats_ffv1__le(&b, UINT32_MAX, 4);
-    cats_ffv1__le(&b, 0, 4);
-    cats_ffv1__le(&b, 0, 4);
-    cats_ffv1__le(&b, c->width, 2);
-    cats_ffv1__le(&b, c->height, 2);
-    cats_ffv1__close(&b, strh);
-    size_t strf = cats_ffv1__riff(&b, "strf");
-    cats_ffv1__le(&b, 40 + cfg.n, 4);
-    cats_ffv1__le(&b, c->width, 4);
-    cats_ffv1__le(&b, c->height, 4);
-    cats_ffv1__le(&b, 1, 2);
-    cats_ffv1__le(&b, 24, 2);
-    cats_ffv1__append(&b, "FFV1", 4);
-    cats_ffv1__le(&b, 0, 4);
-    for (unsigned j = 0; j < 4; j++)cats_ffv1__le(&b, 0, 4);
-    cats_ffv1__append(&b, cfg.p, cfg.n);
-    cats_ffv1__close(&b, strf);
-    cats_ffv1__close(&b, strl);
-    cats_ffv1__close(&b, hdrl);
-    size_t movi = cats_ffv1__riff(&b, "LIST"), origin = b.n;
-    cats_ffv1__append(&b, "movi", 4);
-    uint32_t maxpacket = 0;
-    for (size_t i = 0; i < frames; i++) {
-      unsigned key = i % gop == 0;
-      size_t offset = b.n - origin;
-      size_t dc = cats_ffv1__riff(&b, "00dc"), start = b.n;
-      if ((gop > 1 ? cats_ffv1__gop_packet(&b, c, p + i * fs, nx, ny, adaptive, state, key) : cats_ffv1__packet(&b, c, p + i * fs, nx, ny, adaptive, &chosen)) || b.bad || b.n > 0x7fffffffu || b.n - start > UINT32_MAX)goto fail;
-      uint32_t z = (uint32_t)(b.n - start);
-      if (z > maxpacket)maxpacket = z;
-      st.packet_bytes += z;
-      cats_ffv1__close(&b, dc);
-      cats_ffv1__append(&idx, "00dc", 4);
-      cats_ffv1__le(&idx, key ? 0x10 : 0, 4);
-      cats_ffv1__le(&idx, offset, 4);
-      cats_ffv1__le(&idx, z, 4);
-      if (idx.bad || b.bad)goto fail;
-    }
-    cats_ffv1__close(&b, movi);
-    size_t ix = cats_ffv1__riff(&b, "idx1");
-    cats_ffv1__append(&b, idx.p, idx.n);
-    cats_ffv1__close(&b, ix);
-    cats_ffv1__patch(&b, avbuf, maxpacket);
-    cats_ffv1__patch(&b, strbuf, maxpacket);
-    cats_ffv1__close(&b, riff);
-  }
-  if (b.bad || b.n > 0x7fffffffu)goto fail;
-  free(idx.p);
-  free(cfg.p);
-  cats_ffv1__encstate_free(state, nx * ny);
-  st.bytes = b.n;
-  *out = b.p;
-  *bytes = b.n;
-  if (stats) * stats = st;
-  if (selected) * selected = chosen;
-  return 0;
-fail: cats_ffv1__encstate_free(state, nx * ny);
-  free(b.p);
-  free(idx.p);
-  free(cfg.p);
-  return -1;
-}
+
+
 /* Old encoders keep identical config and frame syntax. Adaptive variants
  * return the number of slices selecting the five-gradient context model. */
 static inline int cats_ffv1_encode_mkv(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats)
 {
   return cats_ffv1__encode_mkv(p, n, c, out, bytes, stats, 0, NULL, 1);
 }
-static inline int cats_ffv1_encode_avi(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats)
-{
-  return cats_ffv1__encode_avi(p, n, c, out, bytes, stats, 0, NULL, 1);
-}
-static inline int cats_ffv1_encode_mkv_adaptive(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats, size_t*selected)
-{
-  return cats_ffv1__encode_mkv(p, n, c, out, bytes, stats, 1, selected, 1);
-}
-static inline int cats_ffv1_encode_avi_adaptive(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats, size_t*selected)
-{
-  return cats_ffv1__encode_avi(p, n, c, out, bytes, stats, 1, selected, 1);
-}
+
+
 /* coder_type=0; 8-bit source samples, including RGB(A) RCT planes.
  * adaptive_model selects between the two gradient models per slice. */
 static inline int cats_ffv1_encode_frame_rice(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**pkt, size_t*pn, uint8_t**cfg, size_t*cn, unsigned adaptive_model, size_t*selected)
 {
   return cats_ffv1__encode_frame(p, n, c, pkt, pn, cfg, cn, 2 + (adaptive_model != 0), selected);
 }
-static inline int cats_ffv1_encode_mkv_rice(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats, unsigned adaptive_model, size_t*selected)
-{
-  return cats_ffv1__encode_mkv(p, n, c, out, bytes, stats, 2 + (adaptive_model != 0), selected, 1);
-}
-static inline int cats_ffv1_encode_avi_rice(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats, unsigned adaptive_model, size_t*selected)
-{
-  return cats_ffv1__encode_avi(p, n, c, out, bytes, stats, 2 + (adaptive_model != 0), selected, 1);
-}
-/* gop>1: model 0 or 1 (fixed), rice 0/1, key every gop frames.
- * gop=1 intentionally uses the existing independent-frame encoder. */
-static inline int cats_ffv1_encode_mkv_gop(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats, unsigned gop, unsigned rice, unsigned model)
-{
-  return rice > 1 || model > 1 ? -1 : cats_ffv1__encode_mkv(p, n, c, out, bytes, stats, 2 * rice + model, NULL, gop);
-}
-static inline int cats_ffv1_encode_avi_gop(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats, unsigned gop, unsigned rice, unsigned model)
-{
-  return rice > 1 || model > 1 ? -1 : cats_ffv1__encode_avi(p, n, c, out, bytes, stats, 2 * rice + model, NULL, gop);
-}
+
+
 /* Incremental packet encoder: caller owns the returned configuration and
  * packets, the encoder owns only bounded per-slice entropy state. A failure
  * discards state so the next successful packet is an independent keyframe. */
@@ -1866,56 +1700,8 @@ static inline int cats_ffv1_encode_frame_auto(const uint16_t*p, size_t n, const 
   if (mode) * mode = bm;
   return 0;
 }
-static inline int cats_ffv1__encode_auto(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats, unsigned*mode, int mkv, unsigned gop)
-{
-  if (!gop || !c || !out || !bytes)return -1;
-  uint8_t *best = NULL;
-  size_t bestn = 0;
-  unsigned bm = 0;
-  cats_ffv1_stats bst = {0, 0, 0, 0, 0, 0};
-  for (unsigned m = 0; m < (gop > 1 ? 2u : 1u); m++)for (unsigned i = 0; i < (c->depth == 8 ? 4u : 2u); i++) {
-      uint8_t *a = NULL;
-      size_t an = 0;
-      cats_ffv1_stats st = {0, 0, 0, 0, 0, 0};
-      unsigned interval = m ? gop : 1;
-      int rc = mkv ? cats_ffv1__encode_mkv(p, n, c, &a, &an, &st, i, NULL, interval) : cats_ffv1__encode_avi(p, n, c, &a, &an, &st, i, NULL, interval);
-      if (rc) {
-        free(best);
-        return -1;
-      }
-      if (!best || an < bestn) {
-        free(best);
-        best = a;
-        bestn = an;
-        bst = st;
-        bm = i + 4 * m;
-      } else free(a);
-    }
-  if (!best)return -1;
-  *out = best;
-  *bytes = bestn;
-  if (stats) * stats = bst;
-  if (mode) * mode = bm;
-  return 0;
-}
-static inline int cats_ffv1_encode_mkv_auto(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats, unsigned*mode)
-{
-  return cats_ffv1__encode_auto(p, n, c, out, bytes, stats, mode, 1, 1);
-}
-static inline int cats_ffv1_encode_avi_auto(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats, unsigned*mode)
-{
-  return cats_ffv1__encode_auto(p, n, c, out, bytes, stats, mode, 0, 1);
-}
-/* Extended auto search: 0..3 independent; 4..7 corresponding fixed-model
- * GOP modes. The comparison includes all mux overhead and seek indices. */
-static inline int cats_ffv1_encode_mkv_auto_gop(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats, unsigned gop, unsigned*mode)
-{
-  return cats_ffv1__encode_auto(p, n, c, out, bytes, stats, mode, 1, gop);
-}
-static inline int cats_ffv1_encode_avi_auto_gop(const uint16_t*p, size_t n, const cats_ffv1_config*c, uint8_t**out, size_t*bytes, cats_ffv1_stats*stats, unsigned gop, unsigned*mode)
-{
-  return cats_ffv1__encode_auto(p, n, c, out, bytes, stats, mode, 0, gop);
-}
+
+
 #ifdef __cplusplus
 }
 #endif
@@ -2171,26 +1957,329 @@ static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t
   }
 }
 #endif
+/* ---- RGBA8 frames <-> planar YUV in uint16_t, limited range (identical in each header; defined once) ---- */
+#ifndef CATS_COMMON_YUV16_V1
+#define CATS_COMMON_YUV16_V1
+/* matrix: 5/6 = BT.601, 9 = BT.2020, anything else BT.709 (H.273 numbers) */
+static inline void cats__yuv_coeffs(unsigned matrix, double *kr, double *kb)
+{
+  *kr = matrix == 5 || matrix == 6 ? 0.299 : matrix == 9 ? 0.2627 : 0.2126;
+  *kb = matrix == 5 || matrix == 6 ? 0.114 : matrix == 9 ? 0.0593 : 0.0722;
+}
+/* All frames of v as Y, Cb, Cr planes with chroma subsampled by hs x vs (1 or 2). NULL: no memory or too large. */
+static inline uint16_t *cats__video_to_yuv16(const cats_video *v, unsigned hs, unsigned vs, unsigned depth, unsigned matrix, size_t *samples)
+{
+  size_t w = v->width, h = v->height, cw = (w + hs - 1) / hs, ch = (h + vs - 1) / vs, one = w * h + 2 * cw * ch;
+  if (!one || v->frames > (SIZE_MAX / 8) / one) return NULL;
+  uint16_t *out = (uint16_t *)malloc(one * v->frames * sizeof *out);
+  double kr, kb;
+  float unit = (float)(1u << (depth - 8));
+  if (!out) return NULL;
+  cats__yuv_coeffs(matrix, &kr, &kb);
+  const float yr = (float)(kr * 219 / 255) * unit, yb = (float)(kb * 219 / 255) * unit, yg = (float)((1 - kr - kb) * 219 / 255) * unit;
+  const float cu = (float)(112 / 255.0 / (1 - kb)) * unit, cv = (float)(112 / 255.0 / (1 - kr)) * unit;
+  const float fr = (float)kr, fb = (float)kb, fg = (float)(1 - kr - kb), y0 = 16 * unit + 0.5f, c0 = 128 * unit + 0.5f;
+  for (size_t f = 0; f < v->frames; f++) {
+    const uint8_t *src = v->rgba + f * w * h * 4;
+    uint16_t *py = out + f * one, *pu = py + w * h, *pv = pu + cw * ch;
+    for (size_t i = 0; i < w * h; i++) {
+      const uint8_t *p = src + i * 4;
+      py[i] = (uint16_t)(y0 + yr * p[0] + yg * p[1] + yb * p[2]);
+    }
+    for (size_t y = 0; y < ch; y++) {
+      for (size_t x = 0; x < cw; x++) {
+        unsigned r = 0, g = 0, b = 0, n = 0;
+        for (size_t sy = y * vs; sy < y * vs + vs && sy < h; sy++) {
+          for (size_t sx = x * hs; sx < x * hs + hs && sx < w; sx++, n++) {
+            const uint8_t *p = src + (sy * w + sx) * 4;
+            r += p[0];
+            g += p[1];
+            b += p[2];
+          }
+        }
+        float k = 1.0f / (float)n, luma = (fr * (float)r + fg * (float)g + fb * (float)b) * k;
+        pu[y * cw + x] = (uint16_t)(c0 + cu * ((float)b * k - luma));
+        pv[y * cw + x] = (uint16_t)(c0 + cv * ((float)r * k - luma));
+      }
+    }
+  }
+  *samples = one * v->frames;
+  return out;
+}
+/* One planar frame to RGBA8. alpha: optional plane of adepth bits. */
+static inline void cats__yuv16_to_rgba(const uint16_t *yuv, unsigned w, unsigned h, unsigned hs, unsigned vs, unsigned depth, unsigned matrix, int full,
+                                       const uint16_t *alpha, unsigned adepth, uint8_t *rgba)
+{
+  size_t cw = ((size_t)w + hs - 1) / hs, ch = ((size_t)h + vs - 1) / vs;
+  const uint16_t *pu = yuv + (size_t)w * h, *pv = pu + cw * ch;
+  double kr, kb, unit = (double)(1u << (depth - 8)), top = (double)((1u << depth) - 1);
+  cats__yuv_coeffs(matrix, &kr, &kb);
+  const float ys = (float)(full ? 255 / top : 255 / (219 * unit)), cs = (float)(full ? 255 / top : 255 / (224 * unit));
+  const float y0 = full ? 0 : (float)(16 * unit), c0 = (float)(128 * unit);
+  const float rv = (float)(2 * (1 - kr)) * cs, bu = (float)(2 * (1 - kb)) * cs;
+  const float gu = (float)(kb / (1 - kr - kb)) * bu, gv = (float)(kr / (1 - kr - kb)) * rv;
+  for (size_t y = 0; y < h; y++) {
+    for (size_t x = 0; x < w; x++) {
+      size_t c = y / vs * cw + x / hs, i = y * w + x;
+      float l = ((float)yuv[i] - y0) * ys + 0.5f, u = (float)pu[c] - c0, v = (float)pv[c] - c0, q[3];
+      q[0] = l + rv * v;
+      q[1] = l - gu * u - gv * v;
+      q[2] = l + bu * u;
+      for (unsigned k = 0; k < 3; k++) rgba[i * 4 + k] = (uint8_t)(q[k] < 0 ? 0 : q[k] > 255 ? 255 : q[k]);
+      rgba[i * 4 + 3] = alpha ? (uint8_t)((alpha[i] * 255u + (1u << (adepth - 1))) / ((1u << adepth) - 1)) : 255;
+    }
+  }
+}
+static inline int cats__video_alloc(cats_video *v, unsigned w, unsigned h, size_t frames, uint32_t num, uint32_t den)
+{
+  size_t one = (size_t)w * h * 4;
+  if (!one || !frames || one / 4 / w != h || frames > ((size_t)1 << 32) / one) return CATS_ERR_DECODE;
+  v->rgba = (uint8_t *)malloc(one * frames);
+  if (!v->rgba) return CATS_ERR_NOMEM;
+  v->width = w;
+  v->height = h;
+  v->frames = frames;
+  v->fps_num = num && den ? num : 25;
+  v->fps_den = num && den ? den : 1;
+  return CATS_OK;
+}
+static inline int cats__video_ok(const cats_video *in, uint8_t **out, size_t *out_n)
+{
+  return in && in->rgba && in->width && in->height && in->frames && out && out_n;
+}
+static inline void cats__video_fps(const cats_video *in, unsigned *num, unsigned *den)
+{
+  int ok = in->fps_num && in->fps_den;
+  *num = ok ? in->fps_num : 25;
+  *den = ok ? in->fps_den : 1;
+}
+/* options->quality 1..100 (0 or no options: def) to a quantiser between worst (1) and best (100) */
+static inline unsigned cats__quant(const cats_options *opt, int def, unsigned best, unsigned worst)
+{
+  int q = opt && opt->quality > 0 ? opt->quality : def;
+  if (q > 100) q = 100;
+  return best + (unsigned)((worst - best) * (unsigned)(100 - q) + 49) / 99;
+}
+#endif /* CATS_COMMON_YUV16_V1 */
+/* Frame rate of the first video track of a QuickTime/MP4 file: its media timescale over the first sample's duration. */
+#ifndef CATS_COMMON_MOV_FPS_V1
+#define CATS_COMMON_MOV_FPS_V1
+static inline void cats__mov_fps(const uint8_t *p, size_t n, uint32_t *num, uint32_t *den)
+{
+#define CATS__BE32(q) ((uint32_t)(q)[0] << 24 | (uint32_t)(q)[1] << 16 | (uint32_t)(q)[2] << 8 | (q)[3])
+  uint32_t scale = 0;
+  size_t at = 0, end = n;
+  while (end - at >= 8) {
+    uint64_t size = CATS__BE32(p + at);
+    const uint8_t *t = p + at + 4;
+    size_t head = 8;
+    if (size == 1 && end - at >= 16) {
+      size = (uint64_t)CATS__BE32(p + at + 8) << 32 | CATS__BE32(p + at + 12);
+      head = 16;
+    } else if (!size) size = end - at;
+    if (size < head || size > end - at) return;
+    if (!memcmp(t, "moov", 4) || !memcmp(t, "trak", 4) || !memcmp(t, "mdia", 4) || !memcmp(t, "minf", 4) || !memcmp(t, "stbl", 4)) {
+      at += head; /* containers: walk their children in place */
+      continue;
+    }
+    if (!memcmp(t, "mdhd", 4) && size >= 32) scale = CATS__BE32(p + at + (p[at + 8] ? 28 : 20));
+    if (!memcmp(t, "stts", 4) && size >= 24 && scale) {
+      uint32_t d = CATS__BE32(p + at + 20), a = scale, b = d;
+      if (!d) return;
+      while (b) {
+        uint32_t r = a % b;
+        a = b;
+        b = r;
+      }
+      *num = scale / a;
+      *den = d / a;
+      return;
+    }
+    at += (size_t)size;
+  }
+#undef CATS__BE32
+}
+#endif /* CATS_COMMON_MOV_FPS_V1 */
 #ifndef CATS_FFV1_API_V1
 #define CATS_FFV1_API_V1
 
-static inline int cats_ffv1_video_decode(const uint8_t *src, size_t n, cats_video *out)
+/* Size, frame duration and FFV1 configuration of the first FFV1 track of a Matroska file. */
+static inline int cats_ffv1__fit(cats_ffv1_config *c, const uint8_t *cfg, size_t cn)
 {
-  (void)src;
-  (void)n;
-  if (out) {
-    memset(out, 0, sizeof *out);
+  static const unsigned formats[] = {24, 32, 420, 422, 444, 400, 4204, 4224, 4444, 440, 411, 410}, depths[] = {8, 10, 12, 16, 9, 14};
+  cats_ffv1__dc *d = (cats_ffv1__dc *)malloc(sizeof *d);
+  if (!d) return CATS_ERR_NOMEM;
+  /* The decoder checks a configuration record against an expected layout: find the one that fits. */
+  for (unsigned i = 0; i < sizeof formats / sizeof *formats; i++) {
+    for (unsigned j = 0; j < sizeof depths / sizeof *depths; j++) {
+      c->format = formats[i];
+      c->depth = depths[j];
+      if (!cats_ffv1_frame_samples(c)) continue;
+      memset(d, 0, sizeof *d);
+      int bad = cats_ffv1__dconf(d, c, cfg, cn);
+      cats_ffv1__dcfree(d);
+      if (!bad) {
+        free(d);
+        return CATS_OK;
+      }
+    }
   }
-  return CATS_ERR_UNSUPPORTED;
+  free(d);
+  return CATS_ERR_DECODE;
+}
+static inline int cats_ffv1__mkv_probe(const uint8_t *p, size_t n, cats_ffv1_config *c)
+{
+  cats_ffv1__in root = {p, n, 0}, seg, tracks, entry, b, v;
+  uint64_t id, x;
+  while (root.pos < root.n && !cats_ffv1__eb(&root, &id, &seg)) {
+    if (id != 0x18538067) continue;
+    while (seg.pos < seg.n && !cats_ffv1__eb(&seg, &id, &tracks)) {
+      if (id != 0x1654ae6b) continue;
+      while (tracks.pos < tracks.n && !cats_ffv1__eb(&tracks, &id, &entry)) {
+        const uint8_t *cfg = NULL;
+        size_t cn = 0;
+        uint64_t w = 0, h = 0, ns = 0;
+        int codec = 0;
+        if (id != 0xae) continue;
+        while (entry.pos < entry.n && !cats_ffv1__eb(&entry, &id, &b)) {
+          if (id == 0x86) codec = b.n == 6 && !memcmp(b.p, "V_FFV1", 6) ? 1 : b.n == 15 && !memcmp(b.p, "V_MS/VFW/FOURCC", 15) ? 2 : 0;
+          else if (id == 0x23e383) (void)cats_ffv1__eu_read(b, &ns);
+          else if (id == 0x63a2) {
+            cfg = b.p;
+            cn = b.n;
+          } else if (id == 0xe0) {
+            while (b.pos < b.n && !cats_ffv1__eb(&b, &x, &v)) {
+              if (x == 0xb0) (void)cats_ffv1__eu_read(v, &w);
+              if (x == 0xba) (void)cats_ffv1__eu_read(v, &h);
+            }
+          }
+        }
+        if (codec == 2) {
+          if (!cfg || cn <= 40 || memcmp(cfg + 16, "FFV1", 4)) continue;
+          cfg += 40;
+          cn -= 40;
+        }
+        if (!codec || !cfg || !w || !h || w > 8192 || h > 8192) continue;
+        c->width = (unsigned)w;
+        c->height = (unsigned)h;
+        c->fps_num = 25;
+        c->fps_den = 1;
+        if (ns && ns <= 1000000000u) { /* Matroska rounds to ns: recover n/1001 and whole rates */
+          double fps = 1e9 / (double)ns, ntsc = floor(fps * 1.001 + 0.5);
+          c->fps_num = (unsigned)floor(fps + 0.5);
+          if (fabs(fps - c->fps_num) > 1e-3) {
+            c->fps_num = fabs(fps * 1.001 - ntsc) < 1e-3 ? (unsigned)ntsc * 1000 : (unsigned)(fps * 1000 + 0.5);
+            c->fps_den = fabs(fps * 1.001 - ntsc) < 1e-3 ? 1001 : 1000;
+          }
+        }
+        return cats_ffv1__fit(c, cfg, cn);
+      }
+    }
+  }
+  return CATS_ERR_FORMAT;
+}
+static inline int cats_ffv1__avi_probe(const uint8_t *p, size_t n, cats_ffv1_config *c)
+{
+#define CATS__LE32(q) ((uint32_t)(q)[3] << 24 | (uint32_t)(q)[2] << 16 | (uint32_t)(q)[1] << 8 | (q)[0])
+  size_t at = 12;
+  uint32_t scale = 0, rate = 0;
+  if (n < 12 || memcmp(p + 8, "AVI ", 4)) return CATS_ERR_FORMAT;
+  while (n - at >= 12) {
+    const uint8_t *b = p + at + 8;
+    uint32_t len = CATS__LE32(p + at + 4);
+    if (!memcmp(p + at, "LIST", 4)) { /* walk into hdrl and strl, stop at the frames */
+      if (!memcmp(b, "movi", 4)) break;
+      at += !memcmp(b, "hdrl", 4) || !memcmp(b, "strl", 4) ? 12 : 8 + (size_t)len + (len & 1);
+    } else {
+      if (len > n - at - 8) break;
+      if (!memcmp(p + at, "strh", 4) && len >= 28) {
+        scale = !memcmp(b, "vids", 4) ? CATS__LE32(b + 20) : 0;
+        rate = CATS__LE32(b + 24);
+      } else if (!memcmp(p + at, "strf", 4) && len > 40 && scale && !memcmp(b + 16, "FFV1", 4)) {
+        uint32_t w = CATS__LE32(b + 4), h = CATS__LE32(b + 8);
+        if (!w || !h || w > 8192 || h > 8192) return CATS_ERR_DECODE;
+        c->width = w;
+        c->height = h;
+        c->fps_num = rate ? rate : 25;
+        c->fps_den = rate ? scale : 1;
+        return cats_ffv1__fit(c, b + 40, len - 40);
+      }
+      at += 8 + (size_t)len + (len & 1);
+    }
+    if (at > n) break;
+  }
+  return CATS_ERR_FORMAT;
+#undef CATS__LE32
 }
 
+/* FFV1 in Matroska. */
+static inline int cats_ffv1_video_decode(const uint8_t *src, size_t n, cats_video *out)
+{
+  cats_ffv1_config c;
+  uint16_t *pix = NULL;
+  size_t samples = 0, frames = 0;
+  int rc;
+  if (!src || !out) return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  int avi = n >= 4 && !memcmp(src, "RIFF", 4);
+  if (n < 4 || (!avi && memcmp(src, "\x1a\x45\xdf\xa3", 4))) return CATS_ERR_FORMAT;
+  memset(&c, 0, sizeof c);
+  if ((rc = avi ? cats_ffv1__avi_probe(src, n, &c) : cats_ffv1__mkv_probe(src, n, &c))) return rc;
+  if (avi ? cats_ffv1_decode_avi_stream(src, n, &c, (size_t)1 << 32, (size_t)1 << 30, &pix, &samples, &frames)
+          : cats_ffv1_decode_mkv_stream(src, n, &c, (size_t)1 << 32, (size_t)1 << 30, &pix, &samples, &frames)) return CATS_ERR_DECODE;
+  rc = frames ? cats__video_alloc(out, c.width, c.height, frames, c.fps_num, c.fps_den) : CATS_ERR_DECODE;
+  if (!rc) {
+    size_t px = (size_t)c.width * c.height, one = cats_ffv1_frame_samples(&c);
+    unsigned shift = c.depth - 8;
+    for (size_t f = 0; f < frames; f++) {
+      const uint16_t *p = pix + f * one;
+      uint8_t *q = out->rgba + f * px * 4;
+      if (cats_ffv1__rgb(&c)) {
+        size_t step = c.format == 32 ? 4 : 3;
+        for (size_t i = 0; i < px; i++) {
+          for (unsigned k = 0; k < 3; k++) q[i * 4 + k] = (uint8_t)(p[i * step + k] >> shift);
+          q[i * 4 + 3] = c.format == 32 ? (uint8_t)(p[i * 4 + 3] >> shift) : 255;
+        }
+      } else if (c.format == 400) {
+        for (size_t i = 0; i < px; i++) {
+          int v = ((int)p[i] - (16 << shift)) * 255 / (219 << shift);
+          q[i * 4] = q[i * 4 + 1] = q[i * 4 + 2] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+          q[i * 4 + 3] = 255;
+        }
+      } else {
+        cats__yuv16_to_rgba(p, c.width, c.height, 1u << cats_ffv1__hs(&c), 1u << cats_ffv1__vs(&c), c.depth, c.height >= 720 ? 1 : 6, 0,
+                            cats_ffv1__alpha(&c) ? p + one - px : NULL, c.depth, q);
+      }
+    }
+  }
+  free(pix);
+  return rc;
+}
+
+/* Lossless RGB, or RGBA when a pixel is not opaque, in Matroska. */
 static inline int cats_ffv1_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
 {
-  (void)in;
+  cats_ffv1_config c;
+  cats_ffv1_stats st;
   (void)opt;
-  (void)out;
-  (void)out_n;
-  return CATS_ERR_UNSUPPORTED;
+  if (!cats__video_ok(in, out, out_n)) return CATS_ERR_ARG;
+  size_t px = (size_t)in->width * in->height, total = px * in->frames;
+  memset(&c, 0, sizeof c);
+  c.width = in->width;
+  c.height = in->height;
+  c.depth = 8;
+  c.format = 24;
+  for (size_t i = 0; i < total && c.format == 24; i++) if (in->rgba[i * 4 + 3] != 255) c.format = 32;
+  cats__video_fps(in, &c.fps_num, &c.fps_den);
+  size_t one = cats_ffv1_frame_samples(&c), planes = c.format == 32 ? 4 : 3;
+  if (!one) return CATS_ERR_UNSUPPORTED;
+  uint16_t *pix = in->frames > (SIZE_MAX / 2) / one ? NULL : (uint16_t *)malloc(one * in->frames * sizeof *pix);
+  if (!pix) return CATS_ERR_NOMEM;
+  for (size_t i = 0; i < total; i++)
+    for (size_t k = 0; k < planes; k++) pix[i * planes + k] = in->rgba[i * 4 + k];
+  int rc = cats_ffv1_encode_mkv(pix, one * in->frames, &c, out, out_n, &st);
+  free(pix);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 #endif /* CATS_FFV1_API_V1 */
 

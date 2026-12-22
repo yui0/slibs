@@ -91,15 +91,14 @@ static inline int cats_qoa_s16(int x)
 static inline int cats_qoa_asr(int x, unsigned bits)
 {
   /* Arithmetic shift with fully defined signed semantics. */
-  if (x >= 0)return x >> bits;
-  return -(int)(((unsigned)(-(int64_t)x) + ((1u << bits)-1u))>>bits);
+  return x >= 0 ? x >> bits : ~(~x >> bits);
 }
 static inline int cats_qoa_predict(const cats_qoa_lms *l)
 {
   int64_t v = 0;
   unsigned i;
   for (i = 0; i < 4u; i++)v += (int64_t)l->history[i] * l->weights[i];
-  v = v >= 0 ? v / 8192 : -(((-v) +8191) / 8192);
+  v = v >= 0 ? v >> 13 : ~(~v >> 13);
   return (int)(v > INT_MAX ? INT_MAX : v < INT_MIN ? INT_MIN : v);
 }
 static inline void cats_qoa_update(cats_qoa_lms *l, int sample, int residual)
@@ -113,7 +112,7 @@ static inline void cats_qoa_update(cats_qoa_lms *l, int sample, int residual)
 static inline int cats_qoa_div(int v, unsigned sf)
 {
   int64_t prod = (int64_t)v * cats_qoa_recip[sf] + 32768;
-  int n = (int)(prod >= 0 ? prod >> 16u : -(((-prod) +65535) / 65536));
+  int n = (int)(prod >= 0 ? prod >> 16u : ~(~prod >> 16u));
   return n + (v > 0) - (v < 0) - (n > 0) + (n < 0);
 }
 /* Upper bound equals exact encoded size; dst=NULL queries the size.
@@ -135,7 +134,7 @@ static inline int cats_qoa_encode(const int16_t *pcm, uint32_t samples,
 {
   cats_qoa_lms lms[8];
   size_t need, at = 0u;
-  unsigned c, start;
+  unsigned c, start, last[8] = {0};   /* scale factor chosen for the previous slice */
   if (written) * written = 0u;
   if (!written || !pcm || !rate || rate > 0xffffffu ||
       cats_qoa_encoded_size(samples, channels, &need))return -1;
@@ -174,8 +173,10 @@ static inline int cats_qoa_encode(const int16_t *pcm, uint32_t samples,
         unsigned si, sl = n - 20u * slice > 20u ? 20u : n - 20u * slice;
         uint64_t best = UINT64_MAX, bits = 0u;
         cats_qoa_lms best_state = lms[ch];
-        unsigned sf, selected = 0u;
-        for (sf = 0u; sf < 16u; sf++) {
+        unsigned k, selected = 16u;
+        /* begin near the previous choice: a good early match cuts the other trials short */
+        for (k = 0u; k < 16u; k++) {
+          const unsigned sf = (last[ch] + k) & 15u;
           cats_qoa_lms state = lms[ch];
           uint64_t rank = 0u, chunk = sf;
           for (si = 0u; si < sl; si++) {
@@ -190,14 +191,14 @@ static inline int cats_qoa_encode(const int16_t *pcm, uint32_t samples,
             cats_qoa_update(&state, re, deq);
             chunk = (chunk << 3u) | q;
           }
-          if (rank < best) {
+          if (rank < best || (rank == best && sf < selected)) {   /* ties go to the smallest */
             best = rank;
             bits = chunk;
             best_state = state;
             selected = sf;
           }
         }
-        (void)selected;
+        last[ch] = selected;
         lms[ch] = best_state;
         bits <<= (20u-sl) * 3u;
         cats_qoa_wr64(dst + at, bits);

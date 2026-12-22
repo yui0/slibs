@@ -603,7 +603,6 @@ static const uint8_t cats_ivi5__scale_quant_4x4_intra[24] = {
 };
 
 
-
 static const cats_ivi5__hdesc cats_ivi5__mb_huff_desc[8] = {
   {8,  {0, 4, 5, 4, 4, 4, 6, 6}},
   {12, {0, 2, 2, 3, 3, 3, 3, 5, 3, 2, 2, 2}},
@@ -854,48 +853,6 @@ static inline void cats_ivi5__dc_col_slant(const int32_t *in, int16_t *out, uint
     }
 }
 
-static inline void cats_ivi5__row_slant4(const int32_t *in, int16_t *out, uint32_t pitch, const uint8_t *flags)
-{
-    int     i;
-    int     t0, t1, t2, t3, t4;
-
-#define COMPENSATE(x) (((x) + 1)>>1)
-    for (i = 0; i < 4; i++) {
-        if (!in[0] && !in[1] && !in[2] && !in[3]) {
-            memset(out, 0, 4*sizeof(out[0]));
-        } else {
-            CATS_IVI5_INV_SLANT4( in[0],  in[1],  in[2],  in[3],
-                           out[0], out[1], out[2], out[3],
-                           t0, t1, t2, t3, t4);
-        }
-        in  += 4;
-        out += pitch;
-    }
-#undef COMPENSATE
-}
-
-static inline void cats_ivi5__col_slant4(const int32_t *in, int16_t *out, uint32_t pitch, const uint8_t *flags)
-{
-    int     i, row2;
-    int     t0, t1, t2, t3, t4;
-
-    row2 = pitch << 1;
-
-#define COMPENSATE(x) (((x) + 1)>>1)
-    for (i = 0; i < 4; i++) {
-        if (flags[i]) {
-            CATS_IVI5_INV_SLANT4(in[0], in[4], in[8], in[12],
-                           out[0], out[pitch], out[row2], out[row2 + pitch],
-                           t0, t1, t2, t3, t4);
-        } else {
-            out[0] = out[pitch] = out[row2] = out[row2 + pitch] = 0;
-        }
-
-        in++;
-        out++;
-    }
-#undef COMPENSATE
-}
 
 static inline void cats_ivi5__put_pixels_8x8(const int32_t *in, int16_t *out, uint32_t pitch,
                            const uint8_t *flags)

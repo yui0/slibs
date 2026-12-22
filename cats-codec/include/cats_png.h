@@ -30,23 +30,6 @@
 #define CATS_PNG_SINGLE_DISTRIBUTION_V961
 #include <stddef.h>
 #include <stdint.h>
-/* entry: cats_png.h */
-/* SPDX-License-Identifier: MPL-2.0 */
-/* cats_png.h - independent C99 PNG codec with built-in zlib/DEFLATE decoder.
- * Legacy caller-scratch APIs use no malloc. v1752 allocating convenience
- * APIs use standard C allocation only. No external zlib, libm, I/O or global mutable state.
- * Decode: PNG color types 0,2,3,4,6; depths 1/2/4/8/16 as permitted;
- *          tRNS, PLTE, all five filters and Adam7 interlacing.
- * Encode: RGB8/RGBA8 stored blocks (fast), v193 compact DEFLATE, and
- *         v205 indexed palette PNG (1/2/4/8-bit, PLTE, tRNS, Adam7);
- *         v210 true 16-bit gray/gray-alpha/RGB/RGBA with Adam7.
- * v211: exact 16-bit native-color decoder and animated PNG (APNG) encoder.
- * v212: APNG cropped subframes, SOURCE/OVER alpha, NONE/BACKGROUND/PREVIOUS disposal.
- * Scratch for decoding: sum(IDAT lengths) + sum(pass_height*(pass_rowbytes+1)).
- * Encoder and decoder are available directly after #include.
- */
-#ifndef CATS_NATIVE_PNG_H
-#define CATS_NATIVE_PNG_H
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -54,6 +37,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#ifndef CATS_NATIVE_PNG_H_P1
+#define CATS_NATIVE_PNG_H_P1
 #define CATS_NATIVE_PNG_OK 0
 #define CATS_NATIVE_PNG_BAD -1
 #define CATS_NATIVE_PNG_NOSPACE -2
@@ -66,10 +52,16 @@ typedef struct cats_native_png_info {
   uint8_t depth, color, interlace;
   size_t compressed, raw, work_required, rgba_required;
 } cats_native_png_info;
+
 static uint32_t cats_native_png__u32(const uint8_t*p)
 {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
+#endif /* CATS_NATIVE_PNG_H_P1 */
+
+#ifndef CATS_NATIVE_PNG_H_P2
+#define CATS_NATIVE_PNG_H_P2
+
 static void cats_native_png__put32(uint8_t*p, uint32_t x)
 {
   p[0] = (uint8_t)(x >> 24);
@@ -77,6 +69,11 @@ static void cats_native_png__put32(uint8_t*p, uint32_t x)
   p[2] = (uint8_t)(x >> 8);
   p[3] = (uint8_t)x;
 }
+#endif /* CATS_NATIVE_PNG_H_P2 */
+
+#ifndef CATS_NATIVE_PNG_H_P3
+#define CATS_NATIVE_PNG_H_P3
+
 static uint32_t cats_native_png__crc(const uint8_t*p, size_t n)
 {
   uint32_t c = 0xffffffffu;
@@ -120,28 +117,35 @@ static uint32_t cats_native_png__crc(const uint8_t*p, size_t n)
     c = (c >> 8) ^ table[(c ^ p[i]) & 255u];
   return ~c;
 }
+
 static int cats_native_png__add(size_t a, size_t b, size_t *out)
 {
   if (b > SIZE_MAX - a)return 0;
   *out = a + b;
   return 1;
 }
+
 static int cats_native_png__mul(size_t a, size_t b, size_t *out)
 {
   if (a && b > SIZE_MAX / a)return 0;
   *out = a * b;
   return 1;
 }
+
 static uint32_t cats_native_png__pw(uint32_t w, unsigned start, unsigned step)
 {
   return w <= start ? 0 : 1u+(w - 1u-start) / step;
 }
+
 static const uint8_t cats_native_png__x0[7] = {0, 4, 0, 2, 0, 1, 0}, cats_native_png__y0[7] = {0, 0, 4, 0, 2, 0, 1};
+
 static const uint8_t cats_native_png__xs[7] = {8, 8, 4, 4, 2, 2, 1}, cats_native_png__ys[7] = {8, 8, 8, 4, 4, 2, 2};
+
 static unsigned cats_native_png__channels(unsigned color)
 {
   return color == 0 ? 1 : color == 2 ? 3 : color == 3 ? 1 : color == 4 ? 2 : color == 6 ? 4 : 0;
 }
+
 static int cats_native_png__layout(const cats_native_png_info *h, size_t *raw)
 {
   size_t total = 0, rowbits, rowbytes, pass, add;
@@ -159,6 +163,7 @@ static int cats_native_png__layout(const cats_native_png_info *h, size_t *raw)
   *raw = total;
   return 1;
 }
+
 /* Validate PNG framing, chunk CRCs and layout. No input allocation. */
 static int cats_native_png__inspect(const uint8_t*png, size_t bytes, cats_native_png_info *info,
                                    size_t *stream_bytes)
@@ -231,6 +236,7 @@ typedef struct cats_native_png__bit {
   const uint8_t*p;
   size_t bytes, bit;
 } cats_native_png__bit;
+
 static int cats_native_png__get(cats_native_png__bit*b, unsigned n, uint32_t*out)
 {
   uint32_t v = 0;
@@ -241,20 +247,24 @@ static int cats_native_png__get(cats_native_png__bit*b, unsigned n, uint32_t*out
   *out = v;
   return 1;
 }
+
 typedef struct cats_native_png__node {
   int16_t child[2], symbol;
 } cats_native_png__node;
+
 typedef struct cats_native_png__huff {
   cats_native_png__node node[576];
   uint16_t fast[512];
   unsigned used;
 } cats_native_png__huff;
+
 static void cats_native_png__hinit(cats_native_png__huff*h)
 {
   h->used = 1;
   h->node[0].child[0] = h->node[0].child[1] = h->node[0].symbol = -1;
   memset(h->fast, 0, sizeof(h->fast));
 }
+
 static int cats_native_png__hbuild(cats_native_png__huff*h, const uint8_t*lens, unsigned count)
 {
   unsigned sizes[16] = {0}, next[16] = {0}, i, k, c, max = 0;
@@ -302,6 +312,7 @@ static int cats_native_png__hbuild(cats_native_png__huff*h, const uint8_t*lens, 
     }
   return 1;
 }
+
 static int cats_native_png__hread(cats_native_png__bit*b, const cats_native_png__huff*h, unsigned *v)
 {
   unsigned i;
@@ -329,6 +340,7 @@ static int cats_native_png__hread(cats_native_png__bit*b, const cats_native_png_
   }
   return 0;
 }
+
 static uint32_t cats_native_png__adler(const uint8_t*p, size_t n)
 {
   uint32_t s1 = 1, s2 = 0;
@@ -345,6 +357,7 @@ static uint32_t cats_native_png__adler(const uint8_t*p, size_t n)
   s2 %= 65521u;
   return s2 << 16 | s1;
 }
+
 static int cats_native_png__inflate(const uint8_t*src, size_t sn, uint8_t*dst, size_t cap)
 {
   static const uint8_t order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
@@ -463,6 +476,7 @@ static int cats_native_png__inflate(const uint8_t*src, size_t sn, uint8_t*dst, s
   if (((b.bit + 7u) / 8u) != b.bytes)return CATS_NATIVE_PNG_ZLIB;
   return CATS_NATIVE_PNG_OK;
 }
+
 static int cats_native_png__paeth(int a, int b, int c)
 {
   int p = a + b - c, da = p - a, db = p - b, dc = p - c;
@@ -471,6 +485,7 @@ static int cats_native_png__paeth(int a, int b, int c)
   if (dc < 0)dc = -dc;
   return da <= db && da <= dc ? a : db <= dc ? b : c;
 }
+
 static int cats_native_png__unfilter(uint8_t *row, const uint8_t *prev, size_t n, unsigned bpp, unsigned type)
 {
   size_t i;
@@ -486,16 +501,19 @@ static int cats_native_png__unfilter(uint8_t *row, const uint8_t *prev, size_t n
   }
   return 1;
 }
+
 static unsigned cats_native_png__sample(const uint8_t *row, size_t i, unsigned depth)
 {
   if (depth == 8)return row[i];
   if (depth == 16)return ((unsigned)row[2 * i] << 8) | row[2 * i + 1];
   return (row[i * depth / 8] >> (8 - depth - (unsigned)(i * depth % 8))) & ((1u << depth) -1u);
 }
+
 static uint8_t cats_native_png__u8(unsigned x, unsigned depth)
 {
   return depth == 16 ? (uint8_t)(x >> 8) : depth == 8 ? (uint8_t)x : (uint8_t)((x * 255u+((1u << depth) -1u) / 2) / ((1u << depth) -1u));
 }
+
 static void cats_native_png__pixel(const cats_native_png_info*h, const uint8_t *row, size_t col, const uint8_t *pal, unsigned pn, const uint8_t *trns, size_t tn, uint8_t *dst)
 {
   unsigned a = 255, x, y, z, depth = h->depth;
@@ -532,7 +550,16 @@ static void cats_native_png__pixel(const cats_native_png_info*h, const uint8_t *
   }
   dst[3] = (uint8_t)a;
 }
+#endif /* CATS_NATIVE_PNG_H_P3 */
+
+#ifndef CATS_NATIVE_PNG_H_P4
+#define CATS_NATIVE_PNG_H_P4
+
 #define CATS_NATIVE_PNG_HAS_DECODE_CHECKED 1
+#endif /* CATS_NATIVE_PNG_H_P4 */
+
+#ifndef CATS_NATIVE_PNG_H_P5
+#define CATS_NATIVE_PNG_H_P5
 /* Internal only: bytes ends at the IEND validated by __inspect. */
 static inline int cats_native_png__decode_checked(const uint8_t *png, size_t bytes,
     uint8_t *rgba, uint8_t *work, cats_native_png_info h)
@@ -604,6 +631,11 @@ static inline int cats_native_png_decode_rgba(const uint8_t *png, size_t bytes, 
   if (info) * info = h;
   return CATS_NATIVE_PNG_OK;
 }
+#endif /* CATS_NATIVE_PNG_H_P5 */
+
+#ifndef CATS_NATIVE_PNG_H_P6
+#define CATS_NATIVE_PNG_H_P6
+
 /* Bounds-safe RGB8/RGBA8 writer; `stride` is bytes per source row.
  * Uses no-compression stored DEFLATE to favor speed and remove all zlib dependencies.
  * Caller supplies output capacity; returns required size with cats_native_png_encode_bound(). */
@@ -618,6 +650,7 @@ static size_t cats_native_png_encode_bound(uint32_t w, uint32_t h, unsigned chan
       !cats_native_png__add(idat, 57, &cap))return 0;
   return cap;
 }
+
 static int cats_native_png_encode(const uint8_t*rgb, size_t stride, uint32_t w, uint32_t h, unsigned channels,
                                   uint8_t*out, size_t cap, size_t*written)
 {
@@ -685,6 +718,11 @@ static int cats_native_png_encode(const uint8_t*rgb, size_t stride, uint32_t w, 
   *written = ptr;
   return CATS_NATIVE_PNG_OK;
 }
+#endif /* CATS_NATIVE_PNG_H_P6 */
+
+#ifndef CATS_NATIVE_PNG_H_P7
+#define CATS_NATIVE_PNG_H_P7
+
 /* v193: compact, independent PNG encoder: adaptive PNG scanline filtering plus
  * zlib/DEFLATE fixed Huffman and 32 KiB LZ77. No malloc or external zlib.
  * Caller supplies a filtered-scanline byte buffer and a 32768-slot hash table.
@@ -701,6 +739,7 @@ static inline size_t cats_native_png_deflate_scratch_bound(uint32_t w, uint32_t 
       raw > (size_t)INT32_MAX)return 0;
   return raw;
 }
+
 /* Conservative worst-case: 9 bits/literal, fixed block overhead and PNG chunks. */
 static inline size_t cats_native_png_deflate_bound(uint32_t w, uint32_t h, unsigned channels)
 {
@@ -709,12 +748,14 @@ static inline size_t cats_native_png_deflate_bound(uint32_t w, uint32_t h, unsig
       extra > UINT32_MAX || !cats_native_png__add(extra, 57u, &extra))return 0;
   return extra;
 }
+
 typedef struct cats_native_png__bw {
   uint8_t *p;
   size_t n, cap;
   uint64_t bits;
   unsigned pending;
 } cats_native_png__bw;
+
 static inline int cats_native_png__bw_write(cats_native_png__bw*w, unsigned value, unsigned count)
 {
   if (count > 16 || w->pending > 48)return 0;
@@ -728,6 +769,7 @@ static inline int cats_native_png__bw_write(cats_native_png__bw*w, unsigned valu
   }
   return 1;
 }
+
 static inline unsigned cats_native_png__reverse(unsigned c, unsigned len)
 {
   unsigned r = 0, i;
@@ -737,6 +779,7 @@ static inline unsigned cats_native_png__reverse(unsigned c, unsigned len)
   }
   return r;
 }
+
 static inline int cats_native_png__lit(cats_native_png__bw*w, unsigned s)
 {
   unsigned code, n;
@@ -755,6 +798,7 @@ static inline int cats_native_png__lit(cats_native_png__bw*w, unsigned s)
   } else return 0;
   return cats_native_png__bw_write(w, cats_native_png__reverse(code, n), n);
 }
+
 static inline int cats_native_png__match(cats_native_png__bw*w, unsigned length, unsigned distance)
 {
   static const uint16_t lb[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
@@ -770,10 +814,12 @@ static inline int cats_native_png__match(cats_native_png__bw*w, unsigned length,
          cats_native_png__bw_write(w, cats_native_png__reverse(d, 5u), 5u) &&
          cats_native_png__bw_write(w, distance - db[d], de[d]);
 }
+
 static inline unsigned cats_native_png__hash3(const uint8_t*p)
 {
   return ((unsigned)p[0] * 251u+(unsigned)p[1] * 139u+(unsigned)p[2] * 317u) & 32767u;
 }
+
 static inline int cats_native_png__deflate_fixed(const uint8_t*raw, size_t n, uint8_t*out, size_t cap,
     int32_t *last, size_t hash_count, size_t *used)
 {
@@ -839,6 +885,7 @@ static inline int cats_native_png__deflate_fixed(const uint8_t*raw, size_t n, ui
   *used = w.n;
   return 1;
 }
+
 /* Filter each scanline independently. The caller-owned filtered buffer has
  * exactly cats_native_png_deflate_scratch_bound() bytes; hash has >=32768 int32_t slots.
  * Output capacity cats_native_png_deflate_bound() is always sufficient for supported images.
@@ -934,6 +981,7 @@ static inline size_t cats_native_png_indexed_scratch_bound(uint32_t w, uint32_t 
   if (!cats_native_png__mul(row, 2u, &tworow) || !cats_native_png__add(raw, tworow, &result))return 0;
   return result;
 }
+
 /* Conservatively accommodates fixed Huffman worst-case and all PNG chunks. */
 static inline size_t cats_native_png_indexed_bound(uint32_t w, uint32_t h,
     unsigned bit_depth, unsigned interlace)
@@ -952,6 +1000,7 @@ static inline size_t cats_native_png_indexed_bound(uint32_t w, uint32_t h,
       estimate > UINT32_MAX)return 0;
   return estimate;
 }
+
 /* Automatic choice of smallest depth sufficient for palette size. */
 static inline unsigned cats_native_png_indexed_depth(unsigned colors)
 {
@@ -959,6 +1008,7 @@ static inline unsigned cats_native_png_indexed_depth(unsigned colors)
   return colors <= 2u ? 1u : colors <= 4u ? 2u :
          colors <= 16u ? 4u : colors <= 256u ? 8u : 0u;
 }
+
 /* `palette` holds 3*colors bytes; `alpha` holds `alpha_count` bytes or NULL.
  * When `bit_depth` is zero, selects 1/2/4/8 from colors automatically.
  * `scratch_cap >= cats_native_png_indexed_scratch_bound()`,
@@ -1107,6 +1157,7 @@ static inline size_t cats_native_png__direct_scratch(uint32_t w, uint32_t h,
       !cats_native_png__mul(bytes, 2u, &extra) || !cats_native_png__add(raw, extra, &total))return 0;
   return total;
 }
+
 static inline size_t cats_native_png__direct_bound(uint32_t w, uint32_t h,
     unsigned channels, unsigned depth, unsigned interlace)
 {
@@ -1122,6 +1173,7 @@ static inline size_t cats_native_png__direct_bound(uint32_t w, uint32_t h,
   if (!cats_native_png__layout(&q, &raw) || !cats_native_png__add(raw, raw / 4u+2048u+64u, &bytes) || bytes > UINT32_MAX)return 0;
   return bytes;
 }
+
 static inline int cats_native_png__encode_direct(const uint8_t *samples, size_t stride,
     uint32_t w, uint32_t h, unsigned channels, unsigned depth, unsigned interlace,
     uint8_t *out, size_t cap, size_t *written,
@@ -1224,16 +1276,17 @@ static inline int cats_native_png__encode_direct(const uint8_t *samples, size_t 
   return CATS_NATIVE_PNG_OK;
 }
 
-
 /* Original native-16 entry points retain their bitstream and scratch layout. */
 static inline size_t cats_native_png_16_scratch_bound(uint32_t w, uint32_t h, unsigned channels, unsigned interlace)
 {
   return cats_native_png__direct_scratch(w, h, channels, 16u, interlace);
 }
+
 static inline size_t cats_native_png_16_bound(uint32_t w, uint32_t h, unsigned channels, unsigned interlace)
 {
   return cats_native_png__direct_bound(w, h, channels, 16u, interlace);
 }
+
 static inline int cats_native_png_encode_16(const uint8_t *samples, size_t stride, uint32_t w, uint32_t h, unsigned channels, unsigned interlace, uint8_t *out, size_t cap, size_t *written, uint8_t *scratch, size_t scratch_cap, int32_t *hash, size_t hash_count)
 {
   return cats_native_png__encode_direct(samples, stride, w, h, channels, 16u, interlace, out, cap, written, scratch, scratch_cap, hash, hash_count);
@@ -1315,6 +1368,7 @@ static inline size_t cats_native_png_apng_bound(uint32_t w, uint32_t h, uint32_t
       !cats_native_png__add(total, 57u, &total))return 0;
   return total;
 }
+
 static inline int cats_native_png__apng_chunk(uint8_t*out, size_t cap, size_t *at,
     const char type[4], const uint8_t *src, size_t n,
     int prefix, uint32_t sequence)
@@ -1330,6 +1384,7 @@ static inline int cats_native_png__apng_chunk(uint8_t*out, size_t cap, size_t *a
   *at += need;
   return 1;
 }
+
 static inline int cats_native_png_apng_encode_rgba(const uint8_t *frames_data,
     size_t frame_pitch, size_t stride, uint32_t w, uint32_t h,
     uint32_t count, uint16_t delay_num, uint16_t delay_den, uint32_t loops,
@@ -1475,7 +1530,6 @@ static inline int cats_native_png_apng_decode_full_rgba(const uint8_t *png, size
   cats_native_png__put32(tmp + 53u+total, cats_native_png__crc(tmp + 49u+total, 4u));
   return cats_native_png_decode_rgba(tmp, needed, rgba, rgba_cap, work, work_cap, NULL);
 }
-
 
 /* v212: APNG composited RGBA8 decoder. Reconstructs a normal PNG for each
  * animation subframe using the PNG core above, then applies APNG blend and
@@ -1658,7 +1712,10 @@ static inline int cats_native_png_apng_decode_composited_rgba(const uint8_t *png
   }
   return CATS_NATIVE_PNG_BAD;
 }
+#endif /* CATS_NATIVE_PNG_H_P7 */
 
+#ifndef CATS_NATIVE_PNG_H_P8
+#define CATS_NATIVE_PNG_H_P8
 
 /* Public zero-dependency PNG codec (RGB8/RGBA8 -> PNG, PNG -> RGBA8).
  * Decode: inspect first for caller-owned RGBA/work buffer sizes. */
@@ -1667,11 +1724,20 @@ static inline int cats_png_decode(const uint8_t *src, size_t bytes, uint8_t *rgb
 {
   return cats_native_png_decode_rgba(src, bytes, rgba, rgba_capacity, scratch, scratch_capacity, info);
 }
+#endif /* CATS_NATIVE_PNG_H_P8 */
+
+#ifndef CATS_NATIVE_PNG_H_P9
+#define CATS_NATIVE_PNG_H_P9
+
 static inline int cats_png_encode(const uint8_t *pixels, size_t stride, uint32_t width, uint32_t height,
                                   unsigned channels, uint8_t *dst, size_t capacity, size_t *written)
 {
   return cats_native_png_encode(pixels, stride, width, height, channels, dst, capacity, written);
 }
+#endif /* CATS_NATIVE_PNG_H_P9 */
+
+#ifndef CATS_NATIVE_PNG_H_P10
+#define CATS_NATIVE_PNG_H_P10
 
 /* Animated PNG is part of PNG, not a separate codec public header.
  * Caller owns scratch; no libpng/zlib or heap allocation inside the codec.
@@ -1680,6 +1746,7 @@ static inline size_t cats_png_apng_encode_bound(uint32_t width, uint32_t height,
 {
   return cats_native_png_apng_bound(width, height, frames);
 }
+
 static inline int cats_png_apng_encode(const uint8_t *rgba_frames,
                                        size_t frame_pitch, size_t stride, uint32_t width, uint32_t height, uint32_t count,
                                        uint16_t delay_num, uint16_t delay_den, uint32_t loops,
@@ -1691,6 +1758,7 @@ static inline int cats_png_apng_encode(const uint8_t *rgba_frames,
                                           delay_num, delay_den, loops, out, out_capacity, written, frame_png, frame_png_capacity,
                                           filtered, filtered_capacity, hash, hash_count);
 }
+
 /* Return composited frame_index in RGBA8; caller-supplied scratch buffers.
  * All sizes in bytes; *frame_count is the animation frame count. */
 static inline int cats_png_apng_decode(const uint8_t *src, size_t bytes,
@@ -1702,7 +1770,6 @@ static inline int cats_png_apng_decode(const uint8_t *src, size_t bytes,
   return cats_native_png_apng_decode_composited_rgba(src, bytes, frame_index,
          rgba, capacity, sub, sub_cap, prev, prev_cap, png_tmp, tmp_cap, work, work_cap, frame_count);
 }
-
 
 /* v669: native high-depth APNG. Each source frame is PNG-native (big-endian)
  * 16-bit grayscale, gray-alpha, RGB or RGBA; unlike the older APNG API this
@@ -1716,6 +1783,7 @@ typedef struct cats_png_apng16_frame {
   uint32_t w, h, x, y;
   unsigned dispose, blend, has_data;
 } cats_png_apng16_frame;
+
 static inline size_t cats_png_apng16_bound(uint32_t w, uint32_t h,
     unsigned channels, unsigned count, unsigned interlace)
 {
@@ -1725,6 +1793,7 @@ static inline size_t cats_png_apng16_bound(uint32_t w, uint32_t h,
   if ((size_t)count > (SIZE_MAX - 96u) / a)return 0;
   return 96u+(size_t)count * a;
 }
+
 static inline int cats_png_apng16_encode(const uint8_t *frames,
     size_t frame_pitch, size_t stride, uint32_t w, uint32_t h,
     unsigned channels, unsigned count, unsigned interlace,
@@ -1791,15 +1860,18 @@ static inline int cats_png_apng16_encode(const uint8_t *frames,
   *written = at;
   return CATS_NATIVE_PNG_OK;
 }
+
 static inline unsigned cats_png_apng16__u16(const uint8_t *p)
 {
   return (unsigned)(((unsigned)p[0] << 8) | p[1]);
 }
+
 static inline void cats_png_apng16__put16(uint8_t *p, unsigned v)
 {
   p[0] = (uint8_t)(v >> 8);
   p[1] = (uint8_t)v;
 }
+
 static inline int cats_png_apng16__finish(const cats_png_apng16_frame *f,
     uint32_t canvas_w, uint32_t canvas_h, unsigned channels,
     uint8_t *canvas, uint8_t *sub, uint8_t *previous,
@@ -1854,6 +1926,7 @@ static inline int cats_png_apng16__finish(const cats_png_apng16_frame *f,
     }
   return CATS_NATIVE_PNG_OK;
 }
+
 static inline void cats_png_apng16__dispose(const cats_png_apng16_frame *f,
     uint32_t w, unsigned channels, uint8_t *canvas, const uint8_t *previous,
     size_t all_bytes)
@@ -1867,6 +1940,7 @@ static inline void cats_png_apng16__dispose(const cats_png_apng16_frame *f,
       memset(canvas + ((size_t)(f->y + y) * w + f->x) * channels * 2u, 0,
              (size_t)f->w * channels * 2u);
 }
+
 /* `canvas`, `sub` and `previous` must each hold width*height*channels*2
  * bytes. `tmp` must hold 57 + all compressed bytes of the largest frame;
  * `work` must hold cats_native_png_inspect()'s work_required for that frame.
@@ -1980,11 +2054,15 @@ static inline int cats_png_apng16_decode(const uint8_t *png, size_t bytes,
   }
   return CATS_NATIVE_PNG_BAD;
 }
+#endif /* CATS_NATIVE_PNG_H_P10 */
 
 /* v1752: standard APNG rectangles, global indexed palettes, native 8/16-bit
  * direct color and size-measured SOURCE/NONE deltas. Allocating convenience
  * API; older caller-scratch PNG/APNG entry points remain unchanged. */
 #include <stdlib.h>
+
+#ifndef CATS_NATIVE_PNG_H_P11
+#define CATS_NATIVE_PNG_H_P11
 #define CATS_APNG_MAX_BYTES_V1752 ((size_t)128u*1024u*1024u)
 typedef struct cats_apng_config_v1752 {
   uint32_t width, height, plays;
@@ -1992,6 +2070,7 @@ typedef struct cats_apng_config_v1752 {
   const uint8_t *palette,*alpha;
   unsigned colors, alpha_count;
 } cats_apng_config_v1752;
+
 typedef struct cats_apng_frame_v1752 {
   uint32_t x, y, width, height;
   uint16_t delay_num, delay_den;
@@ -1999,18 +2078,23 @@ typedef struct cats_apng_frame_v1752 {
   const uint8_t *pixels;
   size_t stride, bytes;
 } cats_apng_frame_v1752;
+
 typedef struct cats_apng_stats_v1752 {
   size_t frames, cropped_frames, rectangle_pixels;
 } cats_apng_stats_v1752;
+
 typedef struct cats_apng_info_v1752 {
   uint32_t width, height, frames, plays;
   unsigned color, depth, interlace, rgba_depth, poster;
 } cats_apng_info_v1752;
+
 typedef int (*cats_apng_callback_v1752)(void*, uint32_t, const cats_apng_frame_v1752*, const uint8_t*, size_t);
+
 typedef struct cats_apng__buf_v1752 {
   uint8_t *p;
   size_t n, cap, limit;
 } cats_apng__buf_v1752;
+
 static inline int cats_apng__reserve_v1752(cats_apng__buf_v1752 *b, size_t add)
 {
   size_t need, cap;
@@ -2032,6 +2116,7 @@ static inline int cats_apng__reserve_v1752(cats_apng__buf_v1752 *b, size_t add)
   b->cap = cap;
   return 1;
 }
+
 static inline int cats_apng__append_v1752(cats_apng__buf_v1752 *b, const uint8_t *p, size_t n)
 {
   if (!cats_apng__reserve_v1752(b, n))return 0;
@@ -2039,12 +2124,14 @@ static inline int cats_apng__append_v1752(cats_apng__buf_v1752 *b, const uint8_t
   b->n += n;
   return 1;
 }
+
 static inline int cats_apng__chunk_v1752(cats_apng__buf_v1752*b, const char*t, const uint8_t*p, size_t n, int prefix, uint32_t seq)
 {
   size_t a;
   if (!cats_native_png__add(n, prefix ? 16u : 12u, &a) || !cats_apng__reserve_v1752(b, a))return 0;
   return cats_native_png__apng_chunk(b->p, b->cap, &b->n, t, p, n, prefix, seq);
 }
+
 static inline unsigned cats_apng__step_v1752(const cats_apng_config_v1752 *c)
 {
   unsigned ch;
@@ -2058,6 +2145,7 @@ static inline unsigned cats_apng__step_v1752(const cats_apng_config_v1752 *c)
   if (!ch || (c->depth != 8u && c->depth != 16u) || c->colors || c->alpha_count)return 0;
   return ch * (c->depth / 8u);
 }
+
 static inline int cats_apng__rect_v1752(const cats_apng_config_v1752 *c, const cats_apng_frame_v1752 *f, unsigned step)
 {
   size_t row, need;
@@ -2066,6 +2154,7 @@ static inline int cats_apng__rect_v1752(const cats_apng_config_v1752 *c, const c
          cats_native_png__mul(f->width, step, &row) && f->stride >= row &&
          cats_native_png__mul(f->height - 1u, f->stride, &need) && cats_native_png__add(need, row, &need) && need <= f->bytes;
 }
+
 /* Preserve old fixed-Huffman core, but use stored DEFLATE when shorter in
  * the new path, including indexed and high-depth images. Filtered scratch
  * already contains the complete PNG pass stream. */
@@ -2116,6 +2205,7 @@ static inline int cats_apng__frame_png_v1752(const cats_apng_config_v1752*c, con
   *used = at + 12u;
   return 0;
 }
+
 static inline int cats_apng__idat_v1752(const uint8_t*p, size_t n, const uint8_t**z, size_t*zn)
 {
   size_t pos = 33u;
@@ -2131,6 +2221,7 @@ static inline int cats_apng__idat_v1752(const uint8_t*p, size_t n, const uint8_t
   }
   return 0;
 }
+
 /* adaptive=1 requires full SOURCE/NONE frames; losslessly compares the full
  * frame with the changed bounding rectangle (including an identical 1x1).
  * Explicit mode accepts any legal rectangle, blend, disposal and delays.
@@ -2242,6 +2333,7 @@ done: free(b.p);
   free(hash);
   return rc;
 }
+
 /* Packed full frame input with exact RGBA color preservation. If requested,
  * compare an exact global indexed palette (<=256 distinct RGBA tuples) with
  * the direct RGBA8 stream. No quantization. Palette order is first use. */
@@ -2382,6 +2474,7 @@ static inline int cats_apng__rgba_v1752(cats_native_png_info q, const uint8_t*z,
   }
   return offset == raw ? 0 : CATS_NATIVE_PNG_BAD;
 }
+
 static inline void cats_apng__composite_v1752(uint8_t*dst, const uint8_t*src, unsigned step, unsigned blend)
 {
   unsigned b = step / 4u, a, da, max = b == 2u ? 65535u : 255u, c;
@@ -2408,6 +2501,7 @@ static inline void cats_apng__composite_v1752(uint8_t*dst, const uint8_t*src, un
   if (b == 2u)cats_png_apng16__put16(dst + 6u, a);
   else dst[3] = (uint8_t)a;
 }
+
 static inline int cats_apng__finish_v1752(const cats_native_png_info*ih, const cats_apng_frame_v1752*f, const cats_apng__buf_v1752*z, uint8_t*filtered, size_t fc, uint8_t*sub, uint8_t*canvas, uint8_t*previous, size_t canvas_bytes, const uint8_t*pal, unsigned pn, const uint8_t*alpha, size_t an, uint32_t index, cats_apng_callback_v1752 cb, void*user, int poster)
 {
   cats_native_png_info q = *ih;
@@ -2428,6 +2522,7 @@ static inline int cats_apng__finish_v1752(const cats_native_png_info*ih, const c
   else if (f->dispose == 1u)for (y = 0; y < f->height; y++)memset(canvas + ((size_t)(f->y + y) * ih->width + f->x) * step, 0, (size_t)f->width * step);
   return 0;
 }
+
 /* All-frame decoder with strict CRC/sequence/count validation. Callback canvas
  * is ephemeral; earlier callbacks may occur before a later error. Poster PNG
  * is validated but not returned. Native 16-bit data remains RGBA16 BE. */
@@ -2531,12 +2626,11 @@ done: free(z.p);
   free(filtered);
   return rc;
 }
+#endif /* CATS_NATIVE_PNG_H_P11 */
 
 #ifdef __cplusplus
 }
 #endif
-#endif
-
 
 #endif /* CATS_PNG_SINGLE_DISTRIBUTION_V961 */
 
@@ -2714,6 +2808,80 @@ static inline int cats__audio_from_s16(cats_audio *a, const int16_t *p, size_t f
   return CATS_OK;
 }
 #endif /* CATS_COMMON_API_V1 */
+#ifndef CATS_COMMON_VIDEO_API_V1
+#define CATS_COMMON_VIDEO_API_V1
+/* frames of RGBA8, back to back: rgba = frames * width * height * 4 bytes (malloc) */
+typedef struct {
+  uint32_t width, height;
+  uint32_t fps_num, fps_den;
+  size_t frames;
+  uint8_t *rgba;
+} cats_video;
+static inline void cats_video_free(cats_video *v)
+{
+  if (v) {
+    free(v->rgba);
+    memset(v, 0, sizeof *v);
+  }
+}
+/* RGBA8 -> planar I420 (BT.601, limited range); chroma planes are rounded up for odd sizes */
+static inline void cats__rgba_to_i420(const uint8_t *rgba, uint32_t w, uint32_t h, uint8_t *yuv)
+{
+  uint32_t x, y, cw = (w + 1) / 2, ch = (h + 1) / 2;
+  uint8_t *py = yuv, *pu = yuv + (size_t)w * h, *pv = pu + (size_t)cw * ch;
+  for (y = 0; y < h; y++) {
+    for (x = 0; x < w; x++) {
+      const uint8_t *p = rgba + ((size_t)y * w + x) * 4;
+      py[(size_t)y * w + x] = (uint8_t)(16 + ((66 * p[0] + 129 * p[1] + 25 * p[2] + 128) >> 8));
+    }
+  }
+  for (y = 0; y < ch; y++) {
+    for (x = 0; x < cw; x++) {
+      int r = 0, g = 0, b = 0, n = 0, dy, dx;
+      for (dy = 0; dy < 2; dy++) {
+        for (dx = 0; dx < 2; dx++) {
+          uint32_t sx = x * 2 + dx, sy = y * 2 + dy;
+          if (sx < w && sy < h) {
+            const uint8_t *p = rgba + ((size_t)sy * w + sx) * 4;
+            r += p[0];
+            g += p[1];
+            b += p[2];
+            n++;
+          }
+        }
+      }
+      r /= n;
+      g /= n;
+      b /= n;
+      pu[(size_t)y * cw + x] = (uint8_t)(128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8));
+      pv[(size_t)y * cw + x] = (uint8_t)(128 + ((112 * r - 94 * g - 18 * b + 128) >> 8));
+    }
+  }
+}
+/* planar Y,U,V (8-bit, chroma subsampled by hs x vs) -> RGBA8, BT.601 limited range */
+static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t h, unsigned hs, unsigned vs, uint8_t *rgba)
+{
+  uint32_t x, y, cw = (w + hs - 1) / hs, ch = (h + vs - 1) / vs;
+  const uint8_t *py = yuv, *pu = yuv + (size_t)w * h, *pv = pu + (size_t)cw * ch;
+  for (y = 0; y < h; y++) {
+    for (x = 0; x < w; x++) {
+      size_t c = (size_t)(y / vs) * cw + x / hs;
+      int Y = py[(size_t)y * w + x] - 16, U = pu[c] - 128, V = pv[c] - 128, r, g, b;
+      uint8_t *o = rgba + ((size_t)y * w + x) * 4;
+      if (Y < 0) {
+        Y = 0;
+      }
+      r = (298 * Y + 409 * V + 128) >> 8;
+      g = (298 * Y - 100 * U - 208 * V + 128) >> 8;
+      b = (298 * Y + 516 * U + 128) >> 8;
+      o[0] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+      o[1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+      o[2] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+      o[3] = 255;
+    }
+  }
+}
+#endif
 #ifndef CATS_PNG_API_V1
 #define CATS_PNG_API_V1
 
@@ -2787,6 +2955,116 @@ static inline int cats_png_image_encode(const cats_image *in, const cats_options
   *out = dst;
   *out_n = wr;
   return CATS_OK;
+}
+
+typedef struct {
+  cats_video *v;
+  size_t cap;
+  double seconds;
+  unsigned step;
+  int nomem;
+} cats_apng__frames;
+
+static inline int cats_apng__on_frame(void *user, uint32_t index, const cats_apng_frame_v1752 *f, const uint8_t *px, size_t n)
+{
+  cats_apng__frames *s = (cats_apng__frames *)user;
+  size_t pixels = (size_t)s->v->width * s->v->height, i;
+  uint8_t *d;
+  (void)index;
+  if (!pixels || (n != pixels * 4 && n != pixels * 8)) {
+    return -1;
+  }
+  if (s->v->frames == s->cap) {
+    size_t cap = s->cap ? s->cap * 2 : 8;
+    d = cap <= SIZE_MAX / 4 / pixels ? (uint8_t *)realloc(s->v->rgba, cap * pixels * 4) : NULL;
+    if (!d) {
+      s->nomem = 1;
+      return -1;
+    }
+    s->v->rgba = d;
+    s->cap = cap;
+  }
+  d = s->v->rgba + s->v->frames++ * pixels * 4;
+  if (n == pixels * 4) {
+    memcpy(d, px, n);
+  } else {
+    for (i = 0; i < pixels * 4; i++) {
+      d[i] = px[i * 2]; /* 16-bit big-endian */
+    }
+  }
+  s->seconds += f->delay_num ? (double)f->delay_num / (f->delay_den ? f->delay_den : 100) : 0.01;
+  return 0;
+}
+
+/* APNG -> composited 8-bit frames at the average frame rate. */
+static inline int cats_apng_video_decode(const uint8_t *src, size_t n, cats_video *out)
+{
+  cats_apng__frames s;
+  cats_apng_info_v1752 info;
+  size_t at;
+  if (!src || !out) {
+    return CATS_ERR_ARG;
+  }
+  memset(out, 0, sizeof *out);
+  if (n < 33 || memcmp(src, "\x89PNG\r\n\x1a\n", 8)) {
+    return CATS_ERR_FORMAT;
+  }
+  for (at = 8;;) { /* no acTL chunk before the image data: a still PNG */
+    size_t len;
+    if (n - at < 12 || !memcmp(src + at + 4, "IDAT", 4)) {
+      return CATS_ERR_FORMAT;
+    }
+    if (!memcmp(src + at + 4, "acTL", 4)) {
+      break;
+    }
+    len = (size_t)src[at] << 24 | (size_t)src[at + 1] << 16 | (size_t)src[at + 2] << 8 | src[at + 3];
+    if (len > n - at - 12) {
+      return CATS_ERR_FORMAT;
+    }
+    at += len + 12;
+  }
+  memset(&s, 0, sizeof s);
+  s.v = out;
+  out->width = (uint32_t)src[16] << 24 | (uint32_t)src[17] << 16 | (uint32_t)src[18] << 8 | src[19];
+  out->height = (uint32_t)src[20] << 24 | (uint32_t)src[21] << 16 | (uint32_t)src[22] << 8 | src[23];
+  if (cats_apng_decode_v1752(src, n, 0, cats_apng__on_frame, &s, &info) || !out->frames) {
+    free(out->rgba);
+    memset(out, 0, sizeof *out);
+    return s.nomem ? CATS_ERR_NOMEM : CATS_ERR_DECODE;
+  }
+  out->fps_num = (uint32_t)(1000 * out->frames / s.seconds + 0.5);
+  out->fps_den = 1000;
+  if (!out->fps_num) {
+    out->fps_num = 1;
+  }
+  return CATS_OK;
+}
+
+/* Looping lossless RGBA APNG; unchanged borders are cropped. */
+static inline int cats_apng_video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  cats_apng_config_v1752 c;
+  cats_apng_stats_v1752 st;
+  uint32_t num, den;
+  int rc;
+  (void)opt;
+  if (!in || !in->rgba || !out || !out_n || !in->width || !in->height || !in->frames) {
+    return CATS_ERR_ARG;
+  }
+  memset(&c, 0, sizeof c);
+  c.width = in->width;
+  c.height = in->height;
+  c.color = 6;
+  c.depth = 8;
+  num = in->fps_num ? in->fps_num : 30;
+  den = in->fps_num && in->fps_den ? in->fps_den : 1;
+  while (num > 65535 || den > 65535) {
+    num = (num + 1) / 2;
+    den = (den + 1) / 2;
+  }
+  rc = cats_apng_encode_packed_v1752(&c, in->rgba, (size_t)in->width * in->height * 4 * in->frames, in->frames, NULL,
+                                     (uint16_t)den, (uint16_t)num, 1, 0, 0, out, out_n, &st);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
 }
 #endif /* CATS_PNG_API_V1 */
 

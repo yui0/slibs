@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "cats_mdct.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -350,52 +351,7 @@ static inline unsigned cats_vorbis__scalar_entry(int v)
 {
   return v > 0 ? (unsigned)(2 * v - 1) : (unsigned)(-2 * v);
 }
-static int cats_vorbis__train_book(const uint64_t hist[511], cats_vorbis__encbook *b)
-{
-  uint64_t weight[1021];
-  int parent[1021];
-  unsigned i, j;
-  uint8_t available[33] = {0};
-  uint32_t prefix[33] = {0};
-  for (i = 0; i < 511; i++)weight[i] = hist[i] + 1;
-  for (i = 0; i < 1021; i++)parent[i] = -1;
-  for (i = 511; i < 1021; i++) {
-    int a = -1, c = -1;
-    for (j = 0; j < i; j++)if (parent[j] < 0) {
-        if (a < 0 || weight[j] < weight[a]) {
-          c = a;
-          a = (int)j;
-        } else if (c < 0 || weight[j] < weight[c])c = (int)j;
-      }
-    if (a < 0 || c < 0 || weight[a] > UINT64_MAX - weight[c])return -1;
-    weight[i] = weight[a] + weight[c];
-    parent[a] = parent[c] = (int)i;
-  }
-  available[0] = 1;
-  for (i = 0; i < 511; i++) {
-    unsigned n = 0, k = i, depth;
-    uint32_t code;
-    while (parent[k] >= 0) {
-      n++;
-      k = (unsigned)parent[k];
-    }
-    if (!n || n > 32)return -1;
-    b->length[i] = (uint8_t)n;
-    depth = n;
-    while (depth && !available[depth])depth--;
-    if (!available[depth])return -1;
-    code = prefix[depth];
-    available[depth] = 0;
-    while (depth < n) {
-      code <<= 1;
-      depth++;
-      prefix[depth] = code | 1u;
-      available[depth] = 1;
-    }
-    b->code[i] = cats_vorbis__reverse(code, n);
-  }
-  return 0;
-}
+
 static inline void cats_vorbis__scalar_ex(cats_vorbis__writer *w, int v, const cats_vorbis__encbook *b, uint64_t *hist)
 {
   unsigned e;
@@ -438,10 +394,6 @@ static inline void cats_vorbis__book_ex(cats_vorbis__writer *w, unsigned book, c
   }
 }
 
-static inline void cats_vorbis__book(cats_vorbis__writer *w, unsigned book)
-{
-  cats_vorbis__book_ex(w, book, NULL);
-}
 
 static inline void cats_vorbis__setup_ex(cats_vorbis__writer *w, unsigned block_log, unsigned coupled, const cats_vorbis__encbook *trained)
 {
@@ -500,85 +452,10 @@ static inline void cats_vorbis__setup_ex(cats_vorbis__writer *w, unsigned block_
   cats_vorbis__bits(w, 1, 1);
 }
 
-static inline void cats_vorbis__setup(cats_vorbis__writer *w, unsigned block_log)
-{
-  cats_vorbis__setup_ex(w, block_log, 0, NULL);
-}
 
-/* v1418: two independent block-size configurations (floors/residues),
- * and optional coupled mappings for each size. */
-static inline void cats_vorbis__setup_floor(cats_vorbis__writer *w, unsigned block_log)
-{
-  static const unsigned fraction[15] = {8, 4, 12, 2, 6, 10, 14, 1, 3, 5, 7, 9, 11, 13, 15};
-  unsigned i, half = 1u << (block_log - 1);
-  cats_vorbis__bits(w, 1, 16); /* floor type1 */
-  cats_vorbis__bits(w, 5, 5); /* five partitions, three points each */
-  for (i = 0; i < 5; i++) cats_vorbis__bits(w, 0, 4); /* same class */
-  cats_vorbis__bits(w, 2, 3); /* class dimensions3 */
-  cats_vorbis__bits(w, 0, 2); /* no masterbook or subclasses */
-  cats_vorbis__bits(w, 3, 8); /* subclass book2 (wire value plus1) */
-  cats_vorbis__bits(w, 0, 2); /* multiplier1 */
-  cats_vorbis__bits(w, block_log - 1, 4);
-  for (i = 0; i < 15; i++) cats_vorbis__bits(w, half * fraction[i] / 16, block_log - 1);
-}
-static inline void cats_vorbis__setup_residue(cats_vorbis__writer *w, unsigned half)
-{
-  cats_vorbis__bits(w, 1, 16); /* residue type1 */
-  cats_vorbis__bits(w, 0, 24);
-  cats_vorbis__bits(w, half, 24);
-  cats_vorbis__bits(w, 31, 24); /* partition_size32 */
-  cats_vorbis__bits(w, 1, 6); /* two classifications */
-  cats_vorbis__bits(w, 0, 8); /* classbook0 */
-  cats_vorbis__bits(w, 0, 3);
-  cats_vorbis__bits(w, 0, 1); /* class0 no passes */
-  cats_vorbis__bits(w, 1, 3);
-  cats_vorbis__bits(w, 0, 1); /* class1 pass0 only */
-  cats_vorbis__bits(w, 1, 8); /* residue scalar book1 */
-}
-static inline void cats_vorbis__setup_windows(cats_vorbis__writer *w, unsigned short_log, unsigned long_log, unsigned coupled, const cats_vorbis__encbook *trained)
-{
-  unsigned i, step = coupled + 1, count = 2 * step;
-  cats_vorbis__reset(w);
-  cats_vorbis__magic(w, 5);
-  cats_vorbis__bits(w, 2, 8);
-  for (i = 0; i < 3; i++)cats_vorbis__book_ex(w, i, trained);
-  cats_vorbis__bits(w, 0, 6);
-  cats_vorbis__bits(w, 0, 16);
-  cats_vorbis__bits(w, 1, 6);
-  cats_vorbis__setup_floor(w, short_log);
-  cats_vorbis__setup_floor(w, long_log);
-  cats_vorbis__bits(w, 1, 6);
-  cats_vorbis__setup_residue(w, 1u << (short_log - 1));
-  cats_vorbis__setup_residue(w, 1u << (long_log - 1));
-  cats_vorbis__bits(w, count - 1, 6);
-  for (i = 0; i < count; i++) {
-    unsigned c = i % step, block = i / step;
-    cats_vorbis__bits(w, 0, 16);
-    cats_vorbis__bits(w, 0, 1);
-    cats_vorbis__bits(w, c, 1);
-    if (c) {
-      cats_vorbis__bits(w, 0, 8);
-      cats_vorbis__bits(w, 0, 1);
-      cats_vorbis__bits(w, 1, 1);
-    }
-    cats_vorbis__bits(w, 0, 2);
-    cats_vorbis__bits(w, 0, 8);
-    cats_vorbis__bits(w, block, 8);
-    cats_vorbis__bits(w, block, 8);
-  }
-  cats_vorbis__bits(w, count - 1, 6);
-  for (i = 0; i < count; i++) {
-    cats_vorbis__bits(w, i / step, 1);
-    cats_vorbis__bits(w, 0, 16);
-    cats_vorbis__bits(w, 0, 16);
-    cats_vorbis__bits(w, i, 8);
-  }
-  cats_vorbis__bits(w, 1, 1);
-}
-
-/* Original radix-2 FFT implementation of the Vorbis forward MDCT.
+/* Vorbis forward MDCT.
  * n is a power of two in 64..8192. Input is normalized PCM, normally [-1,1].
- * table holds 3*n doubles; work holds 2*n doubles; output holds n/2 doubles.
+ * table (the window) and work hold n doubles; output holds n/2 doubles.
  * Initialize the immutable table once and reuse it for all channels/packets.
  * This computes 4/n times the cosine transform. The Vorbis sine-squared
  * window is included; no extra caller window or amplitude scaling is used.
@@ -587,61 +464,20 @@ static inline void cats_vorbis__mdct_init(double *table, unsigned n)
 {
   const double pi = 3.14159265358979323846264338327950288;
   unsigned i;
-  for (i = 0; i < n; i++) {
-    double s = sin(pi * ((double)i + 0.5) / n);
-    double window = sin(0.5 * pi * s * s), angle = pi * i / n;
-    table[i] = window * cos(angle);
-    table[n + i] = -window * sin(angle);
-  }
   for (i = 0; i < n / 2; i++) {
-    double angle = -2 * pi * ((double)n / 4 + 0.5) * ((double)i + 0.5) / n;
-    table[2 * n + i] = (4.0 / n) * cos(angle);
-    table[2 * n + n / 2 + i] = (4.0 / n) * sin(angle);
+    double s = sin(pi * ((double)i + 0.5) / n);
+    table[i] = table[n - 1 - i] = sin(0.5 * pi * s * s);
   }
 }
 
 static inline void cats_vorbis__mdct(const double *input, const double *table,
                                      unsigned n, double *output, double *work)
 {
-  const double pi = 3.14159265358979323846264338327950288;
-  unsigned i, j, length;
-  for (i = 0; i < n; i++) {
-    work[2 * i] = input[i] * table[i];
-    work[2 * i + 1] = input[i] * table[n + i];
-  }
-  for (i = 1, j = 0; i < n; i++) {
-    unsigned bit = n >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
-    if (i < j) {
-      double r = work[2 * i], im = work[2 * i + 1];
-      work[2 * i] = work[2 * j];
-      work[2 * i + 1] = work[2 * j + 1];
-      work[2 * j] = r;
-      work[2 * j + 1] = im;
-    }
-  }
-  for (length = 2; length <= n; length <<= 1) {
-    unsigned half = length >> 1, base;
-    double angle = -2 * pi / length, wr = cos(angle), wi = sin(angle);
-    for (base = 0; base < n; base += length) {
-      double zr = 1, zi = 0;
-      for (j = 0; j < half; j++) {
-        unsigned a = 2 * (base + j), b = 2 * (base + j + half);
-        double br = work[b] * zr - work[b + 1] * zi;
-        double bi = work[b] * zi + work[b + 1] * zr;
-        double ar = work[a], ai = work[a + 1], next = zr * wr - zi * wi;
-        work[a] = ar + br;
-        work[a + 1] = ai + bi;
-        work[b] = ar - br;
-        work[b + 1] = ai - bi;
-        zi = zr * wi + zi * wr;
-        zr = next;
-      }
-    }
-  }
-  for (i = 0; i < n / 2; i++)
-    output[i] = work[2 * i] * table[2 * n + i] - work[2 * i + 1] * table[2 * n + n / 2 + i];
+  double folded[4096];
+  unsigned i;
+  for (i = 0; i < n; i++) work[i] = input[i] * table[i];
+  cats_mdct_forward(work, n / 2, output, folded);
+  for (i = 0; i < n / 2; i++) output[i] *= 4.0 / n;
 }
 
 /* Normative numeric floor1 inverse-dB table, Vorbis I section 10.1.
@@ -930,13 +766,13 @@ static int cats_vorbis__encode(const float *f32, const int16_t *s16,
   block_log = cats_vorbis__ilog(n) -1;
   packets = frames / half + (frames % half != 0) +1; /* first packet primes overlap */
   serial = cfg->serial ? cfg->serial : UINT32_C(0x43415453);
-  storage = (double*)malloc((size_t)n * 7 * sizeof(*storage));
+  storage = (double*)malloc((size_t)n * 4 * sizeof(*storage));
   quantized = (int16_t*)malloc((size_t)channels * half * sizeof(*quantized));
   if (!storage || !quantized) goto done;
   table = storage;
-  signal = table + 3 * n;
+  signal = table + n;
   work = signal + n;
-  spectrum = work + 2 * n;
+  spectrum = work + n;
   curve = spectrum + half;
   target = 4.0 * pow(2.0, 0.5 * cfg->quality);
   cats_vorbis__mdct_init(table, n);
@@ -1037,797 +873,6 @@ static inline int cats_vorbis_encode_s16_ogg(const int16_t *pcm, size_t scalar_s
   return cats_vorbis__encode(NULL, pcm, scalar_samples, cfg, out, bytes, stats, 0, NULL, NULL, NULL);
 }
 
-/* New opt-in stereo encoder. Per-packet exact residue bit-cost selection,
- * followed by complete-file comparison (including mode/setup overhead).
- * For non-stereo the legacy encoder is used. Coupled packet count optional.
- * The transform is lossless with respect to the old quantized residues. */
-static int cats_vorbis__adaptive(const float *f, const int16_t *s, size_t n,
-                                 const cats_vorbis_config *cfg, uint8_t **out, size_t *bytes,
-                                 cats_vorbis_stats *stats, size_t *coupled_packets)
-{
-  uint8_t *a = NULL,*b = NULL;
-  size_t na = 0, nb = 0, cp = 0;
-  cats_vorbis_stats sa, sb;
-  int rc;
-  if (!out || !bytes) return -1;
-  rc = cats_vorbis__encode(f, s, n, cfg, &a, &na, &sa, 0, NULL, NULL, NULL);
-  if (rc) return rc;
-  if (cfg->channels == 2) {
-    rc = cats_vorbis__encode(f, s, n, cfg, &b, &nb, &sb, 1, &cp, NULL, NULL);
-    if (rc) {
-      free(a);
-      return rc;
-    }
-  }
-  if (b && nb < na) {
-    free(a);
-    a = b;
-    na = nb;
-    sa = sb;
-  } else {
-    free(b);
-    cp = 0;
-  }
-  *out = a;
-  *bytes = na;
-  if (stats) * stats = sa;
-  if (coupled_packets) * coupled_packets = cp;
-  return 0;
-}
-static inline int cats_vorbis_encode_s16_ogg_adaptive(const int16_t *pcm, size_t n,
-    const cats_vorbis_config *cfg, uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, size_t *coupled_packets)
-{
-  return cats_vorbis__adaptive(NULL, pcm, n, cfg, out, bytes, stats, coupled_packets);
-}
-static inline int cats_vorbis_encode_f32_ogg_adaptive(const float *pcm, size_t n,
-    const cats_vorbis_config *cfg, uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, size_t *coupled_packets)
-{
-  return cats_vorbis__adaptive(pcm, NULL, n, cfg, out, bytes, stats, coupled_packets);
-}
-
-/* Opt-in trained fixed-block encoder. It generates the baseline, optional
- * coupled fixed-book candidate, and trained-book versions of each using
- * measured symbol counts. The smallest complete Ogg stream wins. */
-typedef struct {
-  size_t baseline_bytes, coupled_bytes, trained_independent_bytes, trained_coupled_bytes, coupled_packets;
-  unsigned learned_book;
-} cats_vorbis_trained_stats;
-static int cats_vorbis__trained(const float *f, const int16_t *s, size_t n, const cats_vorbis_config *cfg,
-                                uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, cats_vorbis_trained_stats *trained_stats)
-{
-  uint64_t hist[2][511] = {{0}};
-  cats_vorbis__encbook book;
-  uint8_t *best = NULL,*candidate = NULL;
-  size_t bn = 0, cn = 0, cp = 0;
-  cats_vorbis_stats bs, cs;
-  cats_vorbis_trained_stats ts = {0, 0, 0, 0, 0, 0};
-  unsigned mode;
-  int rc;
-  if (!out || !bytes)return -1;
-  rc = cats_vorbis__encode(f, s, n, cfg, &best, &bn, &bs, 0, NULL, NULL, hist[0]);
-  if (rc)return rc;
-  ts.baseline_bytes = bn;
-  if (cfg->channels == 2) {
-    rc = cats_vorbis__encode(f, s, n, cfg, &candidate, &cn, &cs, 1, &cp, NULL, hist[1]);
-    if (rc)goto fail;
-    ts.coupled_bytes = cn;
-    if (cn < bn) {
-      free(best);
-      best = candidate;
-      bn = cn;
-      bs = cs;
-      ts.coupled_packets = cp;
-    } else free(candidate);
-    candidate = NULL;
-  }
-  for (mode = 0; mode <= (unsigned)(cfg->channels == 2); mode++) {
-    if (cats_vorbis__train_book(hist[mode], &book))continue;
-    cp = 0;
-    rc = cats_vorbis__encode(f, s, n, cfg, &candidate, &cn, &cs, mode, &cp, &book, NULL);
-    if (rc)goto fail;
-    if (mode)ts.trained_coupled_bytes = cn;
-    else ts.trained_independent_bytes = cn;
-    if (cn < bn) {
-      free(best);
-      best = candidate;
-      bn = cn;
-      bs = cs;
-      ts.coupled_packets = cp;
-      ts.learned_book = 1;
-    } else free(candidate);
-    candidate = NULL;
-  }
-  *out = best;
-  *bytes = bn;
-  if (stats) * stats = bs;
-  if (trained_stats) * trained_stats = ts;
-  return 0;
-fail: free(candidate);
-  free(best);
-  return rc;
-}
-static inline int cats_vorbis_encode_s16_ogg_trained(const int16_t *pcm, size_t n, const cats_vorbis_config *cfg,
-    uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, cats_vorbis_trained_stats *trained_stats)
-{
-  return cats_vorbis__trained(NULL, pcm, n, cfg, out, bytes, stats, trained_stats);
-}
-static inline int cats_vorbis_encode_f32_ogg_trained(const float *pcm, size_t n, const cats_vorbis_config *cfg,
-    uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, cats_vorbis_trained_stats *trained_stats)
-{
-  return cats_vorbis__trained(pcm, NULL, n, cfg, out, bytes, stats, trained_stats);
-}
-
-/* Opt-in transient-adaptive standard window encoder. Long block is set by
- * cfg->block_size; short_block must be a smaller power of two (64..4096).
- * The detector uses short/4-sample energy increases across channels. It is
- * a simple transient heuristic, not a complete psychoacoustic model. */
-typedef struct {
-  size_t short_packets, long_packets, coupled_packets, transients;
-} cats_vorbis_window_stats;
-static void cats_vorbis__transition_init(double *table, unsigned n, unsigned small, unsigned prev, unsigned next)
-{
-  const double pi = 3.14159265358979323846264338327950288;
-  unsigned ls = prev == n ? 0 : n / 4 - small / 4, le = prev == n ? n / 2 : n / 4 + small / 4;
-  unsigned rs = next == n ? n / 2 : 3 * n / 4 - small / 4, re = next == n ? n : 3 * n / 4 + small / 4, i;
-  cats_vorbis__mdct_init(table, n);
-  if (prev == n && next == n)return;
-  for (i = 0; i < n; i++) {
-    double w = 0, ang = pi * i / n;
-    if (i >= ls && i < re) {
-      if (i < le) {
-        double t = sin(0.5 * pi * (i - ls + 0.5) / (le - ls));
-        w = sin(0.5 * pi * t * t);
-      } else if (i >= rs) {
-        double t = sin(0.5 * pi * (re - i - 0.5) / (re - rs));
-        w = sin(0.5 * pi * t * t);
-      } else w = 1;
-    }
-    table[i] = w * cos(ang);
-    table[n + i] = -w * sin(ang);
-  }
-}
-static inline double cats_vorbis__sample(const float *f, const int16_t *s, size_t i)
-{
-  return f ? (double)f[i] : (double)s[i] / 32768.0;
-}
-static unsigned cats_vorbis__choose_window(const uint8_t *marks, size_t count, unsigned step, size_t center, unsigned current, unsigned small, unsigned large)
-{
-  size_t lo = center > small ? (center - small) / step : 0, hi = (center + (current + large) / 4 + large / 2) / step, i;
-  if (hi >= count)hi = count - 1;
-  for (i = lo; i <= hi && i < count; i++)if (marks[i])return small;
-  return large;
-}
-static int cats_vorbis__encode_windows(const float *f, const int16_t *s, size_t scalar_samples, const cats_vorbis_config *cfg,
-                                       unsigned small, uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, cats_vorbis_window_stats *window_stats, const cats_vorbis__encbook *trained, uint64_t *hist)
-{
-  static const uint8_t cmap[8][8] = {{0}, {0, 1}, {0, 2, 1}, {0, 1, 2, 3}, {0, 2, 1, 3, 4}, {0, 2, 1, 4, 5, 3}, {0, 2, 1, 5, 6, 4, 3}, {0, 2, 1, 6, 7, 4, 5, 3}};
-  cats_vorbis__buffer result = {NULL, 0, 0, 0};
-  cats_vorbis__writer packet = {{NULL, 0, 0, 0}, 0};
-  cats_vorbis_stats st = {0, 0, 0, 0, 0, 0, 0};
-  cats_vorbis_window_stats ws = {0, 0, 0, 0};
-  unsigned large, ch, step, n, prev, next, c, k, sl, ll, coupled;
-  size_t frames, center = 0, count, i;
-  uint8_t *marks = NULL, values[8][17], present[8];
-  int16_t *q = NULL;
-  double *storage = NULL,*table,*signal,*work,*spectrum,*curve, target;
-  double last[8] = {0};
-  uint32_t serial, sequence = 0;
-  int rc = -2;
-  if ((!f && !s) || !cfg || !out || !bytes || !scalar_samples || scalar_samples > SIZE_MAX / (f ? sizeof(float) : sizeof(int16_t)))return -1;
-  large = cfg->block_size ? cfg->block_size : 2048;
-  ch = cfg->channels;
-  if (!cfg->sample_rate || cfg->sample_rate > 384000 || !ch || ch > 8 || cfg->quality > 10 || large > 8192 || small < 64 || small >= large ||
-      (small & (small - 1)) || (large & (large - 1)) || scalar_samples % ch)return -1;
-  frames = scalar_samples / ch;
-  if (frames > SIZE_MAX - large * 4u || frames > INT64_MAX)return -1;
-  if (f)for (i = 0; i < scalar_samples; i++)if (!(f[i] >= -1 && f[i] <= 1))return -1;
-  sl = cats_vorbis__ilog(small) -1;
-  ll = cats_vorbis__ilog(large) -1;
-  step = small / 4;
-  count = (frames - 1) / step + 1;
-  coupled = ch == 2;
-  marks = (uint8_t*)calloc(count, 1);
-  storage = (double*)malloc((size_t)large * 7 * sizeof(double));
-  q = (int16_t*)malloc((size_t)ch * large / 2 * sizeof(*q));
-  if (!marks || !storage || !q)goto done;
-  for (i = 0; i < count; i++) {
-    size_t start = i * step, end = frames - start < step ? frames : start + step, j;
-    double e[8] = {0};
-    for (j = start; j < end; j++)for (c = 0; c < ch; c++) {
-        double x = cats_vorbis__sample(f, s, j * ch + c);
-        e[c] += x * x;
-      }
-    for (c = 0; c < ch; c++) {
-      e[c] /= (double)(end - start);
-      if (i && e[c] > 0.0001 && e[c] > last[c] * 12 + 0.00001)marks[i] = 1;
-      last[c] = 0.6 * last[c] + 0.4 * e[c];
-    }
-    ws.transients += marks[i] != 0;
-  }
-  table = storage;
-  signal = table + 3 * large;
-  work = signal + large;
-  spectrum = work + 2 * large;
-  curve = spectrum + large / 2;
-  target = 4.0 * pow(2.0, 0.5 * cfg->quality);
-  serial = cfg->serial ? cfg->serial : UINT32_C(0x43415453);
-  st.samples = frames;
-  st.block_size = large;
-  cats_vorbis__identification_ex(&packet, cfg->sample_rate, ch, sl, ll);
-  if (cats_vorbis__emit(&result, &packet, serial, &sequence, 0, 1, 0, 1, &st))goto done;
-  cats_vorbis__comment(&packet);
-  if (cats_vorbis__emit(&result, &packet, serial, &sequence, 0, 0, 0, 1, &st))goto done;
-  cats_vorbis__setup_windows(&packet, sl, ll, coupled, trained);
-  if (cats_vorbis__emit(&result, &packet, serial, &sequence, 0, 0, 0, 1, &st))goto done;
-  n = cats_vorbis__choose_window(marks, count, step, 0, small, small, large);
-  prev = n;
-  for (;;) {
-    unsigned half = n / 2, use = 0, mode;
-    int final = center >= frames;
-    size_t start = center >= half ? center - half : 0;
-    unsigned leading = center >= half ? 0 : half - (unsigned)center;
-    next = final ? n : cats_vorbis__choose_window(marks, count, step, center, n, small, large);
-    cats_vorbis__transition_init(table, n, small, n == small ? small : prev, n == small ? small : next);
-    for (c = 0; c < ch; c++) {
-      unsigned nz = 0;
-      int16_t *qc = q + (size_t)c * half;
-      for (k = 0; k < n; k++)signal[k] = k < leading || start + (k - leading) >= frames ? 0 : cats_vorbis__sample(f, s, (start + k - leading) * ch + cmap[ch - 1][c]);
-      cats_vorbis__mdct(signal, table, n, spectrum, work);
-      present[c] = (uint8_t)cats_vorbis__floor_fit(spectrum, half, target, values[c], curve);
-      for (k = 0; k < half; k++) {
-        double v = present[c] ? spectrum[k] / curve[k] : 0;
-        int quant;
-        if (!(v >= -255 && v <= 255))goto done;
-        quant = (int)(v + (v < 0 ? -0.5 : 0.5));
-        qc[k] = (int16_t)quant;
-        nz += quant != 0;
-      }
-      if (!nz)present[c] = 0;
-      st.nonzero_coefficients += nz;
-    }
-    if (coupled && present[0] && present[1])use = (unsigned)cats_vorbis__coupled_candidate(q, half, trained);
-    mode = (n == large ? coupled + 1 : 0) + use;
-    ws.coupled_packets += use;
-    if (n == large)ws.long_packets++;
-    else ws.short_packets++;
-    cats_vorbis__reset(&packet);
-    cats_vorbis__bits(&packet, 0, 1);
-    cats_vorbis__bits(&packet, mode, cats_vorbis__ilog(2 * (coupled + 1) -1));
-    if (n == large) {
-      cats_vorbis__bits(&packet, prev == large, 1);
-      cats_vorbis__bits(&packet, next == large, 1);
-    }
-    for (c = 0; c < ch; c++)cats_vorbis__floor_packet(&packet, present[c], values[c]);
-    for (k = 0; k < half; k += 32) {
-      unsigned nz[8] = {0}, j;
-      for (c = 0; c < ch; c++)if (present[c]) {
-          for (j = 0; j < 32; j++)nz[c] |= q[(size_t)c * half + k + j] != 0;
-          cats_vorbis__class(&packet, nz[c]);
-          st.zero_partitions += !nz[c];
-        }
-      for (c = 0; c < ch; c++)if (present[c] && nz[c])for (j = 0; j < 32; j++)cats_vorbis__scalar_ex(&packet, q[(size_t)c * half + k + j], trained, hist);
-    }
-    if (cats_vorbis__emit(&result, &packet, serial, &sequence, final ? frames : center, 0, final, 0, &st))goto done;
-    st.packets++;
-    if (final)break;
-    center += (n + next) / 4;
-    prev = n;
-    n = next;
-  }
-  st.bytes = result.n;
-  *out = result.p;
-  *bytes = result.n;
-  if (stats) * stats = st;
-  if (window_stats) * window_stats = ws;
-  result.p = NULL;
-  rc = 0;
-done: free(marks);
-  free(storage);
-  free(q);
-  free(packet.b.p);
-  free(result.p);
-  return rc;
-}
-static inline int cats_vorbis_encode_s16_ogg_windows(const int16_t *pcm, size_t n, const cats_vorbis_config *cfg,
-    unsigned short_block, uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, cats_vorbis_window_stats *window_stats)
-{
-  return cats_vorbis__encode_windows(NULL, pcm, n, cfg, short_block, out, bytes, stats, window_stats, NULL, NULL);
-}
-static inline int cats_vorbis_encode_f32_ogg_windows(const float *pcm, size_t n, const cats_vorbis_config *cfg,
-    unsigned short_block, uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, cats_vorbis_window_stats *window_stats)
-{
-  return cats_vorbis__encode_windows(pcm, NULL, n, cfg, short_block, out, bytes, stats, window_stats, NULL, NULL);
-}
-
-/* Transient-adaptive windows plus learned scalar residue book, preserving
- * exactly the reconstructed PCM of the ordinary variable-window encoder.
- * The fixed-book stream wins if the trained stream is not smaller. */
-typedef struct {
-  size_t fixed_bytes, trained_bytes;
-  unsigned learned_book;
-} cats_vorbis_window_trained_stats;
-static int cats_vorbis__windows_trained(const float *f, const int16_t *s, size_t n, const cats_vorbis_config *cfg, unsigned small,
-                                        uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, cats_vorbis_window_stats *window_stats, cats_vorbis_window_trained_stats *trained_stats)
-{
-  uint64_t hist[511] = {0};
-  cats_vorbis__encbook book;
-  uint8_t *best = NULL,*candidate = NULL;
-  size_t bn = 0, cn = 0;
-  cats_vorbis_stats bs, cs;
-  cats_vorbis_window_stats bw, cw;
-  cats_vorbis_window_trained_stats ts = {0, 0, 0};
-  int rc;
-  if (!out || !bytes)return -1;
-  rc = cats_vorbis__encode_windows(f, s, n, cfg, small, &best, &bn, &bs, &bw, NULL, hist);
-  if (rc)return rc;
-  ts.fixed_bytes = bn;
-  if (!cats_vorbis__train_book(hist, &book)) {
-    rc = cats_vorbis__encode_windows(f, s, n, cfg, small, &candidate, &cn, &cs, &cw, &book, NULL);
-    if (rc) {
-      free(best);
-      return rc;
-    }
-    ts.trained_bytes = cn;
-    if (cn < bn) {
-      free(best);
-      best = candidate;
-      bn = cn;
-      bs = cs;
-      bw = cw;
-      ts.learned_book = 1;
-    } else free(candidate);
-  }
-  *out = best;
-  *bytes = bn;
-  if (stats) * stats = bs;
-  if (window_stats) * window_stats = bw;
-  if (trained_stats) * trained_stats = ts;
-  return 0;
-}
-static inline int cats_vorbis_encode_s16_ogg_windows_trained(const int16_t *pcm, size_t n, const cats_vorbis_config *cfg, unsigned short_block,
-    uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, cats_vorbis_window_stats *window_stats, cats_vorbis_window_trained_stats *trained_stats)
-{
-  return cats_vorbis__windows_trained(NULL, pcm, n, cfg, short_block, out, bytes, stats, window_stats, trained_stats);
-}
-static inline int cats_vorbis_encode_f32_ogg_windows_trained(const float *pcm, size_t n, const cats_vorbis_config *cfg, unsigned short_block,
-    uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, cats_vorbis_window_stats *window_stats, cats_vorbis_window_trained_stats *trained_stats)
-{
-  return cats_vorbis__windows_trained(pcm, NULL, n, cfg, short_block, out, bytes, stats, window_stats, trained_stats);
-}
-
-/* v1509: native offline variable-window Vorbis rate planner (MPL-2.0).
- * cfg->quality is the inclusive upper quality bound (0..10); min_quality
- * is the lower bound. An optional exact-length plan narrows these bounds
- * for each coded packet (including overlap prime and final flush), with a
- * positive distortion weight. Window decisions depend only on the PCM.
- * max_bytes=0 is uncapped; otherwise includes every Ogg page and header.
- * The planner measures every allowed quality, finds the exact minimum cost
- * for its fixed-book/window candidate set, then uses a Lagrange multiplier
- * and a spare-budget pass to minimize weighted spectral error heuristically.
- * This is not a psychoacoustic model or an exact global knapsack optimizer.
- * On -3 the requested cap is below the measured feasible minimum. Other
- * returns: -1 invalid input, -2 allocation/coding failure. All caller
- * outputs untouched on failure. On success free(*out) and optional *trace.
- * trace length is rate_stats->packets (or stats->packets); provide one of
- * those stats outputs if requesting trace. No external codec library.
- */
-typedef struct {
-  unsigned min_quality, max_quality, weight;
-} cats_vorbis_rate_frame;
-typedef struct {
-  size_t center, page_bytes;
-  unsigned block_size, quality, weight;
-  double spectral_sse;
-} cats_vorbis_rate_trace;
-typedef struct {
-  size_t packets, candidates, header_bytes, minimum_bytes, selected_bytes;
-  size_t quality_hist[11];
-  double weighted_spectral_sse;
-} cats_vorbis_rate_stats;
-/* Preview the exact input-dependent short/long window schedule before
- * supplying per-packet quality bounds. Array is optional (count-only if
- * NULL); caller frees it. Includes prime and flush. No transform or coding. */
-typedef struct {
-  size_t center;
-  unsigned block_size, prev_block_size, next_block_size;
-} cats_vorbis_rate_window;
-static int cats_vorbis__rate_schedule(const float *f, const int16_t *s, size_t scalar_samples,
-                                      const cats_vorbis_config *cfg, unsigned small, cats_vorbis_rate_window **schedule, size_t *packet_count, size_t *transient_cells)
-{
-  unsigned large, ch, step, n, prev, next, c;
-  size_t frames, center, count, i, p, packets = 0, transients = 0;
-  double last[8] = {0};
-  uint8_t *marks = NULL;
-  cats_vorbis_rate_window *windows = NULL;
-  if ((!f && !s) || !cfg || !packet_count || !scalar_samples || scalar_samples > SIZE_MAX / (f ? sizeof(float) : sizeof(int16_t)))return -1;
-  large = cfg->block_size ? cfg->block_size : 2048;
-  ch = cfg->channels;
-  if (!cfg->sample_rate || cfg->sample_rate > 384000 || !ch || ch > 8 || cfg->quality > 10 || large > 8192 || small < 64 || small >= large ||
-      (small & (small - 1)) || (large & (large - 1)) || scalar_samples % ch)return -1;
-  frames = scalar_samples / ch;
-  if (frames > SIZE_MAX - large * 4u || frames > INT64_MAX)return -1;
-  if (f)for (i = 0; i < scalar_samples; i++)if (!(f[i] >= -1 && f[i] <= 1))return -1;
-  step = small / 4;
-  count = (frames - 1) / step + 1;
-  marks = (uint8_t*)calloc(count, 1);
-  if (!marks)return -2;
-  /* Same input-only transient detector and window schedule as v1418. */
-  for (i = 0; i < count; i++) {
-    size_t start = i * step, end = frames - start < step ? frames : start + step, j;
-    double e[8] = {0};
-    for (j = start; j < end; j++)for (c = 0; c < ch; c++) {
-        double x = cats_vorbis__sample(f, s, j * ch + c);
-        e[c] += x * x;
-      }
-    for (c = 0; c < ch; c++) {
-      e[c] /= (double)(end - start);
-      if (i && e[c] > 0.0001 && e[c] > last[c] * 12 + 0.00001)marks[i] = 1;
-      last[c] = 0.6 * last[c] + 0.4 * e[c];
-    }
-    transients += marks[i] != 0;
-  }
-  center = 0;
-  n = cats_vorbis__choose_window(marks, count, step, 0, small, small, large);
-  for (;;) {
-    packets++;
-    if (center >= frames)break;
-    next = cats_vorbis__choose_window(marks, count, step, center, n, small, large);
-    center += (n + next) / 4;
-    n = next;
-  }
-  if (schedule) {
-    if (packets > SIZE_MAX / sizeof(*windows)) {
-      free(marks);
-      return -2;
-    }
-    windows = (cats_vorbis_rate_window*)malloc(packets * sizeof(*windows));
-    if (!windows) {
-      free(marks);
-      return -2;
-    }
-    center = 0;
-    n = cats_vorbis__choose_window(marks, count, step, 0, small, small, large);
-    prev = n;
-    for (p = 0; p < packets; p++) {
-      next = center >= frames ? n : cats_vorbis__choose_window(marks, count, step, center, n, small, large);
-      windows[p].center = center;
-      windows[p].block_size = n;
-      windows[p].prev_block_size = prev;
-      windows[p].next_block_size = next;
-      if (p + 1 < packets) {
-        center += (n + next) / 4;
-        prev = n;
-        n = next;
-      }
-    }
-    *schedule = windows;
-  }
-  free(marks);
-  *packet_count = packets;
-  if (transient_cells) * transient_cells = transients;
-  return 0;
-}
-static inline int cats_vorbis_rate_schedule_s16(const int16_t *pcm, size_t n, const cats_vorbis_config *cfg, unsigned short_block,
-    cats_vorbis_rate_window **schedule, size_t *packet_count, size_t *transient_cells)
-{
-  return cats_vorbis__rate_schedule(NULL, pcm, n, cfg, short_block, schedule, packet_count, transient_cells);
-}
-static inline int cats_vorbis_rate_schedule_f32(const float *pcm, size_t n, const cats_vorbis_config *cfg, unsigned short_block,
-    cats_vorbis_rate_window **schedule, size_t *packet_count, size_t *transient_cells)
-{
-  return cats_vorbis__rate_schedule(pcm, NULL, n, cfg, short_block, schedule, packet_count, transient_cells);
-}
-typedef struct {
-  size_t cost;
-  double error;
-} cats_vorbis__rate_candidate;
-typedef struct {
-  size_t center;
-  unsigned n, prev, next, lo, hi, weight, chosen;
-  cats_vorbis__rate_candidate candidate[11];
-} cats_vorbis__rate_row;
-
-static inline size_t cats_vorbis__page_cost(size_t bytes)
-{
-  /* Packet sizes are bounded by 8 channels x 4096 scalar residues and
-   * the fixed book. The terminal zero lace on multiples is included. */
-  return bytes + bytes / 255 + 1 + 27 * (bytes / 65025 + 1);
-}
-static int cats_vorbis__rate_packet(cats_vorbis__writer *packet,
-                                    const double *spectra, double *curve, int16_t *q, unsigned ch, unsigned small,
-                                    unsigned large, const cats_vorbis__rate_row *row, unsigned quality,
-                                    double *error, cats_vorbis_stats *st, cats_vorbis_window_stats *ws)
-{
-  uint8_t values[8][17], present[8];
-  unsigned c, k, j, half = row->n / 2;
-  unsigned coupled = ch == 2, use = 0, mode;
-  double target = 4.0 * pow(2.0, 0.5 * quality), sse = 0;
-  for (c = 0; c < ch; c++) {
-    unsigned nz = 0;
-    int16_t *qc = q + (size_t)c * half;
-    const double *sp = spectra + (size_t)c * half;
-    present[c] = (uint8_t)cats_vorbis__floor_fit(sp, half, target, values[c], curve);
-    for (k = 0; k < half; k++) {
-      double v = present[c] ? sp[k] / curve[k] : 0, d;
-      int quant;
-      if (!(v >= -255 && v <= 255))return -2;
-      quant = (int)(v + (v < 0 ? -0.5 : 0.5));
-      qc[k] = (int16_t)quant;
-      nz += quant != 0;
-      d = sp[k] - (double)quant * curve[k];
-      sse += d * d;
-    }
-    if (!nz)present[c] = 0;
-    if (st)st->nonzero_coefficients += nz;
-  }
-  if (coupled && present[0] && present[1])use = (unsigned)cats_vorbis__coupled_candidate(q, half, NULL);
-  mode = (row->n == large ? coupled + 1 : 0) + use;
-  if (ws) {
-    ws->coupled_packets += use;
-    if (row->n == large)ws->long_packets++;
-    else ws->short_packets++;
-  }
-  cats_vorbis__reset(packet);
-  cats_vorbis__bits(packet, 0, 1);
-  cats_vorbis__bits(packet, mode, cats_vorbis__ilog(2 * (coupled + 1) -1));
-  if (row->n == large) {
-    cats_vorbis__bits(packet, row->prev != small, 1);
-    cats_vorbis__bits(packet, row->next != small, 1);
-  }
-  for (c = 0; c < ch; c++)cats_vorbis__floor_packet(packet, present[c], values[c]);
-  for (k = 0; k < half; k += 32) {
-    unsigned nz[8] = {0};
-    for (c = 0; c < ch; c++)if (present[c]) {
-        for (j = 0; j < 32; j++)nz[c] |= q[(size_t)c * half + k + j] != 0;
-        cats_vorbis__class(packet, nz[c]);
-        if (st)st->zero_partitions += !nz[c];
-      }
-    for (c = 0; c < ch; c++)if (present[c] && nz[c])for (j = 0; j < 32; j++)
-          cats_vorbis__scalar_ex(packet, q[(size_t)c * half + k + j], NULL, NULL);
-  }
-  /* Forward MDCT is scaled by 4/n. n/4 scales coefficient SSE to an
-   * energy proxy across differing block sizes; not decoded PCM SSE. */
-  *error = sse * (row->n / 4.0);
-  return packet->b.bad ? -2 : 0;
-}
-static void cats_vorbis__rate_spectra(const float *f, const int16_t *s,
-                                      size_t frames, unsigned ch, unsigned small, const cats_vorbis__rate_row *row,
-                                      double *table, double *signal, double *work, double *spectra)
-{
-  static const uint8_t cmap[8][8] = {{0}, {0, 1}, {0, 2, 1}, {0, 1, 2, 3}, {0, 2, 1, 3, 4}, {0, 2, 1, 4, 5, 3}, {0, 2, 1, 5, 6, 4, 3}, {0, 2, 1, 6, 7, 4, 5, 3}};
-  unsigned n = row->n, half = n / 2, c, k, leading = row->center >= half ? 0 : half - (unsigned)row->center;
-  size_t start = row->center >= half ? row->center - half : 0;
-  cats_vorbis__transition_init(table, n, small, n == small ? small : row->prev, n == small ? small : row->next);
-  for (c = 0; c < ch; c++) {
-    for (k = 0; k < n; k++)signal[k] = k < leading || start + (k - leading) >= frames ? 0 :
-                                         cats_vorbis__sample(f, s, (start + (k - leading)) * ch + cmap[ch - 1][c]);
-    cats_vorbis__mdct(signal, table, n, spectra + (size_t)c * half, work);
-  }
-}
-static unsigned cats_vorbis__rate_pick(const cats_vorbis__rate_row *r, double lambda)
-{
-  unsigned q, best = r->lo;
-  double score = r->weight * r->candidate[best].error + lambda * r->candidate[best].cost;
-  for (q = r->lo + 1; q <= r->hi; q++) {
-    double v = r->weight * r->candidate[q].error + lambda * r->candidate[q].cost;
-    if (v < score || (v == score && r->candidate[q].cost < r->candidate[best].cost)) {
-      best = q;
-      score = v;
-    }
-  }
-  return best;
-}
-static size_t cats_vorbis__rate_total(cats_vorbis__rate_row *rows, size_t count, double lambda, int commit)
-{
-  size_t i, total = 0;
-  /* The caller has checked the sum of all per-row maximum costs. */
-  for (i = 0; i < count; i++) {
-    unsigned q = cats_vorbis__rate_pick(rows + i, lambda);
-    total += rows[i].candidate[q].cost;
-    if (commit)rows[i].chosen = q;
-  }
-  return total;
-}
-static size_t cats_vorbis__rate_minimum(cats_vorbis__rate_row *rows, size_t count)
-{
-  size_t i, total = 0;
-  for (i = 0; i < count; i++) {
-    cats_vorbis__rate_row *r = rows + i;
-    unsigned q, best = r->lo;
-    for (q = r->lo + 1; q <= r->hi; q++)if (r->candidate[q].cost < r->candidate[best].cost ||
-                                              (r->candidate[q].cost == r->candidate[best].cost && r->candidate[q].error < r->candidate[best].error))best = q;
-    r->chosen = best;
-    total += r->candidate[best].cost;
-  }
-  return total;
-}
-static int cats_vorbis__rate_encode(const float *f, const int16_t *s, size_t scalar_samples,
-                                    const cats_vorbis_config *cfg, unsigned small, unsigned min_quality, size_t max_bytes,
-                                    const cats_vorbis_rate_frame *plan, size_t plan_count, uint8_t **out, size_t *bytes,
-                                    cats_vorbis_stats *stats, cats_vorbis_window_stats *window_stats,
-                                    cats_vorbis_rate_stats *rate_stats, cats_vorbis_rate_trace **trace)
-{
-  cats_vorbis__buffer result = {NULL, 0, 0, 0};
-  cats_vorbis__writer packet = {{NULL, 0, 0, 0}, 0};
-  cats_vorbis_stats st = {0, 0, 0, 0, 0, 0, 0};
-  cats_vorbis_window_stats ws = {0, 0, 0, 0};
-  cats_vorbis_rate_stats rs = {0, 0, 0, 0, 0, {0}, 0};
-  cats_vorbis__rate_row *rows = NULL;
-  cats_vorbis_rate_trace *tr = NULL;
-  cats_vorbis_rate_window *windows = NULL;
-  unsigned large, ch, sl, ll;
-  size_t frames, p, packets = 0, minsum = 0, maxsum = 0, total, budget;
-  int16_t *q = NULL;
-  double *storage = NULL,*table,*signal,*work,*spectra,*curve;
-  double upper = 1, lower = 0;
-  uint32_t serial, sequence = 0;
-  int rc = -2;
-  if (!cfg || !out || !bytes || (!plan && plan_count) || (plan && !plan_count) || (trace && !stats && !rate_stats) || min_quality > cfg->quality)return -1;
-  rc = cats_vorbis__rate_schedule(f, s, scalar_samples, cfg, small, &windows, &packets, &ws.transients);
-  if (rc)return rc;
-  rc = -2;
-  large = cfg->block_size ? cfg->block_size : 2048;
-  ch = cfg->channels;
-  frames = scalar_samples / ch;
-  sl = cats_vorbis__ilog(small) -1;
-  ll = cats_vorbis__ilog(large) -1;
-  if (plan && plan_count != packets) {
-    rc = -1;
-    goto done;
-  }
-  if (packets > SIZE_MAX / sizeof(*rows) || packets > SIZE_MAX / sizeof(*tr) || packets > SIZE_MAX / 11)goto done;
-  rows = (cats_vorbis__rate_row*)calloc(packets, sizeof(*rows));
-  storage = (double*)malloc((size_t)large * (7 + ch) * sizeof(double));
-  q = (int16_t*)malloc((size_t)ch * large / 2 * sizeof(*q));
-  if (!rows || !storage || !q)goto done;
-  if (trace) {
-    tr = (cats_vorbis_rate_trace*)malloc(packets * sizeof(*tr));
-    if (!tr)goto done;
-  }
-  table = storage;
-  signal = table + 3 * large;
-  work = signal + large;
-  spectra = work + 2 * large;
-  curve = spectra + (size_t)ch * large / 2;
-  for (p = 0; p < packets; p++) {
-    cats_vorbis__rate_row *r = rows + p;
-    r->center = windows[p].center;
-    r->n = windows[p].block_size;
-    r->prev = windows[p].prev_block_size;
-    r->next = windows[p].next_block_size;
-    r->lo = plan ? plan[p].min_quality : min_quality;
-    r->hi = plan ? plan[p].max_quality : cfg->quality;
-    r->weight = plan ? plan[p].weight : 1;
-    if (r->lo < min_quality || r->hi > cfg->quality || r->lo > r->hi || !r->weight) {
-      rc = -1;
-      goto done;
-    }
-  }
-  free(windows);
-  windows = NULL;
-  st.samples = frames;
-  st.block_size = large;
-  serial = cfg->serial ? cfg->serial : UINT32_C(0x43415453);
-  cats_vorbis__identification_ex(&packet, cfg->sample_rate, ch, sl, ll);
-  if (cats_vorbis__emit(&result, &packet, serial, &sequence, 0, 1, 0, 1, &st))goto done;
-  cats_vorbis__comment(&packet);
-  if (cats_vorbis__emit(&result, &packet, serial, &sequence, 0, 0, 0, 1, &st))goto done;
-  cats_vorbis__setup_windows(&packet, sl, ll, ch == 2, NULL);
-  if (cats_vorbis__emit(&result, &packet, serial, &sequence, 0, 0, 0, 1, &st))goto done;
-  rs.header_bytes = result.n;
-  rs.packets = packets;
-  for (p = 0; p < packets; p++) {
-    cats_vorbis__rate_row *r = rows + p;
-    unsigned j;
-    size_t mn = SIZE_MAX, mx = 0;
-    cats_vorbis__rate_spectra(f, s, frames, ch, small, r, table, signal, work, spectra);
-    for (j = r->lo; j <= r->hi; j++) {
-      cats_vorbis__rate_candidate *v = &r->candidate[j];
-      double w;
-      if (cats_vorbis__rate_packet(&packet, spectra, curve, q, ch, small, large, r, j, &v->error, NULL, NULL))goto done;
-      v->cost = cats_vorbis__page_cost(packet.b.n);
-      if (v->cost < mn)mn = v->cost;
-      if (v->cost > mx)mx = v->cost;
-      w = r->weight * v->error;
-      if (w + 1 > upper)upper = w + 1;
-      rs.candidates++;
-    }
-    if (mx > SIZE_MAX - maxsum)goto done;
-    minsum += mn;
-    maxsum += mx;
-  }
-  if (maxsum > SIZE_MAX - rs.header_bytes)goto done;
-  rs.minimum_bytes = rs.header_bytes + minsum;
-  if (max_bytes && max_bytes < rs.minimum_bytes) {
-    rc = -3;
-    goto done;
-  }
-  budget = max_bytes ? max_bytes - rs.header_bytes : maxsum;
-  total = cats_vorbis__rate_total(rows, packets, 0, 1);
-  if (total > budget) {
-    unsigned iteration;
-    /* At upper every integer-byte saving dominates the full weighted
-     * error of any one packet. Thus a feasible min-size choice exists. */
-    if (cats_vorbis__rate_total(rows, packets, upper, 0) <= budget) {
-      for (iteration = 0; iteration < 56; iteration++) {
-        double mid = lower + (upper - lower) * 0.5;
-        if (cats_vorbis__rate_total(rows, packets, mid, 0) > budget)lower = mid;
-        else upper = mid;
-      }
-      total = cats_vorbis__rate_total(rows, packets, upper, 1);
-    }
-    /* Integer minimum fallback also protects the feasible-budget
-     * guarantee from floating-point score ties/roundoff. */
-    if (total > budget)total = cats_vorbis__rate_minimum(rows, packets);
-  }
-  /* Spend spare bytes on any individual improvement; never exceed cap. */
-  for (p = 0; p < packets; p++) {
-    cats_vorbis__rate_row *r = rows + p;
-    unsigned j, best = r->chosen;
-    size_t available = budget - total + r->candidate[best].cost;
-    for (j = r->lo; j <= r->hi; j++)if (r->candidate[j].cost <= available &&
-                                          (r->candidate[j].error < r->candidate[best].error ||
-                                           (r->candidate[j].error == r->candidate[best].error && r->candidate[j].cost < r->candidate[best].cost)))best = j;
-    total = total - r->candidate[r->chosen].cost + r->candidate[best].cost;
-    r->chosen = best;
-  }
-  for (p = 0; p < packets; p++) {
-    cats_vorbis__rate_row *r = rows + p;
-    double err;
-    size_t old = result.n;
-    unsigned chosen = r->chosen;
-    cats_vorbis__rate_spectra(f, s, frames, ch, small, r, table, signal, work, spectra);
-    if (cats_vorbis__rate_packet(&packet, spectra, curve, q, ch, small, large, r, chosen, &err, &st, &ws))goto done;
-    if (cats_vorbis__emit(&result, &packet, serial, &sequence, r->center >= frames ? frames : r->center, 0, p + 1 == packets, 0, &st))goto done;
-    if (result.n - old != r->candidate[chosen].cost)goto done;
-    if (tr) {
-      tr[p].center = r->center;
-      tr[p].page_bytes = result.n - old;
-      tr[p].block_size = r->n;
-      tr[p].quality = chosen;
-      tr[p].weight = r->weight;
-      tr[p].spectral_sse = err;
-    }
-    rs.weighted_spectral_sse += err * r->weight;
-    rs.quality_hist[chosen]++;
-    st.packets++;
-  }
-  if (result.n != rs.header_bytes + total || (max_bytes && result.n > max_bytes))goto done;
-  st.bytes = rs.selected_bytes = result.n;
-  *out = result.p;
-  *bytes = result.n;
-  result.p = NULL;
-  if (stats) * stats = st;
-  if (window_stats) * window_stats = ws;
-  if (rate_stats) * rate_stats = rs;
-  if (trace) {
-    *trace = tr;
-    tr = NULL;
-  }
-  rc = 0;
-done: free(windows);
-  free(rows);
-  free(tr);
-  free(storage);
-  free(q);
-  free(packet.b.p);
-  free(result.p);
-  return rc;
-}
-static inline int cats_vorbis_encode_s16_ogg_rate(const int16_t *pcm, size_t n, const cats_vorbis_config *cfg,
-    unsigned short_block, unsigned min_quality, size_t max_bytes, const cats_vorbis_rate_frame *plan, size_t plan_count,
-    uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, cats_vorbis_window_stats *window_stats,
-    cats_vorbis_rate_stats *rate_stats, cats_vorbis_rate_trace **trace)
-{
-  return cats_vorbis__rate_encode(NULL, pcm, n, cfg, short_block, min_quality, max_bytes, plan, plan_count, out, bytes, stats, window_stats, rate_stats, trace);
-}
-static inline int cats_vorbis_encode_f32_ogg_rate(const float *pcm, size_t n, const cats_vorbis_config *cfg,
-    unsigned short_block, unsigned min_quality, size_t max_bytes, const cats_vorbis_rate_frame *plan, size_t plan_count,
-    uint8_t **out, size_t *bytes, cats_vorbis_stats *stats, cats_vorbis_window_stats *window_stats,
-    cats_vorbis_rate_stats *rate_stats, cats_vorbis_rate_trace **trace)
-{
-  return cats_vorbis__rate_encode(pcm, NULL, n, cfg, short_block, min_quality, max_bytes, plan, plan_count, out, bytes, stats, window_stats, rate_stats, trace);
-}
 
 /* v1418: independent Vorbis I decoder, Xiph specification sections 3,4,7,8.
  * Floor1, mapping0, residue0/1/2, all codebook layouts and short/long windows.
@@ -1907,25 +952,12 @@ static inline double cats_vorbis__win(unsigned i, unsigned n)
   double s = sin(1.57079632679489661923 * (i + 0.5) / n);
   return sin(1.57079632679489661923 * s * s);
 }
-/* Per-stream tables for short and long blocks. Keep phase expressions
- * identical to the direct transform, including the window rounding. */
-static inline double *cats_vorbis__rotation(unsigned n)
+/* Rising half of the power-complementary window of an n-sample block. */
+static inline double *cats_vorbis__slope(unsigned n)
 {
-  const double pi = 3.14159265358979323846264338327950288;
-  double offset = (double)n / 4 + 0.5;
-  double *p = (double *)malloc((size_t)(3 * n + n / 2) * sizeof(double));
+  double *p = (double *)malloc((size_t)(n / 2) * sizeof(double));
   if (!p) return NULL;
-  for (unsigned i = 0; i < n / 2; i++) {
-    double a = 2 * pi * offset * i / n;
-    p[2*i] = cos(a);
-    p[2*i+1] = sin(a);
-    p[3*n+i] = cats_vorbis__win(i, n / 2);
-  }
-  for (unsigned i = 0; i < n; i++) {
-    double a = pi * (i + offset) / n;
-    p[n+2*i] = cos(a);
-    p[n+2*i+1] = sin(a);
-  }
+  for (unsigned i = 0; i < n / 2; i++) p[i] = cats_vorbis__win(i, n / 2);
   return p;
 }
 typedef struct cats_vorbis_decoder {
@@ -1937,7 +969,7 @@ typedef struct cats_vorbis_decoder {
   cats_vorbis__decres res[64];
   cats_vorbis__decmap map[64];
   cats_vorbis__decmode mode[64];
-  double *spec,*curve,*time,*prev,*fft, *rotation[2];
+  double *spec,*curve,*time,*prev,*work, *slope[2];
   uint8_t *classes;
 } cats_vorbis_decoder;
 static inline void cats_vorbis_decoder_free(cats_vorbis_decoder *d)
@@ -1952,9 +984,9 @@ static inline void cats_vorbis_decoder_free(cats_vorbis_decoder *d)
   free(d->curve);
   free(d->time);
   free(d->prev);
-  free(d->fft);
-  free(d->rotation[0]);
-  free(d->rotation[1]);
+  free(d->work);
+  free(d->slope[0]);
+  free(d->slope[1]);
   free(d->classes);
   free(d);
 }
@@ -2252,12 +1284,12 @@ static inline int cats_vorbis_decoder_init(const uint8_t *id, size_t id_n, const
   d->curve = (double*)malloc((size_t)ch * n / 2 * sizeof(double));
   d->time = (double*)malloc((size_t)ch * n * sizeof(double));
   d->prev = (double*)malloc((size_t)ch * n / 2 * sizeof(double));
-  d->rotation[0] = cats_vorbis__rotation(d->info.short_block);
-  d->rotation[1] = cats_vorbis__rotation(n);
-  if (!d->rotation[0] || !d->rotation[1]) goto fail;
-  d->fft = (double*)malloc((size_t)2 * n * sizeof(double));
+  d->slope[0] = cats_vorbis__slope(d->info.short_block);
+  d->slope[1] = cats_vorbis__slope(n);
+  if (!d->slope[0] || !d->slope[1]) goto fail;
+  d->work = (double*)malloc((size_t)n / 2 * sizeof(double));
   d->classes = (uint8_t*)malloc((size_t)ch * (n / 2 + 256));
-  if (!d->spec || !d->curve || !d->time || !d->prev || !d->fft || !d->classes)goto fail;
+  if (!d->spec || !d->curve || !d->time || !d->prev || !d->work || !d->classes)goto fail;
   *out = d;
   return 0;
 fail: cats_vorbis_decoder_free(d);
@@ -2395,49 +1427,6 @@ static int cats_vorbis__res_read(cats_vorbis_decoder *d, cats_vorbis__reader *r,
     }
   return r->bad ? -1 : 0;
 }
-/* Inverse MDCT through a zero-padded, phase-rotated positive-sign FFT. */
-static void cats_vorbis__imdct(const double *spec, unsigned n, double *out, double *w, const double *p)
-{
-  const double pi = 3.14159265358979323846264338327950288;
-  unsigned i, j, len;
-  memset(w + n, 0, (size_t)n * sizeof(*w));
-  for (i = 0; i < n / 2; i++) {
-    w[2*i] = spec[i] * p[2*i];
-    w[2*i+1] = spec[i] * p[2*i+1];
-  }
-  for (i = 1, j = 0; i < n; i++) {
-    unsigned bit = n >> 1;
-    for (; j & bit; bit >>= 1)j ^= bit;
-    j ^= bit;
-    if (i < j) {
-      double a = w[2 * i], b = w[2 * i + 1];
-      w[2 * i] = w[2 * j];
-      w[2 * i + 1] = w[2 * j + 1];
-      w[2 * j] = a;
-      w[2 * j + 1] = b;
-    }
-  }
-  for (len = 2; len <= n; len <<= 1) {
-    unsigned half = len / 2, base;
-    double a = 2 * pi / len, wr = cos(a), wi = sin(a);
-    for (base = 0; base < n; base += len) {
-      double zr = 1, zi = 0;
-      for (j = 0; j < half; j++) {
-        unsigned u = 2 * (base + j), v = 2 * (base + j + half);
-        double ar = w[u], ai = w[u + 1], br = w[v] * zr - w[v + 1] * zi, bi = w[v] * zi + w[v + 1] * zr, next = zr * wr - zi * wi;
-        w[u] = ar + br;
-        w[u + 1] = ai + bi;
-        w[v] = ar - br;
-        w[v + 1] = ai - bi;
-        zi = zr * wi + zi * wr;
-        zr = next;
-      }
-    }
-  }
-  for (i = 0; i < n; i++) {
-    out[i] = w[2*i] * p[n+2*i] - w[2*i+1] * p[n+2*i+1];
-  }
-}
 /* Decode one complete audio packet to canonical WAVE-order interleaved f32.
  * capacity is scalar floats, not frames; output_frames counts per channel.
  * First packet primes the overlap and returns zero frames. On any failure
@@ -2523,9 +1512,9 @@ static inline int cats_vorbis_decode_packet(cats_vorbis_decoder *d, const uint8_
         x[k] *= d->curve[(size_t)c * bins + k];
         if (!isfinite(x[k]) || fabs(x[k]) > 1e24)return -1;
       }
-      const double *left = d->rotation[le - ls != small / 2] + 6 * (le - ls);
-      const double *right = d->rotation[re - rs != small / 2] + 6 * (re - rs);
-      cats_vorbis__imdct(x, n, t, d->fft, d->rotation[n != small]);
+      const double *left = d->slope[le - ls != small / 2];
+      const double *right = d->slope[re - rs != small / 2];
+      cats_mdct_inverse(x, bins, t, d->work);
       memset(t, 0, ls * sizeof(*t));
       for (k = ls; k < le; k++) t[k] *= left[k - ls];
       for (k = rs; k < re; k++) t[k] *= right[re - 1 - k];
@@ -2591,8 +1580,24 @@ static int cats_vorbis__valid_comment(const uint8_t *p, size_t n)
 }
 /* max_frames bounds per-channel returned PCM, zero means 16M frames.
  * Outputs untouched on error. PCM ownership passes to caller on success. */
-static inline int cats_vorbis_decode_ogg_f64(const uint8_t *data, size_t bytes, size_t max_frames,
-    double **out, size_t *scalar_samples, cats_vorbis_decode_info *info)
+/* doubles -> int32 at the front of the same buffer */
+static inline void cats_vorbis__to_pcm(double *buf, size_t n, unsigned bits)
+{
+  char *raw = (char *)buf;
+  const double scale = (double)(1u << (bits - 1));
+  for (size_t i = 0; i < n; i++) {
+    double v, q;
+    int32_t s;
+    memcpy(&v, raw + i * sizeof v, sizeof v);
+    q = floor((bits == 16 ? (double)(float)v : v) * scale + 0.5);
+    s = (int32_t)(q >= scale ? scale - 1 : q < -scale ? -scale : q == q ? q : 0);
+    memcpy(raw + i * sizeof s, &s, sizeof s);
+  }
+}
+/* bits 0: *out is double; 16..32: *out is int32 with that many significant bits, converted packet by packet
+ * so the whole stream never exists as doubles. */
+static inline int cats_vorbis__decode_ogg(const uint8_t *data, size_t bytes, size_t max_frames, unsigned bits,
+    void **out, size_t *scalar_samples, cats_vorbis_decode_info *info)
 {
   cats_vorbis__buffer pkt = {NULL, 0, 0, 0}, pcm = {NULL, 0, 0, 0};
   cats_vorbis_decoder *d = NULL;
@@ -2602,6 +1607,7 @@ static inline int cats_vorbis_decode_ogg_f64(const uint8_t *data, size_t bytes, 
   uint32_t serial = 0, seq = 0;
   unsigned pending = 0, eos = 0, have_granule = 0, ch = 0;
   uint64_t goff = 0;
+  const size_t unit = bits ? sizeof(int32_t) : sizeof(double);
   int rc = -1;
   if (!data || !bytes || !out || !scalar_samples)return -1;
   if (!max_frames)max_frames = 16u * 1024 * 1024;
@@ -2644,8 +1650,8 @@ static inline int cats_vorbis_decode_ogg_f64(const uint8_t *data, size_t bytes, 
         } else {
           if (cats_vorbis_decoder_init(id, 30, pkt.p, pkt.n, &d))goto done;
           ch = d->info.channels;
-          if (max_frames > SIZE_MAX / (ch * sizeof(double)))goto done;
-          limit = max_frames * ch * sizeof(double);
+          if (max_frames > SIZE_MAX / (ch * unit))goto done;
+          limit = max_frames * ch * unit;
           tmp = (double*)malloc((size_t)d->info.long_block / 2 * ch * sizeof(double));
           if (!tmp)goto done;
         }
@@ -2653,13 +1659,14 @@ static inline int cats_vorbis_decode_ogg_f64(const uint8_t *data, size_t bytes, 
       } else {
         size_t got = 0, add;
         if (cats_vorbis_decode_packet(d, pkt.p, pkt.n, tmp, (size_t)d->info.long_block / 2 * ch, &got))goto done;
-        add = got * ch * sizeof(double);
+        add = got * ch * unit;
         /* permit one page of padding above the requested output cap,
          * but never unbounded allocation. Trim before commit below. */
         if (pcm.n > limit || add > limit - pcm.n) {
-          size_t slack = (size_t)d->info.long_block / 2 * ch * sizeof(double);
+          size_t slack = (size_t)d->info.long_block / 2 * ch * unit;
           if (!(flags & 4) || limit > SIZE_MAX - slack || pcm.n > limit + slack || add > limit + slack - pcm.n)goto done;
         }
+        if (bits)cats_vorbis__to_pcm(tmp, got * ch, bits);
         cats_vorbis__append(&pcm, tmp, add);
         if (pcm.bad)goto done;
         frames += got;
@@ -2677,10 +1684,10 @@ static inline int cats_vorbis_decode_ogg_f64(const uint8_t *data, size_t bytes, 
         size_t trim = frames - (size_t)gran;
         if (flags & 4) {
           if (gran < old_frames)goto done;
-          pcm.n = (size_t)gran * ch * sizeof(double);
+          pcm.n = (size_t)gran * ch * unit;
         } else if (!have_granule) {
-          memmove(pcm.p, pcm.p + trim * ch * sizeof(double), (size_t)gran * ch * sizeof(double));
-          pcm.n = (size_t)gran * ch * sizeof(double);
+          memmove(pcm.p, pcm.p + trim * ch * unit, (size_t)gran * ch * unit);
+          pcm.n = (size_t)gran * ch * unit;
         } else goto done;
         frames = (size_t)gran;
       }
@@ -2696,12 +1703,12 @@ static inline int cats_vorbis_decode_ogg_f64(const uint8_t *data, size_t bytes, 
   }
   if (!eos || headers != 3 || pending || !d)goto done;
   if (!pcm.p) {
-    pcm.p = (uint8_t*)malloc(sizeof(double));
+    pcm.p = (uint8_t*)malloc(unit);
     if (!pcm.p)goto done;
   }
   d->info.frames = frames;
   d->info.pages = pages;
-  *out = (double*)pcm.p;
+  *out = pcm.p;
   *scalar_samples = frames * ch;
   if (info) * info = d->info;
   pcm.p = NULL;
@@ -2710,6 +1717,14 @@ done: free(tmp);
   free(pkt.p);
   free(pcm.p);
   cats_vorbis_decoder_free(d);
+  return rc;
+}
+static inline int cats_vorbis_decode_ogg_f64(const uint8_t *data, size_t bytes, size_t max_frames,
+    double **out, size_t *scalar_samples, cats_vorbis_decode_info *info)
+{
+  void *p = NULL;
+  int rc = out ? cats_vorbis__decode_ogg(data, bytes, max_frames, 0, &p, scalar_samples, info) : -1;
+  if (!rc)*out = (double*)p;
   return rc;
 }
 
@@ -2925,8 +1940,8 @@ static inline int cats_vorbis_decode_ogg(const uint8_t *data, size_t bytes, size
 static inline int cats_vorbis_audio_decode(const uint8_t *src, size_t n, cats_audio *out)
 {
   cats_vorbis_decode_info info;
-  double *pcm = NULL;
-  size_t count = 0, i;
+  void *pcm = NULL;
+  size_t count = 0;
   if (!src || !out) {
     return CATS_ERR_ARG;
   }
@@ -2937,21 +1952,10 @@ static inline int cats_vorbis_audio_decode(const uint8_t *src, size_t n, cats_au
     return CATS_ERR_FORMAT;
   }
   /* default cap is 16M frames (~6 min): allow long files (limit ~ 1G frames) */
-  if (cats_vorbis_decode_ogg_f64(src, n, (size_t)1 << 30, &pcm, &count, &info)) {
+  if (cats_vorbis__decode_ogg(src, n, (size_t)1 << 30, CATS_AUDIO_DECODE_BITS, &pcm, &count, &info)) {
     return CATS_ERR_DECODE;
   }
-  out->pcm = (int32_t *)malloc((count ? count : 1) * sizeof *out->pcm);
-  if (!out->pcm) {
-    free(pcm);
-    return CATS_ERR_NOMEM;
-  }
-  const double scale = (double)(1u << (CATS_AUDIO_DECODE_BITS - 1));
-  for (i = 0; i < count; i++) {
-    double q = floor((CATS_AUDIO_DECODE_BITS == 16 ? (double)(float)pcm[i] : pcm[i]) * scale + 0.5);
-    int32_t sample = (int32_t)(q >= scale ? scale - 1 : q < -scale ? -scale : q == q ? q : 0);
-    out->pcm[i] = sample;
-  }
-  free(pcm);
+  out->pcm = (int32_t *)pcm;
   out->frames = count / info.channels;
   out->channels = info.channels;
   out->sample_rate = info.sample_rate;
@@ -3410,6 +2414,18 @@ static inline int cats_vorbis_audio_encode(const cats_audio *in, const cats_opti
   c.quality = (unsigned)(opt && opt->quality > 0 ? opt->quality : 5);
   c.block_size = 2048;
   c.serial = 0x43415453u;
+  if (in->bits > 16) { /* keep the bits below 16 */
+    size_t n = in->frames * in->channels;
+    float *f32 = (float *)malloc(n * sizeof *f32 + 4);
+    const double scale = 1.0 / (double)(1u << (in->bits - 1));
+    if (!f32) {
+      return CATS_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < n; i++)f32[i] = (float)(in->pcm[i] * scale);
+    rc = cats_vorbis_encode_f32_ogg(f32, n, &c, out, out_n, &st);
+    free(f32);
+    return rc ? CATS_ERR_ENCODE : CATS_OK;
+  }
   s16 = cats__audio_s16(in);
   if (!s16) {
     return CATS_ERR_NOMEM;

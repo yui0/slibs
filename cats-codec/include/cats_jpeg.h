@@ -41,26 +41,23 @@
 #define CATS_JPEG_SINGLE_DISTRIBUTION_V961
 #include <stddef.h>
 #include <stdint.h>
-/* entry: cats_jpeg.h */
-/* cats_jpeg.h - C99 single-header, standalone baseline and progressive JPEG codec.
- * Copyright (c) 2026. MIT license. No external codec or runtime dependency.
- * Public API: cats_jpeg_decode / cats_jpeg_encode / cats_jpeg_free.
- * Define CATS_JPEG_IMPLEMENTATION in exactly one translation unit.
- * 8-bit Huffman JPEG: baseline scan or progressive spectral/successive scans;
- * 1 or 3 components (gray, YCbCr), including common 4:2:0/4:2:2/4:4:4.
- */
-#ifndef CATS_JPEG_H
-#define CATS_JPEG_H
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#ifndef CATS_JPEG_H_P1
+#define CATS_JPEG_H_P1
+
 typedef struct cats_jpeg_image {
   unsigned width, height, channels; /* output is interleaved RGB or gray */
   unsigned char *pixels;             /* malloc owned; cats_jpeg_free */
 } cats_jpeg_image;
+#endif /* CATS_JPEG_H_P1 */
+
+#ifndef CATS_JPEG_H_P2
+#define CATS_JPEG_H_P2
 
 typedef enum cats_jpeg_status {
   CATS_JPEG_OK = 0,
@@ -68,19 +65,24 @@ typedef enum cats_jpeg_status {
   CATS_JPEG_UNSUPPORTED = -2,
   CATS_JPEG_NOMEM = -3
 } cats_jpeg_status;
+#endif /* CATS_JPEG_H_P2 */
+
+#ifndef CATS_JPEG_H_P3
+#define CATS_JPEG_H_P3
 
 static inline int cats_jpeg_decode(const void *data, size_t size, cats_jpeg_image *output);
+
 /* channels may be 1 (gray), 3 (RGB), or 4 (RGBA, alpha ignored).
    quality: 1 to 100. Output is malloc owned; on failure NULL/0. */
 static inline int cats_jpeg_encode(const unsigned char *pixels, unsigned width, unsigned height,
                                    unsigned channels, int quality,
                                    unsigned char **encoded, size_t *encoded_size);
-/* Encode sequential JPEG by default, or an SOF2 progressive JPEG using
- * DC scan followed by one AC scan per component (no refinement scans).
- * Both are native C99; no libjpeg dependency. */
-static inline int cats_jpeg_encode_progressive(const unsigned char *pixels,
-    unsigned width, unsigned height, unsigned channels, int quality,
-    unsigned char **encoded, size_t *encoded_size);
+#endif /* CATS_JPEG_H_P3 */
+
+#ifndef CATS_JPEG_H_P4
+#define CATS_JPEG_H_P4
+
+
 /* v1707: checked 8-bit DCT JPEG and frame-at-a-time MJPEG encoder.
  * Full-range planar Y,Cb,Cr input has ceil-divided chroma dimensions, no strides.
  * RGB/RGBA uses JFIF conversion and box-filtered, centered subsampling.
@@ -88,84 +90,44 @@ static inline int cats_jpeg_encode_progressive(const unsigned char *pixels,
 #define CATS_JPEG_GRAY_V1707 0u
 #define CATS_JPEG_RGB_V1707 1u
 #define CATS_JPEG_RGBA_V1707 2u
+#endif /* CATS_JPEG_H_P4 */
+
+#ifndef CATS_JPEG_H_P5
+#define CATS_JPEG_H_P5
 #define CATS_JPEG_YCBCR_V1707 3u
+#endif /* CATS_JPEG_H_P5 */
+
+#ifndef CATS_JPEG_H_P6
+#define CATS_JPEG_H_P6
 #define CATS_JPEG_444_V1707 0u
 #define CATS_JPEG_422_V1707 1u
 #define CATS_JPEG_420_V1707 2u
-typedef struct cats_jpeg_config_v1707 {
-  unsigned width, height, format, sampling, quality, progressive, restart_interval;
-} cats_jpeg_config_v1707;
-static inline size_t cats_jpeg_input_bytes_v1707(const cats_jpeg_config_v1707 *c);
-/* On failure output and size are unchanged; successful output is malloc-owned. */
-static inline int cats_jpeg_encode_ex_v1707(const uint8_t *src, size_t src_bytes,
-    const cats_jpeg_config_v1707 *c, uint8_t **out, size_t *bytes);
-typedef struct cats_mjpeg_control_v1707 {
-  unsigned quality_min, quality_max, target_bps;
-  size_t max_frame_bytes;
-} cats_mjpeg_control_v1707;
-typedef struct cats_mjpeg_stream_v1707 {
-  cats_jpeg_config_v1707 config;
-  cats_mjpeg_control_v1707 control;
-  size_t frame_bytes;
-  unsigned fps_num, fps_den, last_quality, finished, fragmented;
-  uint64_t frames, total_bytes, phase, total_wire_bytes;
-  int64_t balance_bytes;
-} cats_mjpeg_stream_v1707;
-typedef struct cats_mjpeg_packet_v1707 {
-  uint64_t frame_index, total_bytes, grant_bytes, budget_bytes;
-  int64_t balance_bytes;
-  size_t bytes, payload_bytes, init_bytes;
-  unsigned quality, trials, over_budget;
-} cats_mjpeg_packet_v1707;
-/* Baseline MJPEG, concatenated independently decodable JFIF images,
- * or single-track fragmented MOV (jpeg sample entry). Rate/cap count only
- * JPEG payload; total_wire_bytes includes all emitted container bytes.
- * No timing metadata in elementary output. Target zero
- * uses fixed quality; nonzero uses measured quality search. Hard cap failure
- * returns -4. All rejected operations preserve state and outputs. */
-static inline int cats_mjpeg_stream_init_v1707(cats_mjpeg_stream_v1707 *s,
-    const cats_jpeg_config_v1707 *c, unsigned fps_num, unsigned fps_den,
-    const cats_mjpeg_control_v1707 *r);
-/* Initialize direct Photo-JPEG fragmented MOV output. The first packet also
- * contains ftyp/moov; subsequent packets contain one moof/mdat pair. */
-static inline int cats_mjpeg_mov_stream_init_v1707(cats_mjpeg_stream_v1707 *s,
-    const cats_jpeg_config_v1707 *c, unsigned fps_num, unsigned fps_den,
-    const cats_mjpeg_control_v1707 *r);
-static inline int cats_mjpeg_stream_set_control_v1707(cats_mjpeg_stream_v1707 *s,
-    const cats_mjpeg_control_v1707 *r);
-static inline int cats_mjpeg_stream_push_v1707(cats_mjpeg_stream_v1707 *s,
-    const uint8_t *src, size_t src_bytes, uint8_t **out, size_t *bytes,
-    cats_mjpeg_packet_v1707 *meta);
-static inline int cats_mjpeg_stream_finish_v1707(cats_mjpeg_stream_v1707 *s);
-static inline void cats_jpeg_free(void *p);
-/* Extended sequential DCT (SOF1) at 12-bit precision; grayscale / RGB.
- * Input/output are uint16_t samples in the range 0..4095. JPEG is lossy.
- * Output is malloc owned; free with cats_jpeg_free(). This is separate
- * from SOF3 lossless JPEG and 8-bit baseline/progressive JPEG. */
-typedef struct cats_jpeg12_image {
-  unsigned width, height, channels; /* 1 = gray, 3 = RGB interleaved */
-  uint16_t *pixels;
-} cats_jpeg12_image;
-static inline int cats_jpeg12_encode(const uint16_t *pixels, unsigned width, unsigned height,
-                                     unsigned channels, int quality, unsigned char **encoded, size_t *encoded_size);
-/* 12-bit interleaved SOF1. Sampling: 0=4:4:4, 1=4:2:2, 2=4:2:0.
- * Only RGB accepts nonzero sampling. Chroma is box-filtered and decoded with
- * nearest-neighbor expansion. All operations are native, no JPEG SDK. */
-static inline int cats_jpeg12_encode_subsampled(const uint16_t *pixels, unsigned width,
-    unsigned height, unsigned channels, int quality, unsigned sampling,
-    unsigned char **encoded, size_t *encoded_size);
-static inline int cats_jpeg12_encode_gray(const uint16_t *pixels, unsigned width, unsigned height,
-    int quality, unsigned char **encoded, size_t *encoded_size);
-static inline int cats_jpeg12_decode(const void *source, size_t bytes, cats_jpeg12_image *result);
-/* Decode into 12-bit interleaved Y, Cb, Cr instead of RGB.
- * Subsampled chroma is nearest-neighbor expanded; preserve source colorspace. */
-static inline int cats_jpeg12_decode_ycbcr(const void *source, size_t bytes, cats_jpeg12_image *result);
-static inline int cats_jpeg12_decode_gray(const void *source, size_t bytes, cats_jpeg12_image *result);
+#endif /* CATS_JPEG_H_P6 */
 
+#ifndef CATS_JPEG_H_P7
+#define CATS_JPEG_H_P7
+
+
+#endif /* CATS_JPEG_H_P7 */
+
+#ifndef CATS_JPEG_H_P9
+#define CATS_JPEG_H_P9
+
+static inline void cats_jpeg_free(void *p);
+#endif /* CATS_JPEG_H_P9 */
+
+#ifndef CATS_JPEG_H_P10
+#define CATS_JPEG_H_P10
+
+
+#endif /* CATS_JPEG_H_P10 */
 
 #ifdef __cplusplus
 }
 #endif
+
+#ifndef CATS_JPEG_H_P11
+#define CATS_JPEG_H_P11
 
 /* SOF3 lossless JPEG (a distinct JPEG coding process, not baseline DCT).
  * Enable definitions once with CATS_JPEG_LOSSLESS_IMPLEMENTATION.
@@ -174,24 +136,20 @@ static inline int cats_jpeg12_decode_gray(const void *source, size_t bytes, cats
 #if defined(CATS_JPEG_LOSSLESS_IMPLEMENTATION) && !defined(CATS_NATIVE_LJPEG_IMPLEMENTATION)
 #define CATS_NATIVE_LJPEG_IMPLEMENTATION
 #endif
-
-/* ---- inlined from cats_native_ljpeg.h ---- */
-/* SPDX-License-Identifier: MPL-2.0 */
-/* cats_native_ljpeg.h - baseline Lossless JPEG (SOF3, JPEG process 14) decoder.
- * Original C99 single-header implementation, no external libraries, no heap.
- * Supports 2..16-bit precision, 1..4 full-resolution interleaved components,
- * Huffman DC, Ss predictors 1..7, Al point transforms and row-aligned RST.
- * No arithmetic coding, subsampling, multi-scan or JPEG-DCT support.
- * Output is uint16_t interleaved pixels; caller owns storage.
- * Define CATS_NATIVE_LJPEG_IMPLEMENTATION in one translation unit. */
-#ifndef CATS_NATIVE_LJPEG_H
-#define CATS_NATIVE_LJPEG_H
+#endif /* CATS_JPEG_H_P11 */
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#ifndef CATS_NATIVE_LJPEG_H_P1
+#define CATS_NATIVE_LJPEG_H_P1
 #define CATS_NATIVE_LJPEG_OK 0
+#endif /* CATS_NATIVE_LJPEG_H_P1 */
+
+#ifndef CATS_NATIVE_LJPEG_H_P2
+#define CATS_NATIVE_LJPEG_H_P2
 #define CATS_NATIVE_LJPEG_INVALID -1
 #define CATS_NATIVE_LJPEG_TRUNCATED -2
 #define CATS_NATIVE_LJPEG_NOSPACE -3
@@ -200,8 +158,14 @@ extern "C" {
 typedef struct cats_native_ljpeg_info {
   unsigned width, height, components, precision, predictor, point_transform, restart_interval;
 } cats_native_ljpeg_info;
+#endif /* CATS_NATIVE_LJPEG_H_P2 */
+
+#ifndef CATS_NATIVE_LJPEG_H_P3
+#define CATS_NATIVE_LJPEG_H_P3
+
 /* Inspect headers without reading the entropy data. */
 static inline int cats_native_ljpeg_parse(const uint8_t *jpeg, size_t length, cats_native_ljpeg_info *info);
+
 /* Encode an SOF3 stream with fixed canonical DC Huffman categories 0..16.
  * The stream is lossless; compressed size is not optimal. Writes one scan.
  * restart_interval = 0 or a positive multiple of width (in pixels).
@@ -211,6 +175,11 @@ static inline int cats_native_ljpeg_encode(const uint16_t *samples, unsigned wid
     unsigned components, unsigned precision, unsigned predictor,
     unsigned point_transform, unsigned restart_interval,
     uint8_t *dest, size_t cap, size_t *written);
+#endif /* CATS_NATIVE_LJPEG_H_P3 */
+
+#ifndef CATS_NATIVE_LJPEG_H_P4
+#define CATS_NATIVE_LJPEG_H_P4
+
 /* v1741: predictor 0 searches 1..7; table_policy 0=fixed, 1=also
  * shared adaptive, 2=also per-component adaptive. Point transform is exact
  * (discarded bits must be zero). Restart interval is row-aligned or zero.
@@ -219,24 +188,33 @@ typedef struct cats_jpeg_lossless_config_v1741 {
   unsigned width, height, components, precision, predictor, point_transform, restart_interval, table_policy;
   size_t max_bytes;
 } cats_jpeg_lossless_config_v1741;
+#endif /* CATS_NATIVE_LJPEG_H_P4 */
+
+#ifndef CATS_NATIVE_LJPEG_H_P5
+#define CATS_NATIVE_LJPEG_H_P5
+
 typedef struct cats_jpeg_lossless_stats_v1741 {
   size_t baseline_bytes, selected_bytes;
   unsigned predictor, table_mode, tables, trials;
 } cats_jpeg_lossless_stats_v1741;
+
 static inline int cats_jpeg_lossless_encode_adaptive_v1741(const uint16_t *samples, size_t count,
     const cats_jpeg_lossless_config_v1741 *config, uint8_t **out, size_t *bytes, cats_jpeg_lossless_stats_v1741 *stats);
+
 /* Decode an SOF3 image. output_elems counts u16 elements, NOT bytes. */
 static inline int cats_native_ljpeg_decode(const uint8_t *jpeg, size_t length, uint16_t *output, size_t output_elems, cats_native_ljpeg_info *info);
+#endif /* CATS_NATIVE_LJPEG_H_P5 */
+
 #ifdef __cplusplus
 }
 #endif
-#endif
 #ifdef CATS_NATIVE_LJPEG_IMPLEMENTATION
-#ifndef CATS_NATIVE_LJPEG_IMPLEMENTED
-#define CATS_NATIVE_LJPEG_IMPLEMENTED
 #include <string.h>
 #include <limits.h>
 #include <stdlib.h>
+
+#ifndef CATS_NATIVE_LJPEG_IMPLEMENTED_P1
+#define CATS_NATIVE_LJPEG_IMPLEMENTED_P1
 typedef struct cats_native_lj_huff {
   int32_t mincode[17], maxcode[17];
   unsigned base[17];
@@ -244,21 +222,25 @@ typedef struct cats_native_lj_huff {
   unsigned count;
   int valid;
 } cats_native_lj_huff;
+
 typedef struct cats_native_lj_ctx {
   cats_native_ljpeg_info info;
   cats_native_lj_huff tables[4];
   uint8_t ids[4], scan_ids[4], scan_tables[4];
   size_t entropy;
 } cats_native_lj_ctx;
+
 typedef struct cats_native_lj_bits {
   const uint8_t *src;
   size_t length, pos;
   unsigned cur, left;
 } cats_native_lj_bits;
+
 static unsigned cats_native_lj_be16(const uint8_t *p)
 {
   return (unsigned)((p[0] << 8) | p[1]);
 }
+
 static int cats_native_lj_huff_init(cats_native_lj_huff*h, const uint8_t*p, size_t n)
 {
   unsigned i, j, k = 0, code = 0;
@@ -286,6 +268,7 @@ static int cats_native_lj_huff_init(cats_native_lj_huff*h, const uint8_t*p, size
   h->valid = 1;
   return 0;
 }
+
 static int cats_native_lj_headers(const uint8_t*s, size_t n, cats_native_lj_ctx*ctx)
 {
   size_t pos = 2;
@@ -368,6 +351,7 @@ static int cats_native_lj_headers(const uint8_t*s, size_t n, cats_native_lj_ctx*
   }
   return CATS_NATIVE_LJPEG_TRUNCATED;
 }
+
 static int cats_native_lj_getbit(cats_native_lj_bits*b, unsigned *value)
 {
   if (!b->left) {
@@ -384,6 +368,7 @@ static int cats_native_lj_getbit(cats_native_lj_bits*b, unsigned *value)
   *value = (b->cur >> (--b->left)) & 1u;
   return 0;
 }
+
 static int cats_native_lj_getbits(cats_native_lj_bits*b, unsigned n, unsigned *v)
 {
   unsigned x = 0, bit;
@@ -396,6 +381,7 @@ static int cats_native_lj_getbits(cats_native_lj_bits*b, unsigned n, unsigned *v
   *v = x;
   return 0;
 }
+
 static int cats_native_lj_symbol(cats_native_lj_bits*b, const cats_native_lj_huff*h, unsigned*symbol)
 {
   unsigned code = 0, i, bit;
@@ -413,10 +399,12 @@ static int cats_native_lj_symbol(cats_native_lj_bits*b, const cats_native_lj_huf
   }
   return CATS_NATIVE_LJPEG_INVALID;
 }
+
 static int cats_native_lj_half_floor(int v)
 {
   return v >= 0 ? v / 2 : -((1 - v) / 2);
 }
+
 static int cats_native_lj_predict(unsigned pred, int a, int b, int c)
 {
   switch (pred) {
@@ -436,6 +424,7 @@ static int cats_native_lj_predict(unsigned pred, int a, int b, int c)
     return (a + b) / 2;
   }
 }
+
 static int cats_native_lj_restart(cats_native_lj_bits*b, unsigned rst)
 {
   /* Only restart intervals aligned to whole rows are accepted. */
@@ -445,6 +434,11 @@ static int cats_native_lj_restart(cats_native_lj_bits*b, unsigned rst)
   b->pos += 2;
   return 0;
 }
+#endif /* CATS_NATIVE_LJPEG_IMPLEMENTED_P1 */
+
+#ifndef CATS_NATIVE_LJPEG_IMPLEMENTED_P2
+#define CATS_NATIVE_LJPEG_IMPLEMENTED_P2
+
 static inline int cats_native_ljpeg_parse(const uint8_t*s, size_t n, cats_native_ljpeg_info*info)
 {
   cats_native_lj_ctx c;
@@ -455,6 +449,7 @@ static inline int cats_native_ljpeg_parse(const uint8_t*s, size_t n, cats_native
   *info = c.info;
   return 0;
 }
+
 static inline int cats_native_ljpeg_decode(const uint8_t*s, size_t n, uint16_t*out, size_t count, cats_native_ljpeg_info*info)
 {
   cats_native_lj_ctx ctx;
@@ -525,12 +520,17 @@ static inline int cats_native_ljpeg_decode(const uint8_t*s, size_t n, uint16_t*o
   if (info) * info = ctx.info;
   return 0;
 }
+#endif /* CATS_NATIVE_LJPEG_IMPLEMENTED_P2 */
+
+#ifndef CATS_NATIVE_LJPEG_IMPLEMENTED_P3
+#define CATS_NATIVE_LJPEG_IMPLEMENTED_P3
 
 typedef struct cats_native_lj_writer {
   uint8_t *dst;
   size_t cap, pos;
   unsigned bit_acc, bits;
 } cats_native_lj_writer;
+
 static int cats_native_lj_emit(cats_native_lj_writer*w, unsigned b)
 {
   if (w->pos >= w->cap)return CATS_NATIVE_LJPEG_NOSPACE;
@@ -538,6 +538,7 @@ static int cats_native_lj_emit(cats_native_lj_writer*w, unsigned b)
   w->pos++;
   return 0;
 }
+
 static int cats_native_lj_data_byte(cats_native_lj_writer*w, unsigned b)
 {
   int rc = cats_native_lj_emit(w, b);
@@ -545,6 +546,7 @@ static int cats_native_lj_data_byte(cats_native_lj_writer*w, unsigned b)
   if (b == 255)return cats_native_lj_emit(w, 0);
   return 0;
 }
+
 static int cats_native_lj_write_bits(cats_native_lj_writer*w, unsigned n, unsigned v)
 {
   unsigned i;
@@ -561,11 +563,13 @@ static int cats_native_lj_write_bits(cats_native_lj_writer*w, unsigned n, unsign
   }
   return 0;
 }
+
 static int cats_native_lj_byte_align(cats_native_lj_writer*w)
 {
   if (w->bits)return cats_native_lj_write_bits(w, 8 - w->bits, (1u << (8 - w->bits)) - 1u);
   return 0;
 }
+
 static int cats_native_lj_seg(cats_native_lj_writer*w, unsigned marker, const uint8_t*s, size_t n)
 {
   size_t i;
@@ -578,6 +582,11 @@ static int cats_native_lj_seg(cats_native_lj_writer*w, unsigned marker, const ui
   for (i = 0; i < n; i++)if ((rc = cats_native_lj_emit(w, s[i])))return rc;
   return 0;
 }
+#endif /* CATS_NATIVE_LJPEG_IMPLEMENTED_P3 */
+
+#ifndef CATS_NATIVE_LJPEG_IMPLEMENTED_P4
+#define CATS_NATIVE_LJPEG_IMPLEMENTED_P4
+
 static inline int cats_native_ljpeg_encode(const uint16_t*pcm, unsigned width, unsigned height, unsigned nc, unsigned precision, unsigned predictor,
     unsigned pt, unsigned restart_interval, uint8_t*dst, size_t cap, size_t*written)
 {
@@ -674,6 +683,10 @@ static inline int cats_native_ljpeg_encode(const uint16_t*pcm, unsigned width, u
   *written = wr.pos;
   return 0;
 }
+#endif /* CATS_NATIVE_LJPEG_IMPLEMENTED_P4 */
+
+#ifndef CATS_NATIVE_LJPEG_IMPLEMENTED_P5
+#define CATS_NATIVE_LJPEG_IMPLEMENTED_P5
 
 /* v1741: count the exact stuffed SOF3 bytes for each candidate, then emit
  * only the winner. The Huffman tree includes a pseudo-symbol to reserve the
@@ -683,6 +696,7 @@ typedef struct cats_lj_table_v1741 {
   uint16_t code[17];
   unsigned n;
 } cats_lj_table_v1741;
+
 static int cats_lj_make_table_v1741(const uint64_t freq[17], cats_lj_table_v1741*t, int fixed)
 {
   uint64_t weight[35] = {0};
@@ -767,6 +781,7 @@ static int cats_lj_make_table_v1741(const uint64_t freq[17], cats_lj_table_v1741
   t->n = k;
   return k == n ? 0 : CATS_NATIVE_LJPEG_INVALID;
 }
+
 static int cats_lj_residual_v1741(const uint16_t*p, const cats_jpeg_lossless_config_v1741*c, unsigned x, unsigned y, unsigned ch, unsigned pred, unsigned row, unsigned*cat)
 {
   size_t stride = (size_t)c->width * c->components, k = (size_t)y * stride + (size_t)x * c->components + ch;
@@ -783,6 +798,7 @@ static int cats_lj_residual_v1741(const uint16_t*p, const cats_jpeg_lossless_con
   }
   return diff;
 }
+
 static int cats_lj_candidate_v1741(const uint16_t*p, const cats_jpeg_lossless_config_v1741*c, unsigned pred, unsigned mode, const cats_lj_table_v1741*t, uint8_t*dst, size_t cap, size_t*size)
 {
   cats_native_lj_writer w;
@@ -850,6 +866,11 @@ static int cats_lj_candidate_v1741(const uint16_t*p, const cats_jpeg_lossless_co
   *size = w.pos;
   return 0;
 }
+#endif /* CATS_NATIVE_LJPEG_IMPLEMENTED_P5 */
+
+#ifndef CATS_NATIVE_LJPEG_IMPLEMENTED_P6
+#define CATS_NATIVE_LJPEG_IMPLEMENTED_P6
+
 static inline int cats_jpeg_lossless_encode_adaptive_v1741(const uint16_t*p, size_t samples, const cats_jpeg_lossless_config_v1741*c, uint8_t**out, size_t*bytes, cats_jpeg_lossless_stats_v1741*stats)
 {
   cats_lj_table_v1741 t[4], best[4];
@@ -915,14 +936,16 @@ static inline int cats_jpeg_lossless_encode_adaptive_v1741(const uint16_t*p, siz
   if (stats) * stats = st;
   return 0;
 }
-
+#endif /* CATS_NATIVE_LJPEG_IMPLEMENTED_P6 */
 #endif
-#endif
 
+#ifndef CATS_JPEG_H_P12
+#define CATS_JPEG_H_P12
 
 /* ---- end cats_native_ljpeg.h ---- */
 
 typedef cats_native_ljpeg_info cats_jpeg_lossless_info;
+
 static inline int cats_jpeg_lossless_encode(const uint16_t *samples,
     unsigned width, unsigned height, unsigned channels, unsigned precision,
     unsigned predictor, unsigned point_transform, unsigned restart_interval,
@@ -931,11 +954,13 @@ static inline int cats_jpeg_lossless_encode(const uint16_t *samples,
   return cats_native_ljpeg_encode(samples, width, height, channels, precision, predictor,
                                   point_transform, restart_interval, dst, capacity, written);
 }
+
 static inline int cats_jpeg_lossless_decode(const uint8_t *src, size_t bytes,
     uint16_t *dst, size_t capacity_samples, cats_jpeg_lossless_info *info)
 {
   return cats_native_ljpeg_decode(src, bytes, dst, capacity_samples, info);
 }
+#endif /* CATS_JPEG_H_P12 */
 
 /* v1742: classic TIFF/DNG raw writer and bounded raw-strip reader. The SOF3
  * implementation above is the single canonical JPEG compression core.
@@ -946,719 +971,37 @@ static inline int cats_jpeg_lossless_decode(const uint8_t *src, size_t bytes,
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#ifndef CATS_JPEG_H_P13
+#define CATS_JPEG_H_P13
 #define CATS_DNG_MONO_V1742 0u
 #define CATS_DNG_RGB_V1742 1u
 #define CATS_DNG_RGGB_V1742 2u
 #define CATS_DNG_BGGR_V1742 3u
 #define CATS_DNG_GRBG_V1742 4u
 #define CATS_DNG_GBRG_V1742 5u
-/* compression: 0=uncompressed, 1=SOF3, 2=smallest complete file.
- * Raw values are right-aligned uint16_t, tight interleaved rows. Color
- * requires actual caller-supplied XYZ-to-camera calibration and neutral.
- * black[]: CFA row-major sites or linear channels; white[] per sample.
- * rows_per_strip=0 selects 64 (or height if smaller).
- * fps_num/fps_den both zero omit the optional CinemaDNG FrameRate tag. */
-typedef struct cats_dng_config_v1742 {
-  unsigned width, height, precision, layout, rows_per_strip, compression;
-  unsigned predictor, table_policy, group_cfa, orientation;
-  uint32_t black[4], white[3];
-  const char *camera_model;
-  unsigned illuminant;
-  int32_t color_matrix[9];
-  uint32_t matrix_den, neutral[3], neutral_den;
-  uint32_t fps_num, fps_den;
-  size_t max_bytes;
-} cats_dng_config_v1742;
-typedef struct cats_dng_stats_v1742 {
-  size_t bytes, raw_bytes, jpeg_bytes;
-  unsigned strips, compression, grouped_strips;
-} cats_dng_stats_v1742;
-typedef struct cats_dng_info_v1742 {
-  unsigned width, height, precision, components, layout, compression, rows_per_strip, orientation;
-} cats_dng_info_v1742;
-/* The writer and reader allocate their result with malloc. The caller frees
- * it. Output arguments and reports are untouched on error. Reader accepts
- * single-IFD contiguous unsigned raw strips, not arbitrary DNG/TIFF. */
-typedef struct cats_dng_tag_v1742 {
-  uint16_t tag, type;
-  uint32_t count;
-  const uint8_t *external;
-  uint8_t data[72];
-} cats_dng_tag_v1742;
-typedef struct cats_dng_strip_v1742 {
-  uint8_t *data;
-  size_t bytes;
-  unsigned grouped;
-} cats_dng_strip_v1742;
-static inline void cats_dng_w16_v1742(uint8_t*p, uint32_t v)
-{
-  p[0] = (uint8_t)v;
-  p[1] = (uint8_t)(v >> 8);
-}
-static inline void cats_dng_w32_v1742(uint8_t*p, uint32_t v)
-{
-  cats_dng_w16_v1742(p, v);
-  cats_dng_w16_v1742(p + 2, v >> 16);
-}
-static inline uint32_t cats_dng_r16_v1742(const uint8_t*p, int be)
-{
-  return be ? ((uint32_t)p[0] << 8) | p[1] : ((uint32_t)p[1] << 8) | p[0];
-}
-static inline uint32_t cats_dng_r32_v1742(const uint8_t*p, int be)
-{
-  return be ? (cats_dng_r16_v1742(p, 1) << 16) | cats_dng_r16_v1742(p + 2, 1) : (cats_dng_r16_v1742(p + 2, 0) << 16) | cats_dng_r16_v1742(p, 0);
-}
-static inline unsigned cats_dng_type_v1742(unsigned t)
-{
-  return t == 1 || t == 2 ? 1u : t == 3 ? 2u : t == 4 ? 4u : t == 5 || t == 10 ? 8u : 0u;
-}
-static inline cats_dng_tag_v1742 *cats_dng_add_v1742(cats_dng_tag_v1742*t, unsigned *nt, unsigned tag, unsigned type, unsigned count)
-{
-  cats_dng_tag_v1742 *p = t + (*nt)++;
-  memset(p, 0, sizeof(*p));
-  p->tag = (uint16_t)tag;
-  p->type = (uint16_t)type;
-  p->count = count;
-  return p;
-}
-static inline void cats_dng_num_v1742(cats_dng_tag_v1742*t, unsigned*nt, unsigned tag, unsigned type, uint32_t v)
-{
-  cats_dng_tag_v1742*p = cats_dng_add_v1742(t, nt, tag, type, 1);
-  cats_dng_w32_v1742(p->data, v);
-}
-static inline void cats_dng_array_v1742(cats_dng_tag_v1742*t, unsigned*nt, unsigned tag, unsigned type, const uint32_t*v, unsigned n)
-{
-  cats_dng_tag_v1742*p = cats_dng_add_v1742(t, nt, tag, type, n);
-  unsigned i, s = cats_dng_type_v1742(type);
-  for (i = 0; i < n; i++) {
-    if (s == 1)p->data[i] = (uint8_t)v[i];
-    else if (s == 2)cats_dng_w16_v1742(p->data + 2 * i, v[i]);
-    else cats_dng_w32_v1742(p->data + 4 * i, v[i]);
-  }
-}
-static inline int cats_dng_addsize_v1742(size_t *v, size_t n)
-{
-  if (n > UINT32_MAX - *v)return -1;
-  *v += n;
-  return 0;
-}
-static inline int cats_dng_padsize_v1742(size_t *v, size_t n)
-{
-  return cats_dng_addsize_v1742(v, n) || cats_dng_addsize_v1742(v, n & 1u);
-}
-static inline const uint8_t *cats_dng_bayer_v1742(unsigned layout)
-{
-  static const uint8_t pat[4][4] = {{0, 1, 1, 2}, {2, 1, 1, 0}, {1, 0, 2, 1}, {1, 2, 0, 1}};
-  return pat[layout - 2];
-}
-static inline void cats_dng_pack_v1742(uint8_t*out, const uint16_t*p, size_t n, unsigned bits)
-{
-  size_t i, k = 0;
-  unsigned used = 0, acc = 0;
-  if (bits == 16) {
-    for (i = 0; i < n; i++)cats_dng_w16_v1742(out + 2 * i, p[i]);
-    return;
-  }
-  for (i = 0; i < n; i++) {
-    acc = (acc << bits) | p[i];
-    used += bits;
-    while (used >= 8) {
-      used -= 8;
-      out[k++] = (uint8_t)(acc >> used);
-    }
-  }
-  if (used)out[k] = (uint8_t)(acc << (8 - used));
-}
-static inline void cats_dng_unpack_v1742(uint16_t*out, const uint8_t*p, size_t n, unsigned bits, int be)
-{
-  size_t i, k = 0;
-  unsigned used = 0, acc = 0, mask = (1u << bits) -1u;
-  if (bits == 16) {
-    for (i = 0; i < n; i++)out[i] = (uint16_t)cats_dng_r16_v1742(p + 2 * i, be);
-    return;
-  }
-  for (i = 0; i < n; i++) {
-    while (used < bits) {
-      acc = (acc << 8) | p[k++];
-      used += 8;
-    }
-    used -= bits;
-    out[i] = (uint16_t)((acc >> used)&mask);
-  }
-}
+
+
 /* v1743: shared strip/tile writer. Tile dimensions are multiples of 16;
  * the complete padded tile is coded. Edge extension preserves CFA phase
  * whenever that phase is present in the image. */
 #define CATS_DNG_MAX_TILE_SAMPLES_V1743 (16u*1024u*1024u)
-static inline void cats_dng_tile_copy_v1743(uint16_t*dst, const uint16_t*src, unsigned w, unsigned h, unsigned nc, unsigned cfa, unsigned x, unsigned y, unsigned tw, unsigned th)
-{
-  unsigned i, j, sx, sy;
-  size_t dr = (size_t)tw * nc, sr = (size_t)w * nc;
-  for (j = 0; j < th; j++) {
-    sy = y + j;
-    if (sy >= h) {
-      sy = h - 1;
-      if (cfa && h > 1 && ((sy ^ (y + j)) & 1u))sy--;
-    }
-    for (i = 0; i < tw; i++) {
-      sx = x + i;
-      if (sx >= w) {
-        sx = w - 1;
-        if (cfa && w > 1 && ((sx ^ (x + i)) & 1u))sx--;
-      }
-      memcpy(dst + (size_t)j * dr + (size_t)i * nc, src + (size_t)sy * sr + (size_t)sx * nc, nc * sizeof(uint16_t));
-    }
-  }
-}
-static inline int cats_dng_encode_storage_internal_v1743(const uint16_t*pixels, size_t samples, const cats_dng_config_v1742*c, unsigned tw, unsigned th, uint8_t**out, size_t*bytes, cats_dng_stats_v1742*report)
-{
-  cats_dng_tag_v1742 tags[40],*tag;
-  cats_dng_strip_v1742 *strips = NULL;
-  cats_dng_stats_v1742 st;
-  uint8_t *arr = NULL,*dest = NULL;
-  uint16_t *tile = NULL;
-  unsigned nc, cfa, nblack, rows, ns, i, j, y, x, across = 1, nt = 0, compression = 1, groups = 0;
-  size_t row, rb, need, blockrow, blockneed, rawsize = 0, jpegsize = 0, meta, full, at, modeln;
-  uint32_t a[9];
-  int rc = CATS_NATIVE_LJPEG_INVALID;
-  if (!pixels || !c || !out || !bytes || !c->camera_model || !c->width || !c->height || c->width > 65535 || c->height > 65535 || c->precision < 8 || c->precision > 16 || c->layout > 5 || c->compression > 2 || c->predictor > 7 || c->table_policy > 2 || c->group_cfa > 1 || c->orientation < 1||c->orientation > 8)return rc;
-  for (modeln = 0; modeln < 128 && c->camera_model[modeln]; modeln++)if ((unsigned char)c->camera_model[modeln] < 32||(unsigned char)c->camera_model[modeln] > 126)return rc;
-  if (!modeln || modeln == 128)return rc;
-  modeln++;
-  cfa = c->layout >= 2;
-  nc = c->layout == 1 ? 3u : 1u;
-  nblack = cfa ? 4u : nc;
-  if (c->layout != 0) {
-    double m[9], det;
-    if (!c->matrix_den || c->matrix_den > INT32_MAX || !c->neutral_den || !c->neutral[0] || !c->neutral[1] || !c->neutral[2] || !c->illuminant || c->illuminant > 254)return rc;
-    for (i = 0; i < 9; i++)m[i] = (double)c->color_matrix[i] / c->matrix_den;
-    det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
-    if (det == 0.0)return rc;
-  }
-  if ((!c->fps_num) != (!c->fps_den) || c->fps_num > INT32_MAX || c->fps_den > INT32_MAX)return rc;
-  for (i = 0; i < nc; i++)if (!c->white[i] || c->white[i] >= (1u << c->precision))return rc;
-  for (i = 0; i < nblack; i++)if (c->black[i] >= c->white[cfa ? 0 : i])return rc;
-  if (tw || th) {
-    if (!tw || !th || tw > 65520 || th > 65520 || (tw & 15u) || (th & 15u) || c->rows_per_strip)return rc;
-    rows = th;
-    across = (c->width + tw - 1) / tw;
-  } else {
-    rows = c->rows_per_strip ? c->rows_per_strip : (c->height < 64 ? c->height : 64u);
-    if (rows > c->height || (cfa && rows < c->height && (rows & 1u)))return rc;
-  }
-  row = (size_t)c->width * nc;
-  if (row > SIZE_MAX / c->height || row > SIZE_MAX / c->precision)return CATS_NATIVE_LJPEG_OVERFLOW;
-  need = row * c->height;
-  if (need != samples || need > SIZE_MAX / 2)return rc;
-  blockrow = tw ? (size_t)tw * nc : row;
-  if (blockrow > SIZE_MAX / rows || blockrow > (SIZE_MAX - 7u) / c->precision)return CATS_NATIVE_LJPEG_OVERFLOW;
-  blockneed = blockrow * rows;
-  if (tw && blockneed > CATS_DNG_MAX_TILE_SAMPLES_V1743)return CATS_NATIVE_LJPEG_NOSPACE;
-  rb = (blockrow * c->precision + 7u) / 8u;
-  ns = across * ((c->height + rows - 1) / rows);
-  if (rb > SIZE_MAX / rows)return CATS_NATIVE_LJPEG_OVERFLOW;
-  if (tw && ((uint64_t)rb * rows * ns > UINT32_MAX))return CATS_NATIVE_LJPEG_OVERFLOW;
-  for (at = 0; at < need; at++)if (pixels[at] >= (1u << c->precision))return rc;
-  if (tw) {
-    tile = (uint16_t*)malloc(blockneed * sizeof(uint16_t));
-    if (!tile)return CATS_NATIVE_LJPEG_NOSPACE;
-  }
-  memset(&st, 0, sizeof(st));
-  strips = (cats_dng_strip_v1742*)calloc(ns, sizeof(*strips));
-  arr = (uint8_t*)malloc((size_t)ns * 8);
-  if (!strips || !arr) {
-    rc = CATS_NATIVE_LJPEG_NOSPACE;
-    goto done;
-  }
-  for (i = 0; i < ns; i++) {
-    unsigned h;
-    size_t raw;
-    const uint16_t *block;
-    y = (i / across) * rows;
-    x = tw ? (i % across) * tw : 0;
-    h = tw ? rows : (c->height - y < rows ? c->height - y : rows);
-    if (tw) {
-      cats_dng_tile_copy_v1743(tile, pixels, c->width, c->height, nc, cfa, x, y, tw, th);
-      block = tile;
-    } else block = pixels + (size_t)y * row;
-    if (rb > SIZE_MAX / h) {
-      rc = CATS_NATIVE_LJPEG_OVERFLOW;
-      goto done;
-    }
-    raw = rb * h;
-    if (cats_dng_padsize_v1742(&rawsize, raw)) {
-      rc = CATS_NATIVE_LJPEG_OVERFLOW;
-      goto done;
-    }
-    if (c->compression) {
-      cats_jpeg_lossless_config_v1741 jcfg;
-      uint8_t *alt = NULL;
-      size_t an = 0;
-      memset(&jcfg, 0, sizeof(jcfg));
-      jcfg.width = tw ? tw : c->width;
-      jcfg.height = h;
-      jcfg.components = nc;
-      jcfg.precision = c->precision;
-      jcfg.predictor = c->predictor;
-      jcfg.table_policy = c->table_policy;
-      rc = cats_jpeg_lossless_encode_adaptive_v1741(block, blockrow * h, &jcfg, &strips[i].data, &strips[i].bytes, NULL);
-      if (rc)goto done;
-      if (cfa && c->group_cfa && !(jcfg.width & 1u)) {
-        jcfg.width /= 2;
-        jcfg.components = 2;
-        rc = cats_jpeg_lossless_encode_adaptive_v1741(block, blockrow * h, &jcfg, &alt, &an, NULL);
-        if (rc) {
-          free(alt);
-          goto done;
-        }
-        if (an < strips[i].bytes) {
-          free(strips[i].data);
-          strips[i].data = alt;
-          strips[i].bytes = an;
-          strips[i].grouped = 1;
-          groups++;
-        } else free(alt);
-      }
-      if (cats_dng_padsize_v1742(&jpegsize, strips[i].bytes)) {
-        rc = CATS_NATIVE_LJPEG_OVERFLOW;
-        goto done;
-      }
-    }
-  }
-  if (c->compression == 1 || (c->compression == 2 && jpegsize < rawsize))compression = 7;
-  /* Sorted IFD0, with the raw image itself in the first directory. */
-  cats_dng_num_v1742(tags, &nt, 254, 4, 0);
-  cats_dng_num_v1742(tags, &nt, 256, 4, c->width);
-  cats_dng_num_v1742(tags, &nt, 257, 4, c->height);
-  for (i = 0; i < nc; i++)a[i] = c->precision;
-  cats_dng_array_v1742(tags, &nt, 258, 3, a, nc);
-  cats_dng_num_v1742(tags, &nt, 259, 3, compression);
-  cats_dng_num_v1742(tags, &nt, 262, 3, cfa ? 32803 : 34892);
-  if (!tw) {
-    tag = cats_dng_add_v1742(tags, &nt, 273, 4, ns);
-    tag->external = arr;
-  }
-  cats_dng_num_v1742(tags, &nt, 274, 3, c->orientation);
-  cats_dng_num_v1742(tags, &nt, 277, 3, nc);
-  if (!tw) {
-    cats_dng_num_v1742(tags, &nt, 278, 4, rows);
-    tag = cats_dng_add_v1742(tags, &nt, 279, 4, ns);
-    tag->external = arr + (size_t)ns * 4;
-  }
-  cats_dng_num_v1742(tags, &nt, 284, 3, 1);
-  if (tw) {
-    cats_dng_num_v1742(tags, &nt, 322, 4, tw);
-    cats_dng_num_v1742(tags, &nt, 323, 4, th);
-    tag = cats_dng_add_v1742(tags, &nt, 324, 4, ns);
-    tag->external = arr;
-    tag = cats_dng_add_v1742(tags, &nt, 325, 4, ns);
-    tag->external = arr + (size_t)ns * 4;
-  }
-  for (i = 0; i < nc; i++)a[i] = 1;
-  cats_dng_array_v1742(tags, &nt, 339, 3, a, nc);
-  if (cfa) {
-    a[0] = a[1] = 2;
-    cats_dng_array_v1742(tags, &nt, 33421, 3, a, 2);
-    tag = cats_dng_add_v1742(tags, &nt, 33422, 1, 4);
-    memcpy(tag->data, cats_dng_bayer_v1742(c->layout), 4);
-  }
-  /* Version 1.4 for this restricted integer DNG subset. */
-  cats_dng_num_v1742(tags, &nt, 50706, 1, 0);
-  tags[nt - 1].count = 4;
-  tags[nt - 1].data[0] = 1;
-  tags[nt - 1].data[1] = 4;
-  cats_dng_num_v1742(tags, &nt, 50707, 1, 0);
-  tags[nt - 1].count = 4;
-  tags[nt - 1].data[0] = 1;
-  tags[nt - 1].data[1] = 4;
-  tag = cats_dng_add_v1742(tags, &nt, 50708, 2, (unsigned)modeln);
-  tag->external = (const uint8_t*)c->camera_model;
-  if (cfa) {
-    a[0] = 0;
-    a[1] = 1;
-    a[2] = 2;
-    cats_dng_array_v1742(tags, &nt, 50710, 1, a, 3);
-    cats_dng_num_v1742(tags, &nt, 50711, 3, 1);
-  }
-  a[0] = a[1] = cfa ? 2u : 1u;
-  cats_dng_array_v1742(tags, &nt, 50713, 3, a, 2);
-  cats_dng_array_v1742(tags, &nt, 50714, 4, c->black, nblack);
-  cats_dng_array_v1742(tags, &nt, 50717, 4, c->white, nc);
-  tag = cats_dng_add_v1742(tags, &nt, 50718, 5, 2);
-  for (i = 0; i < 4; i++)cats_dng_w32_v1742(tag->data + 4 * i, 1);
-  a[0] = a[1] = 0;
-  cats_dng_array_v1742(tags, &nt, 50719, 4, a, 2);
-  a[0] = c->width;
-  a[1] = c->height;
-  cats_dng_array_v1742(tags, &nt, 50720, 4, a, 2);
-  if (c->layout) {
-    tag = cats_dng_add_v1742(tags, &nt, 50721, 10, 9);
-    for (i = 0; i < 9; i++) {
-      cats_dng_w32_v1742(tag->data + 8 * i, (uint32_t)c->color_matrix[i]);
-      cats_dng_w32_v1742(tag->data + 8 * i + 4, c->matrix_den);
-    }
-    tag = cats_dng_add_v1742(tags, &nt, 50728, 5, 3);
-    for (i = 0; i < 3; i++) {
-      cats_dng_w32_v1742(tag->data + 8 * i, c->neutral[i]);
-      cats_dng_w32_v1742(tag->data + 8 * i + 4, c->neutral_den);
-    }
-    cats_dng_num_v1742(tags, &nt, 50778, 3, c->illuminant);
-  }
-  a[0] = a[1] = 0;
-  a[2] = c->height;
-  a[3] = c->width;
-  cats_dng_array_v1742(tags, &nt, 50829, 4, a, 4);
-  if (c->fps_num) {
-    tag = cats_dng_add_v1742(tags, &nt, 51044, 10, 1);
-    cats_dng_w32_v1742(tag->data, c->fps_num);
-    cats_dng_w32_v1742(tag->data + 4, c->fps_den);
-  }
-  meta = 8u+2u+12u * nt + 4u;
-  for (i = 0; i < nt; i++) {
-    size_t len = (size_t)tags[i].count * cats_dng_type_v1742(tags[i].type);
-    if (len > 4 && cats_dng_padsize_v1742(&meta, len)) {
-      rc = CATS_NATIVE_LJPEG_OVERFLOW;
-      goto done;
-    }
-  }
-  full = meta;
-  if (cats_dng_addsize_v1742(&full, compression == 7 ? jpegsize : rawsize)) {
-    rc = CATS_NATIVE_LJPEG_OVERFLOW;
-    goto done;
-  }
-  if (c->max_bytes && full > c->max_bytes) {
-    rc = CATS_NATIVE_LJPEG_NOSPACE;
-    goto done;
-  }
-  dest = (uint8_t*)calloc(full, 1);
-  if (!dest) {
-    rc = CATS_NATIVE_LJPEG_NOSPACE;
-    goto done;
-  }
-  at = meta;
-  for (i = 0; i < ns; i++) {
-    unsigned h;
-    size_t len;
-    const uint16_t*block;
-    y = (i / across) * rows;
-    x = tw ? (i % across) * tw : 0;
-    h = tw ? rows : (c->height - y < rows ? c->height - y : rows);
-    len = compression == 7 ? strips[i].bytes : rb * h;
-    cats_dng_w32_v1742(arr + 4 * i, (uint32_t)at);
-    cats_dng_w32_v1742(arr + 4 * ns + 4 * i, (uint32_t)len);
-    if (compression == 7)memcpy(dest + at, strips[i].data, len);
-    else {
-      if (tw) {
-        cats_dng_tile_copy_v1743(tile, pixels, c->width, c->height, nc, cfa, x, y, tw, th);
-        block = tile;
-      } else block = pixels + (size_t)y * row;
-      for (j = 0; j < h; j++)cats_dng_pack_v1742(dest + at + j * rb, block + j * blockrow, blockrow, c->precision);
-    }
-    at += len + (len & 1u);
-  }
-  dest[0] = dest[1] = 'I';
-  cats_dng_w16_v1742(dest + 2, 42);
-  cats_dng_w32_v1742(dest + 4, 8);
-  cats_dng_w16_v1742(dest + 8, nt);
-  at = 8u+2u+12u * nt + 4u;
-  for (i = 0; i < nt; i++) {
-    uint8_t *e = dest + 10u+12u * i;
-    size_t len = (size_t)tags[i].count * cats_dng_type_v1742(tags[i].type);
-    const uint8_t *src = tags[i].external ? tags[i].external : tags[i].data;
-    cats_dng_w16_v1742(e, tags[i].tag);
-    cats_dng_w16_v1742(e + 2, tags[i].type);
-    cats_dng_w32_v1742(e + 4, tags[i].count);
-    if (len <= 4)memcpy(e + 8, src, len);
-    else {
-      cats_dng_w32_v1742(e + 8, (uint32_t)at);
-      memcpy(dest + at, src, len);
-      at += len + (len & 1u);
-    }
-  }
-  st.bytes = full;
-  st.raw_bytes = rawsize;
-  st.jpeg_bytes = jpegsize;
-  st.strips = ns;
-  st.compression = compression;
-  st.grouped_strips = compression == 7 ? groups : 0;
-  *out = dest;
-  *bytes = full;
-  if (report) * report = st;
-  dest = NULL;
-  rc = 0;
-done: if (strips)for (i = 0; i < ns; i++)free(strips[i].data);
-  free(strips);
-  free(arr);
-  free(dest);
-  free(tile);
-  return rc;
-}
-/* Existing ABI/API and strip output remain unchanged. For tiled output,
- * report.strips is the number of tiles (storage blocks). */
-static inline int cats_dng_encode_v1742(const uint16_t*pixels, size_t samples, const cats_dng_config_v1742*c, uint8_t**out, size_t*bytes, cats_dng_stats_v1742*report)
-{
-  return cats_dng_encode_storage_internal_v1743(pixels, samples, c, 0, 0, out, bytes, report);
-}
-static inline int cats_dng_encode_tiled_v1743(const uint16_t*pixels, size_t samples, const cats_dng_config_v1742*c, unsigned tw, unsigned th, uint8_t**out, size_t*bytes, cats_dng_stats_v1742*report)
-{
-  if (!tw || !th)return CATS_NATIVE_LJPEG_INVALID;
-  return cats_dng_encode_storage_internal_v1743(pixels, samples, c, tw, th, out, bytes, report);
-}
-/* Compare two complete files, including IFD arrays and all edge padding.
- * Both candidates must be valid/encodable; tie chooses the strip layout.
- * Keep the existing compression policy in both candidates. */
-typedef struct cats_dng_layout_stats_v1743 {
-  cats_dng_stats_v1742 selected;
-  size_t strip_bytes, tiled_bytes;
-  unsigned tile_width, tile_height;
-} cats_dng_layout_stats_v1743;
-static inline int cats_dng_encode_adaptive_layout_v1743(const uint16_t*pixels, size_t samples, const cats_dng_config_v1742*c, unsigned tw, unsigned th, uint8_t**out, size_t*bytes, cats_dng_layout_stats_v1743*report)
-{
-  cats_dng_config_v1742 cfg;
-  cats_dng_stats_v1742 ss, ts;
-  cats_dng_layout_stats_v1743 st;
-  uint8_t *strip = NULL,*tile = NULL;
-  size_t sn = 0, tn = 0;
-  int rc;
-  if (!c || !out || !bytes || !tw || !th)return CATS_NATIVE_LJPEG_INVALID;
-  cfg = *c;
-  cfg.max_bytes = 0;
-  rc = cats_dng_encode_v1742(pixels, samples, &cfg, &strip, &sn, &ss);
-  if (rc)goto done;
-  cfg.rows_per_strip = 0;
-  rc = cats_dng_encode_tiled_v1743(pixels, samples, &cfg, tw, th, &tile, &tn, &ts);
-  if (rc)goto done;
-  if (c->max_bytes && (sn < tn ? sn : tn) > c->max_bytes) {
-    rc = CATS_NATIVE_LJPEG_NOSPACE;
-    goto done;
-  }
-  memset(&st, 0, sizeof(st));
-  st.strip_bytes = sn;
-  st.tiled_bytes = tn;
-  if (tn < sn) {
-    st.selected = ts;
-    st.tile_width = tw;
-    st.tile_height = th;
-    *out = tile;
-    *bytes = tn;
-    tile = NULL;
-  } else {
-    st.selected = ss;
-    *out = strip;
-    *bytes = sn;
-    strip = NULL;
-  }
-  if (report) * report = st;
-  rc = 0;
-done: free(strip);
-  free(tile);
-  return rc;
-}
-/* Bounded first-IFD parser for this raw subset. Unknown tags are ignored;
- * no traversal of preview IFDs, SubIFDs, linearization or opcodes. */
-typedef struct cats_dng_field_v1742 {
-  const uint8_t *p;
-  unsigned type;
-  uint32_t count;
-} cats_dng_field_v1742;
-static inline int cats_dng_field_read_v1742(const uint8_t*src, size_t len, const uint8_t*e, int be, cats_dng_field_v1742*f)
-{
-  uint32_t off;
-  size_t n;
-  unsigned s;
-  f->type = cats_dng_r16_v1742(e + 2, be);
-  f->count = cats_dng_r32_v1742(e + 4, be);
-  s = cats_dng_type_v1742(f->type);
-  if (!s || !f->count || f->count > SIZE_MAX / s)return -1;
-  n = (size_t)f->count * s;
-  if (n <= 4)f->p = e + 8;
-  else {
-    off = cats_dng_r32_v1742(e + 8, be);
-    if (off > len || n > len - off)return -1;
-    f->p = src + off;
-  }
-  return 0;
-}
-static inline uint32_t cats_dng_val_v1742(const cats_dng_field_v1742*f, unsigned i, int be)
-{
-  return f->type == 3 ? cats_dng_r16_v1742(f->p + 2u * i, be) : f->type == 4 ? cats_dng_r32_v1742(f->p + 4u * i, be) : f->p[i];
-}
-static inline int cats_dng_unsigned_v1742(const cats_dng_field_v1742*f)
-{
-  return f->type == 3 || f->type == 4;
-}
-typedef struct cats_dng_storage_info_v1743 {
-  cats_dng_info_v1742 raw;
-  unsigned tile_width, tile_height, blocks;
-} cats_dng_storage_info_v1743;
-static inline int cats_dng_decode_storage_internal_v1743(const uint8_t*src, size_t len, size_t max_samples, size_t max_tile_samples, int allow_tiles, uint16_t**out, size_t*count, cats_dng_storage_info_v1743*report)
-{
-  static const unsigned ids[] = {254, 256, 257, 258, 259, 262, 266, 273, 274, 277, 278, 279, 284, 339, 33421, 33422, 50706, 50710, 50711, 322, 323, 324, 325};
-  cats_dng_field_v1742 f[sizeof(ids) / sizeof(ids[0])];
-  cats_dng_info_v1742 info;
-  uint32_t off, nc, photo, ns, rows, tw = 0, th = 0;
-  unsigned nt, i, j, prev = 0, y, x, across = 1, oi = 7, bi = 11;
-  int be, rc = CATS_NATIVE_LJPEG_INVALID;
-  size_t row, rb, need, k, blockrow, blockneed;
-  uint16_t*dst = NULL,*tile = NULL;
-  if (!src || !out || !count || !max_samples || len < 14)return rc;
-  if (src[0] == 'I' && src[1] == 'I')be = 0;
-  else if (src[0] == 'M' && src[1] == 'M')be = 1;
-  else return rc;
-  if (cats_dng_r16_v1742(src + 2, be) != 42)return rc;
-  off = cats_dng_r32_v1742(src + 4, be);
-  if (off < 8 || off > len || len - off < 6)return rc;
-  nt = cats_dng_r16_v1742(src + off, be);
-  if (!nt || nt > (len - off - 6) / 12)return rc;
-  memset(f, 0, sizeof(f));
-  memset(&info, 0, sizeof(info));
-  for (i = 0; i < nt; i++) {
-    const uint8_t*e = src + off + 2 + 12u * i;
-    unsigned tagid = cats_dng_r16_v1742(e, be);
-    if (tagid <= prev)return rc;
-    prev = tagid;
-    if (tagid == 330 || (!allow_tiles && tagid >= 322 && tagid <= 325))return CATS_NATIVE_LJPEG_UNSUPPORTED;
-    for (j = 0; j < sizeof(ids) / sizeof(ids[0]); j++)if (tagid == ids[j]) {
-        if (cats_dng_field_read_v1742(src, len, e, be, &f[j]))return rc;
-        break;
-      }
-  }
-  if (cats_dng_r32_v1742(src + off + 2 + 12u * nt, be))return CATS_NATIVE_LJPEG_UNSUPPORTED;
-  for (i = 0; i < 14; i++)if (f[i].p && (!cats_dng_unsigned_v1742(&f[i]) || ((i != 3 && i != 7 && i != 11 && i != 13) && f[i].count != 1)))return rc;
-  if (!f[1].p || !f[2].p || !f[3].p || !f[4].p || !f[5].p || !f[9].p || !f[16].p || f[16].type != 1 || f[16].count != 4 || f[16].p[0] != 1)return rc;
-  if (f[16].p[1] < 1 || f[16].p[1] > 4)return CATS_NATIVE_LJPEG_UNSUPPORTED;
-  if ((f[0].p && cats_dng_val_v1742(&f[0], 0, be) != 0) || (f[6].p && cats_dng_val_v1742(&f[6], 0, be) != 1) || (f[12].p && cats_dng_val_v1742(&f[12], 0, be) != 1))return CATS_NATIVE_LJPEG_UNSUPPORTED;
-  info.width = cats_dng_val_v1742(&f[1], 0, be);
-  info.height = cats_dng_val_v1742(&f[2], 0, be);
-  info.precision = cats_dng_val_v1742(&f[3], 0, be);
-  info.compression = cats_dng_val_v1742(&f[4], 0, be);
-  photo = cats_dng_val_v1742(&f[5], 0, be);
-  nc = cats_dng_val_v1742(&f[9], 0, be);
-  rows = 0;
-  info.orientation = f[8].p ? cats_dng_val_v1742(&f[8], 0, be) : 1;
-  if (!info.width || !info.height || info.width > 65535 || info.height > 65535 || info.precision < 8 || info.precision > 16 || (nc != 1 && nc != 3) || f[3].count != nc || info.orientation < 1 || info.orientation > 8)return rc;
-  for (i = 0; i < nc; i++)if (cats_dng_val_v1742(&f[3], i, be) != info.precision)return rc;
-  if (f[13].p) {
-    if (f[13].count != nc && f[13].count != 1)return rc;
-    for (i = 0; i < f[13].count; i++)if (cats_dng_val_v1742(&f[13], i, be) != 1)return CATS_NATIVE_LJPEG_UNSUPPORTED;
-  }
-  if (info.compression != 1 && info.compression != 7)return CATS_NATIVE_LJPEG_UNSUPPORTED;
-  if (photo == 34892)info.layout = nc == 1 ? 0 : 1;
-  else if (photo == 32803 && nc == 1) {
-    if (!f[14].p || f[14].type != 3 || f[14].count != 2 || cats_dng_val_v1742(&f[14], 0, be) != 2 || cats_dng_val_v1742(&f[14], 1, be) != 2 || !f[15].p || f[15].type != 1 || f[15].count != 4)return CATS_NATIVE_LJPEG_UNSUPPORTED;
-    if (f[17].p && (f[17].type != 1 || f[17].count != 3 || f[17].p[0] != 0 || f[17].p[1] != 1 || f[17].p[2] != 2))return CATS_NATIVE_LJPEG_UNSUPPORTED;
-    if (f[18].p && (!cats_dng_unsigned_v1742(&f[18]) || f[18].count != 1 || cats_dng_val_v1742(&f[18], 0, be) != 1))return CATS_NATIVE_LJPEG_UNSUPPORTED;
-    for (i = 2; i <= 5; i++)if (!memcmp(f[15].p, cats_dng_bayer_v1742(i), 4))break;
-    if (i > 5)return CATS_NATIVE_LJPEG_UNSUPPORTED;
-    info.layout = i;
-  } else return CATS_NATIVE_LJPEG_UNSUPPORTED;
-  if (f[19].p || f[20].p || f[21].p || f[22].p) {
-    if (f[7].p || f[10].p || f[11].p)return rc;
-    for (i = 19; i < 23; i++)if (!f[i].p || !cats_dng_unsigned_v1742(&f[i]) || (i < 21 && f[i].count != 1))return rc;
-    tw = cats_dng_val_v1742(&f[19], 0, be);
-    th = cats_dng_val_v1742(&f[20], 0, be);
-    if (!tw || !th || tw > 65520 || th > 65520 || (tw & 15u) || (th & 15u))return CATS_NATIVE_LJPEG_UNSUPPORTED;
-    rows = th;
-    across = (info.width + tw - 1) / tw;
-    oi = 21;
-    bi = 22;
-  } else {
-    if (!f[7].p || !f[10].p || !f[11].p)return rc;
-    rows = cats_dng_val_v1742(&f[10], 0, be);
-    if (!rows)return rc;
-    if (rows > info.height)rows = info.height;
-  }
-  ns = across * ((info.height + rows - 1) / rows);
-  if (f[oi].count != ns || f[bi].count != ns)return rc;
-  info.components = nc;
-  info.rows_per_strip = tw ? 0 : rows;
-  row = (size_t)info.width * nc;
-  if (row > SIZE_MAX / info.height || row > SIZE_MAX / info.precision)return CATS_NATIVE_LJPEG_OVERFLOW;
-  need = row * info.height;
-  if (need > max_samples || need > SIZE_MAX / 2)return CATS_NATIVE_LJPEG_NOSPACE;
-  blockrow = tw ? (size_t)tw * nc : row;
-  if (blockrow > SIZE_MAX / rows || blockrow > (SIZE_MAX - 7u) / info.precision)return CATS_NATIVE_LJPEG_OVERFLOW;
-  blockneed = blockrow * rows;
-  if (tw && (blockneed > max_tile_samples || blockneed > CATS_DNG_MAX_TILE_SAMPLES_V1743))return CATS_NATIVE_LJPEG_NOSPACE;
-  rb = (blockrow * info.precision + 7u) / 8u;
-  dst = (uint16_t*)malloc(need * 2);
-  if (!dst)return CATS_NATIVE_LJPEG_NOSPACE;
-  if (tw) {
-    tile = (uint16_t*)malloc(blockneed * 2);
-    if (!tile) {
-      free(dst);
-      return CATS_NATIVE_LJPEG_NOSPACE;
-    }
-  }
-  for (i = 0; i < ns; i++) {
-    unsigned h;
-    uint32_t o = cats_dng_val_v1742(&f[oi], i, be), n = cats_dng_val_v1742(&f[bi], i, be);
-    uint16_t*d;
-    y = (i / across) * rows;
-    x = tw ? (i % across) * tw : 0;
-    h = tw ? rows : (info.height - y < rows ? info.height - y : rows);
-    d = tw ? tile : dst + (size_t)y * row;
-    if (o > len || !n || n > len - o) {
-      rc = CATS_NATIVE_LJPEG_TRUNCATED;
-      goto bad;
-    }
-    if (info.compression == 1) {
-      if (rb > SIZE_MAX / h || n != rb * h)goto bad;
-      for (j = 0; j < h; j++)cats_dng_unpack_v1742(d + j * blockrow, src + o + j * rb, blockrow, info.precision, be);
-    } else {
-      cats_native_ljpeg_info ji;
-      if (n < 2 || src[o + n - 2] != 255 || src[o + n - 1] != 217)goto bad;
-      if (cats_native_ljpeg_parse(src + o, n, &ji) || !ji.width || !ji.height || !ji.components || ji.width > SIZE_MAX / ji.height || (size_t)ji.width * ji.height > SIZE_MAX / ji.components || (size_t)ji.width * ji.height * ji.components != blockrow * h || ji.precision != info.precision)goto bad;
-      rc = cats_native_ljpeg_decode(src + o, n, d, blockrow * h, &ji);
-      if (rc)goto bad;
-      rc = CATS_NATIVE_LJPEG_INVALID;
-      for (k = 0; k < blockrow * h; k++)if (d[k] >= (1u << info.precision))goto bad;
-    }
-    if (tw) {
-      unsigned copyw = info.width - x < tw ? info.width - x : tw, copyh = info.height - y < th ? info.height - y : th;
-      for (j = 0; j < copyh; j++)memcpy(dst + (size_t)(y + j) * row + (size_t)x * nc, tile + (size_t)j * blockrow, (size_t)copyw * nc * 2);
-    }
-  }
-  free(tile);
-  *out = dst;
-  *count = need;
-  if (report) {
-    report->raw = info;
-    report->tile_width = tw;
-    report->tile_height = th;
-    report->blocks = ns;
-  }
-  return 0;
-bad: free(tile);
-  free(dst);
-  return rc;
-}
-/* v1742 retains its strip-only acceptance rules. The new reader accepts
- * either layout and separately bounds padded tile scratch allocation. */
-static inline int cats_dng_decode_v1742(const uint8_t*src, size_t len, size_t max_samples, uint16_t**out, size_t*count, cats_dng_info_v1742*report)
-{
-  cats_dng_storage_info_v1743 r;
-  int rc = cats_dng_decode_storage_internal_v1743(src, len, max_samples, 0, 0, out, count, &r);
-  if (!rc && report) * report = r.raw;
-  return rc;
-}
-static inline int cats_dng_decode_storage_v1743(const uint8_t*src, size_t len, size_t max_samples, size_t max_tile_samples, uint16_t**out, size_t*count, cats_dng_storage_info_v1743*report)
-{
-  return cats_dng_decode_storage_internal_v1743(src, len, max_samples, max_tile_samples, 1, out, count, report);
-}
+
+
+#endif /* CATS_JPEG_H_P13 */
+
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* CATS_JPEG_H */
-
 #ifdef CATS_JPEG_IMPLEMENTATION
-#ifndef CATS_JPEG_IMPLEMENTED
-#define CATS_JPEG_IMPLEMENTED
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+
+#ifndef CATS_JPEG_IMPLEMENTED_P1
+#define CATS_JPEG_IMPLEMENTED_P1
 
 /* Header-only helpers have a private prefix to avoid colliding with apps. */
 static const unsigned char cats_jpg_zig[64] = {
@@ -1667,27 +1010,39 @@ static const unsigned char cats_jpg_zig[64] = {
   42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
   59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
 };
+
 static const unsigned char cats_jpg_qy[64] = {
   16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
   14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
   18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
   49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99
 };
+
 static const unsigned char cats_jpg_qc[64] = {
   17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99,
   24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
   99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
   99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99
 };
+#endif /* CATS_JPEG_IMPLEMENTED_P1 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P2
+#define CATS_JPEG_IMPLEMENTED_P2
 
 static int cats_jpg_u16(const unsigned char *p)
 {
   return (p[0] << 8) | p[1];
 }
+#endif /* CATS_JPEG_IMPLEMENTED_P2 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P3
+#define CATS_JPEG_IMPLEMENTED_P3
+
 static int cats_jpg_clamp(int x)
 {
   return x < 0 ? 0 : x > 255 ? 255 : x;
 }
+
 static const double cats_jpg_basis[8][8] = {
   { 0.70710678118654746, 0.98078528040323043, 0.92387953251128674, 0.83146961230254524, 0.70710678118654757, 0.55557023301960229, 0.38268343236508984, 0.19509032201612833 },
   { 0.70710678118654746, 0.83146961230254524, 0.38268343236508984, -0.19509032201612819, -0.70710678118654746, -0.98078528040323043, -0.92387953251128685, -0.55557023301960218 },
@@ -1698,15 +1053,18 @@ static const double cats_jpg_basis[8][8] = {
   { 0.70710678118654746, -0.83146961230254535, 0.38268343236509, 0.19509032201612878, -0.70710678118654713, 0.98078528040323065, -0.92387953251128641, 0.55557023301960151 },
   { 0.70710678118654746, -0.98078528040323043, 0.92387953251128652, -0.83146961230254512, 0.70710678118654657, -0.55557023301960151, 0.38268343236508956, -0.19509032201612858 }
 };
+
 static int cats_jpg_floor_int(double v)
 {
   int n = (int)v;
   return (v < (double)n) ? n - 1 : n;
 }
+
 static int cats_jpg_round_int(double v)
 {
   return v < 0 ? -cats_jpg_floor_int(-v + 0.5) : cats_jpg_floor_int(v + 0.5);
 }
+
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__FMA__)
 /* Four independent samples per vector. Keep the scalar operation order
    and double precision, including at half-integer rounding boundaries. */
@@ -1781,6 +1139,7 @@ static void cats_jpg_idct(const int qcoef[64], const unsigned short q[64],
     }
   }
 }
+
 static void cats_jpg_fdct(const unsigned char input[64], const unsigned char q[64],
                           const double b[8][8], int output[64])
 {
@@ -1806,6 +1165,7 @@ typedef struct cats_jpg_huff {
   unsigned char sizes[256];
   int mincode[17], maxcode[17], valptr[17], n;
 } cats_jpg_huff;
+
 static int cats_jpg_huff_init(cats_jpg_huff *h)
 {
   int i, j, k = 0, code = 0, n = 0;
@@ -1838,11 +1198,13 @@ static int cats_jpg_huff_init(cats_jpg_huff *h)
   }
   return k == n;
 }
+
 typedef struct cats_jpg_bits {
   const unsigned char *p,*end;
   uint64_t data;
   int nbits, error;
 } cats_jpg_bits;
+
 static int cats_jpg_bit(cats_jpg_bits *bs)
 {
   int x;
@@ -1866,6 +1228,7 @@ static int cats_jpg_bit(cats_jpg_bits *bs)
   x = (int)((bs->data >> (--bs->nbits)) & 1u);
   return x;
 }
+
 /* Buffer whole entropy bytes only. Never read through a marker, even
    when a Huffman code ends in the last few bits before a restart. */
 static inline void cats_jpg_fill(cats_jpg_bits *bs)
@@ -1895,6 +1258,7 @@ static inline void cats_jpg_fill(cats_jpg_bits *bs)
   }
   bs->p = p;
 }
+
 static int cats_jpg_get(cats_jpg_bits *bs, int n)
 {
   if (n < 0 || n > 16 || bs->error) {
@@ -1909,6 +1273,7 @@ static int cats_jpg_get(cats_jpg_bits *bs, int n)
   bs->error = 1;
   return -1;
 }
+
 static int cats_jpg_symbol(cats_jpg_bits *bs, const cats_jpg_huff *h)
 {
   int i, code = 0, bit, idx;
@@ -1937,6 +1302,7 @@ static int cats_jpg_symbol(cats_jpg_bits *bs, const cats_jpg_huff *h)
   bs->error = 1;
   return -1;
 }
+
 static int cats_jpg_receive(cats_jpg_bits *bs, int n, int *out)
 {
   int v;
@@ -1954,6 +1320,7 @@ typedef struct cats_jpg_comp {
   int id, h, v, tq, dc, ac, pred;
   unsigned char blocks[16][64];
 } cats_jpg_comp;
+
 typedef struct cats_jpg_decoder {
   unsigned w, h, nc, mh, mv, ri;
   int scan_n;
@@ -1963,6 +1330,11 @@ typedef struct cats_jpg_decoder {
   cats_jpg_huff huff[2][4];
   cats_jpg_comp comp[3];
 } cats_jpg_decoder;
+#endif /* CATS_JPEG_IMPLEMENTED_P3 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P4
+#define CATS_JPEG_IMPLEMENTED_P4
+
 static int cats_jpg_coefficients(cats_jpg_bits *bs, cats_jpg_decoder *d, cats_jpg_comp *c,
                           int coef[64])
 {
@@ -2010,6 +1382,7 @@ static int cats_jpg_coefficients(cats_jpg_bits *bs, cats_jpg_decoder *d, cats_jp
   }
   return !bs->error;
 }
+
 static int cats_jpg_restart(cats_jpg_bits *bs, int expected)
 {
   int marker;
@@ -2022,6 +1395,7 @@ static int cats_jpg_restart(cats_jpg_bits *bs, int expected)
   } while (marker == 255);
   return marker == (0xd0+expected);
 }
+
 static int cats_jpg_parse_dqt(cats_jpg_decoder *d, const unsigned char *p, size_t n)
 {
   size_t k = 0;
@@ -2039,6 +1413,7 @@ static int cats_jpg_parse_dqt(cats_jpg_decoder *d, const unsigned char *p, size_
   }
   return k == n;
 }
+
 static int cats_jpg_parse_dht(cats_jpg_decoder *d, const unsigned char *p, size_t n)
 {
   size_t k = 0;
@@ -2059,6 +1434,7 @@ static int cats_jpg_parse_dht(cats_jpg_decoder *d, const unsigned char *p, size_
   }
   return k == n;
 }
+
 static int cats_jpg_parse_sof(cats_jpg_decoder *d, const unsigned char *p, size_t n)
 {
   int i, mh = 0, mv = 0;
@@ -2086,6 +1462,7 @@ static int cats_jpg_parse_sof(cats_jpg_decoder *d, const unsigned char *p, size_
     }
   return 1;
 }
+
 static int cats_jpg_parse_sos(cats_jpg_decoder *d, const unsigned char *p, size_t n)
 {
   int i, j, id, sel, found;
@@ -2312,10 +1689,18 @@ static int cats_jpg_prog_scan(cats_jpg_decoder *d, cats_jpg_prog_comp pc[3],
   for (i = 0; i < ns; i++)for (j = (int)ss; j <= (int)se; j++)pc[indices[i]].stage[j] = (unsigned char)al;
   return 1;
 }
+#endif /* CATS_JPEG_IMPLEMENTED_P4 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P5
+#define CATS_JPEG_IMPLEMENTED_P5
 
 /* libjpeg-compatible chroma reconstruction: planes are kept at component resolution, then "fancy" (triangle)
  * upsampling and fixed-point YCbCr->RGB are applied the way libjpeg/libjpeg-turbo do, so pixels match system decoders. */
 typedef struct { unsigned char *p; size_t stride; unsigned w, h; } cats_jpg_plane;
+#endif /* CATS_JPEG_IMPLEMENTED_P5 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P6
+#define CATS_JPEG_IMPLEMENTED_P6
 
 static void cats_jpg_planes_free(cats_jpg_plane pl[3])
 {
@@ -2343,6 +1728,10 @@ static void cats_jpg_plane_put(cats_jpg_plane *pl, const cats_jpg_comp *c, unsig
       memcpy(pl->p + (size_t)(by * 8 + y) * pl->stride + bx * 8, c->blocks[j] + y * 8, 8);
   }
 }
+#endif /* CATS_JPEG_IMPLEMENTED_P6 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P7
+#define CATS_JPEG_IMPLEMENTED_P7
 
 /* one output row of component plane upsampled to full width; returns pointer into row (length >= w) */
 static void cats_jpg_up_row(const cats_jpg_plane *pl, unsigned dw, unsigned dh, unsigned fh, unsigned fv,
@@ -2482,6 +1871,10 @@ static void *cats_jpg_convert_rows(void *arg)
   return NULL;
 }
 #endif
+#endif /* CATS_JPEG_IMPLEMENTED_P7 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P8
+#define CATS_JPEG_IMPLEMENTED_P8
 
 static int cats_jpg_planes_finish(const cats_jpg_decoder *d, const cats_jpg_plane pl[3], unsigned char *out)
 {
@@ -2638,6 +2031,7 @@ static inline void cats_jpeg_free(void *p)
 {
   free(p);
 }
+
 static inline int cats_jpeg_decode(const void *src, size_t size, cats_jpeg_image *output)
 {
   const unsigned char *data = (const unsigned char*)src, *p,*end;
@@ -2793,22 +2187,31 @@ finish:
   free(d);
   return status;
 }
+#endif /* CATS_JPEG_IMPLEMENTED_P8 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P9
+#define CATS_JPEG_IMPLEMENTED_P9
 
 static const unsigned char cats_jpg_dc_y_counts[16] = {
   0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0
 };
+
 static const unsigned char cats_jpg_dc_c_counts[16] = {
   0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0
 };
+
 static const unsigned char cats_jpg_ac_y_counts[16] = {
   0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125
 };
+
 static const unsigned char cats_jpg_ac_c_counts[16] = {
   0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119
 };
+
 static const unsigned char cats_jpg_dc_values[12] = {
   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
 };
+
 static const unsigned char cats_jpg_ac_y_values[162] = {
   0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41,
   0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1,
@@ -2825,6 +2228,7 @@ static const unsigned char cats_jpg_ac_y_values[162] = {
   0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3,
   0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa
 };
+
 static const unsigned char cats_jpg_ac_c_values[162] = {
   0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12,
   0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14,
@@ -2849,6 +2253,7 @@ typedef struct cats_jpg_writer {
   unsigned bits;
   int nbits, fail;
 } cats_jpg_writer;
+
 static int cats_jpg_put(cats_jpg_writer *w, unsigned char c)
 {
   unsigned char *p;
@@ -2871,16 +2276,19 @@ static int cats_jpg_put(cats_jpg_writer *w, unsigned char c)
   w->data[w->size++] = c;
   return 1;
 }
+
 static void cats_jpg_w16(cats_jpg_writer *w, unsigned x)
 {
   cats_jpg_put(w, (unsigned char)(x >> 8));
   cats_jpg_put(w, (unsigned char)x);
 }
+
 static void cats_jpg_marker(cats_jpg_writer *w, unsigned char c)
 {
   cats_jpg_put(w, 255);
   cats_jpg_put(w, c);
 }
+
 static void cats_jpg_bits_write(cats_jpg_writer *w, unsigned v, int count)
 {
   if (w->fail || count < 0 || count > 16) {
@@ -2897,6 +2305,7 @@ static void cats_jpg_bits_write(cats_jpg_writer *w, unsigned v, int count)
     w->nbits -= 8;
   }
 }
+
 static int cats_jpg_category(int x)
 {
   unsigned v = (unsigned)(x < 0 ? -x : x);
@@ -2907,6 +2316,7 @@ static int cats_jpg_category(int x)
   }
   return count;
 }
+
 static void cats_jpg_write_symbol(cats_jpg_writer *w, const cats_jpg_huff *h, int s)
 {
   if (s < 0 || s > 255 || !h->sizes[s]) {
@@ -2915,10 +2325,12 @@ static void cats_jpg_write_symbol(cats_jpg_writer *w, const cats_jpg_huff *h, in
   }
   cats_jpg_bits_write(w, h->codes[s], h->sizes[s]);
 }
+
 static void cats_jpg_write_value(cats_jpg_writer *w, int v, int n)
 {
   if (n)cats_jpg_bits_write(w, (unsigned)(v < 0 ? v + (1 << n) -1 : v), n);
 }
+
 static void cats_jpg_write_dc(cats_jpg_writer *w, const cats_jpg_huff *dc,
                               int first, int *pred)
 {
@@ -2931,6 +2343,7 @@ static void cats_jpg_write_dc(cats_jpg_writer *w, const cats_jpg_huff *dc,
   cats_jpg_write_symbol(w, dc, cat);
   cats_jpg_write_value(w, delta, cat);
 }
+
 static void cats_jpg_write_ac(cats_jpg_writer *w, const cats_jpg_huff *ac,
                               const int coef[64])
 {
@@ -2956,16 +2369,19 @@ static void cats_jpg_write_ac(cats_jpg_writer *w, const cats_jpg_huff *ac,
   }
   if (run)cats_jpg_write_symbol(w, ac, 0);
 }
+
 static void cats_jpg_write_block(cats_jpg_writer *w, const cats_jpg_huff *dc,
                                  const cats_jpg_huff *ac, const int coef[64], int *pred)
 {
   cats_jpg_write_dc(w, dc, coef[0], pred);
   cats_jpg_write_ac(w, ac, coef);
 }
+
 static void cats_jpg_flush_bits(cats_jpg_writer *w)
 {
   if (w->nbits)cats_jpg_bits_write(w, (1u << (8-w->nbits)) - 1u, 8 - w->nbits);
 }
+
 static int cats_jpg_make_huff(cats_jpg_huff *h, const unsigned char cnt[16],
                               const unsigned char *vals, int n)
 {
@@ -2974,6 +2390,7 @@ static int cats_jpg_make_huff(cats_jpg_huff *h, const unsigned char cnt[16],
   memcpy(h->vals, vals, (size_t)n);
   return cats_jpg_huff_init(h) && h->n == n;
 }
+
 static void cats_jpg_write_dht(cats_jpg_writer *w, int cls, int table,
                                const cats_jpg_huff *h)
 {
@@ -2984,6 +2401,7 @@ static void cats_jpg_write_dht(cats_jpg_writer *w, int cls, int table,
   for (i = 0; i < 16; i++)cats_jpg_put(w, h->counts[i]);
   for (i = 0; i < h->n; i++)cats_jpg_put(w, h->vals[i]);
 }
+
 static void cats_jpg_write_dqt(cats_jpg_writer *w, int table, const unsigned char q[64])
 {
   int i;
@@ -2992,6 +2410,7 @@ static void cats_jpg_write_dqt(cats_jpg_writer *w, int table, const unsigned cha
   cats_jpg_put(w, (unsigned char)table);
   for (i = 0; i < 64; i++)cats_jpg_put(w, q[cats_jpg_zig[i]]);
 }
+
 static unsigned cats_jpg_sample_v1707(const unsigned char *p, unsigned channels, unsigned plane)
 {
   int value;
@@ -3001,6 +2420,7 @@ static unsigned cats_jpg_sample_v1707(const unsigned char *p, unsigned channels,
   else value = cats_jpg_floor_int(0.5 * p[0] - 0.418688 * p[1] - 0.081312 * p[2] + 128.5);
   return (unsigned)cats_jpg_clamp(value);
 }
+
 static void cats_jpg_fill_block_v1707(const unsigned char *pixels, unsigned w, unsigned h,
                                       unsigned channels, unsigned sx, unsigned sy, unsigned plane, unsigned hs, unsigned vs,
                                       int planar, unsigned char block[64])
@@ -3027,6 +2447,7 @@ static void cats_jpg_fill_block_v1707(const unsigned char *pixels, unsigned w, u
       block[y * 8u+x] = (unsigned char)((sum + dx * dy / 2u) / (dx * dy));
     }
 }
+
 static void cats_jpg_rst_v1707(cats_jpg_writer *w, unsigned *rst, int pred[3])
 {
   cats_jpg_flush_bits(w);
@@ -3034,6 +2455,7 @@ static void cats_jpg_rst_v1707(cats_jpg_writer *w, unsigned *rst, int pred[3])
   ++*rst;
   pred[0] = pred[1] = pred[2] = 0;
 }
+
 static int cats_jpg_encode_impl(const unsigned char *pixels, unsigned width, unsigned height,
                                 unsigned channels, int quality,
                                 unsigned char **encoded, size_t *encoded_size, int progressive,
@@ -3167,821 +2589,48 @@ finish:
   free(h);
   return status;
 }
+#endif /* CATS_JPEG_IMPLEMENTED_P9 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P10
+#define CATS_JPEG_IMPLEMENTED_P10
+
 static inline int cats_jpeg_encode(const unsigned char *pixels, unsigned width, unsigned height,
                                    unsigned channels, int quality,
                                    unsigned char **encoded, size_t *encoded_size)
 {
   return cats_jpg_encode_impl(pixels, width, height, channels, quality, encoded, encoded_size, 0, 0, 0, 0);
 }
-static inline int cats_jpeg_encode_progressive(const unsigned char *pixels, unsigned width, unsigned height,
-    unsigned channels, int quality,
-    unsigned char **encoded, size_t *encoded_size)
-{
-  return cats_jpg_encode_impl(pixels, width, height, channels, quality, encoded, encoded_size, 1, 0, 0, 0);
-}
-static inline size_t cats_jpeg_input_bytes_v1707(const cats_jpeg_config_v1707 *c)
-{
-  size_t y, n, cn;
-  unsigned dx, dy, k;
-  if (!c || !c->width || !c->height || c->width > 65535u || c->height > 65535u ||
-      c->format > 3u || c->sampling > 2u || (!c->format && c->sampling) ||
-      !c->quality || c->quality > 100u || c->progressive > 1u || c->restart_interval > 65535u)return 0;
-  if ((size_t)c->width > SIZE_MAX / c->height)return 0;
-  y = (size_t)c->width * c->height;
-  if (c->format == CATS_JPEG_YCBCR_V1707) {
-    dx = c->sampling ? 2u : 1u;
-    dy = c->sampling == 2u ? 2u : 1u;
-    cn = (size_t)((c->width + dx - 1u) / dx) * ((c->height + dy - 1u) / dy);
-    if (cn > (SIZE_MAX - y) / 2u)return 0;
-    n = y + 2u * cn;
-  } else {
-    k = c->format == 0u ? 1u : c->format == 1u ? 3u : 4u;
-    if (y > SIZE_MAX / k)return 0;
-    n = y * k;
-  }
-  return n;
-}
-static inline int cats_jpeg_encode_ex_v1707(const uint8_t *src, size_t src_bytes,
-    const cats_jpeg_config_v1707 *c, uint8_t **out, size_t *bytes)
-{
-  size_t need = cats_jpeg_input_bytes_v1707(c), n = 0;
-  uint8_t *p = NULL;
-  int rc;
-  if (!need || src_bytes != need || !src || !out || !bytes)return CATS_JPEG_INVALID;
-  rc = cats_jpg_encode_impl(src, c->width, c->height, c->format == 0u ? 1u : c->format == 2u ? 4u : 3u,
-                            (int)c->quality, &p, &n, (int)c->progressive, c->sampling, c->restart_interval, c->format == 3u);
-  if (rc)return rc;
-  *out = p;
-  *bytes = n;
-  return 0;
-}
-static int cats_mjpeg_control_ok_v1707(const cats_mjpeg_control_v1707 *r)
-{
-  return r && r->quality_min >= 1u && r->quality_min <= r->quality_max && r->quality_max <= 100u;
-}
-static inline int cats_mjpeg_stream_init_v1707(cats_mjpeg_stream_v1707 *s,
-    const cats_jpeg_config_v1707 *c, unsigned fps_num, unsigned fps_den, const cats_mjpeg_control_v1707 *r)
-{
-  cats_mjpeg_stream_v1707 t;
-  size_t n = cats_jpeg_input_bytes_v1707(c);
-  if (!s || !n || c->progressive || !fps_num || !fps_den || fps_num > 1000000u || fps_den > 1000000u ||
-      !cats_mjpeg_control_ok_v1707(r))return CATS_JPEG_INVALID;
-  memset(&t, 0, sizeof(t));
-  t.config = *c;
-  t.control = *r;
-  t.frame_bytes = n;
-  t.fps_num = fps_num;
-  t.fps_den = fps_den;
-  t.last_quality = c->quality;
-  *s = t;
-  return 0;
-}
-static inline int cats_mjpeg_mov_stream_init_v1707(cats_mjpeg_stream_v1707 *s,
-    const cats_jpeg_config_v1707 *c, unsigned fps_num, unsigned fps_den, const cats_mjpeg_control_v1707 *r)
-{
-  int rc = cats_mjpeg_stream_init_v1707(s, c, fps_num, fps_den, r);
-  if (!rc)s->fragmented = 1;
-  return rc;
-}
-/* Small native single-track ISO BMFF/QuickTime writer, using the same byte
- * buffer as the JPEG coder, not its stuffed entropy bit writer. */
-static void cats_jpg_mov_u32_v1707(cats_jpg_writer *w, uint32_t v)
-{
-  cats_jpg_w16(w, v >> 16);
-  cats_jpg_w16(w, v & 65535u);
-}
-static void cats_jpg_mov_zero_v1707(cats_jpg_writer *w, unsigned n)
-{
-  while (n--)cats_jpg_put(w, 0);
-}
-static size_t cats_jpg_mov_box_v1707(cats_jpg_writer *w, uint32_t tag)
-{
-  size_t p = w->size;
-  cats_jpg_mov_u32_v1707(w, 0);
-  cats_jpg_mov_u32_v1707(w, tag);
-  return p;
-}
-static void cats_jpg_mov_close_v1707(cats_jpg_writer *w, size_t p)
-{
-  size_t n = w->size - p;
-  if (w->fail || p > w->size || n < 8u || n > UINT32_MAX) {
-    w->fail = 1;
-    return;
-  }
-  w->data[p] = (uint8_t)(n >> 24);
-  w->data[p + 1] = (uint8_t)(n >> 16);
-  w->data[p + 2] = (uint8_t)(n >> 8);
-  w->data[p + 3] = (uint8_t)n;
-}
-static void cats_jpg_mov_identity_v1707(cats_jpg_writer *w)
-{
-  static const uint32_t m[9] = {65536, 0, 0, 0, 65536, 0, 0, 0, 0x40000000};
-  for (unsigned i = 0; i < 9u; i++)cats_jpg_mov_u32_v1707(w, m[i]);
-}
-static void cats_jpg_mov_init_v1707(cats_jpg_writer *w, const cats_mjpeg_stream_v1707 *s)
-{
-  size_t a, moov, trak, mdia, minf, dinf, dref, stbl, stsd, mvex;
-  a = cats_jpg_mov_box_v1707(w, 0x66747970);
-  cats_jpg_mov_u32_v1707(w, 0x71742020);
-  cats_jpg_mov_u32_v1707(w, 0);
-  cats_jpg_mov_u32_v1707(w, 0x71742020);
-  cats_jpg_mov_close_v1707(w, a);
-  moov = cats_jpg_mov_box_v1707(w, 0x6d6f6f76);
-  a = cats_jpg_mov_box_v1707(w, 0x6d766864);
-  cats_jpg_mov_zero_v1707(w, 12);
-  cats_jpg_mov_u32_v1707(w, s->fps_num);
-  cats_jpg_mov_u32_v1707(w, 0);
-  cats_jpg_mov_u32_v1707(w, 65536);
-  cats_jpg_w16(w, 256);
-  cats_jpg_mov_zero_v1707(w, 10);
-  cats_jpg_mov_identity_v1707(w);
-  cats_jpg_mov_zero_v1707(w, 24);
-  cats_jpg_mov_u32_v1707(w, 2);
-  cats_jpg_mov_close_v1707(w, a);
-  trak = cats_jpg_mov_box_v1707(w, 0x7472616b);
-  a = cats_jpg_mov_box_v1707(w, 0x746b6864);
-  cats_jpg_mov_u32_v1707(w, 7);
-  cats_jpg_mov_zero_v1707(w, 8);
-  cats_jpg_mov_u32_v1707(w, 1);
-  cats_jpg_mov_zero_v1707(w, 24);
-  cats_jpg_mov_identity_v1707(w);
-  cats_jpg_mov_u32_v1707(w, s->config.width << 16u);
-  cats_jpg_mov_u32_v1707(w, s->config.height << 16u);
-  cats_jpg_mov_close_v1707(w, a);
-  mdia = cats_jpg_mov_box_v1707(w, 0x6d646961);
-  a = cats_jpg_mov_box_v1707(w, 0x6d646864);
-  cats_jpg_mov_zero_v1707(w, 12);
-  cats_jpg_mov_u32_v1707(w, s->fps_num);
-  cats_jpg_mov_zero_v1707(w, 8);
-  cats_jpg_mov_close_v1707(w, a);
-  a = cats_jpg_mov_box_v1707(w, 0x68646c72);
-  cats_jpg_mov_u32_v1707(w, 0);
-  cats_jpg_mov_u32_v1707(w, 0x6d686c72);
-  cats_jpg_mov_u32_v1707(w, 0x76696465);
-  cats_jpg_mov_zero_v1707(w, 12);
-  cats_jpg_put(w, 4);
-  cats_jpg_mov_u32_v1707(w, 0x63617473);
-  cats_jpg_mov_close_v1707(w, a);
-  minf = cats_jpg_mov_box_v1707(w, 0x6d696e66);
-  a = cats_jpg_mov_box_v1707(w, 0x766d6864);
-  cats_jpg_mov_u32_v1707(w, 1);
-  cats_jpg_mov_zero_v1707(w, 8);
-  cats_jpg_mov_close_v1707(w, a);
-  dinf = cats_jpg_mov_box_v1707(w, 0x64696e66);
-  dref = cats_jpg_mov_box_v1707(w, 0x64726566);
-  cats_jpg_mov_u32_v1707(w, 0);
-  cats_jpg_mov_u32_v1707(w, 1);
-  a = cats_jpg_mov_box_v1707(w, 0x75726c20);
-  cats_jpg_mov_u32_v1707(w, 1);
-  cats_jpg_mov_close_v1707(w, a);
-  cats_jpg_mov_close_v1707(w, dref);
-  cats_jpg_mov_close_v1707(w, dinf);
-  stbl = cats_jpg_mov_box_v1707(w, 0x7374626c);
-  stsd = cats_jpg_mov_box_v1707(w, 0x73747364);
-  cats_jpg_mov_u32_v1707(w, 0);
-  cats_jpg_mov_u32_v1707(w, 1);
-  a = cats_jpg_mov_box_v1707(w, 0x6a706567);
-  cats_jpg_mov_zero_v1707(w, 6);
-  cats_jpg_w16(w, 1);
-  cats_jpg_mov_zero_v1707(w, 16);
-  cats_jpg_w16(w, s->config.width);
-  cats_jpg_w16(w, s->config.height);
-  cats_jpg_mov_u32_v1707(w, 0x00480000);
-  cats_jpg_mov_u32_v1707(w, 0x00480000);
-  cats_jpg_mov_u32_v1707(w, 0);
-  cats_jpg_w16(w, 1);
-  {
-    static const char name[] = "Photo-JPEG";
-    cats_jpg_put(w, 10);
-    for (unsigned i = 0; i < 10u; i++)cats_jpg_put(w, (uint8_t)name[i]);
-    cats_jpg_mov_zero_v1707(w, 21);
-  }
-  cats_jpg_w16(w, s->config.format ? 24u : 40u);
-  cats_jpg_w16(w, 65535);
-  cats_jpg_mov_close_v1707(w, a);
-  cats_jpg_mov_close_v1707(w, stsd);
-  a = cats_jpg_mov_box_v1707(w, 0x73747473);
-  cats_jpg_mov_zero_v1707(w, 8);
-  cats_jpg_mov_close_v1707(w, a);
-  a = cats_jpg_mov_box_v1707(w, 0x73747363);
-  cats_jpg_mov_zero_v1707(w, 8);
-  cats_jpg_mov_close_v1707(w, a);
-  a = cats_jpg_mov_box_v1707(w, 0x7374737a);
-  cats_jpg_mov_zero_v1707(w, 12);
-  cats_jpg_mov_close_v1707(w, a);
-  a = cats_jpg_mov_box_v1707(w, 0x7374636f);
-  cats_jpg_mov_zero_v1707(w, 8);
-  cats_jpg_mov_close_v1707(w, a);
-  cats_jpg_mov_close_v1707(w, stbl);
-  cats_jpg_mov_close_v1707(w, minf);
-  cats_jpg_mov_close_v1707(w, mdia);
-  cats_jpg_mov_close_v1707(w, trak);
-  mvex = cats_jpg_mov_box_v1707(w, 0x6d766578);
-  a = cats_jpg_mov_box_v1707(w, 0x74726578);
-  cats_jpg_mov_u32_v1707(w, 0);
-  cats_jpg_mov_u32_v1707(w, 1);
-  cats_jpg_mov_u32_v1707(w, 1);
-  cats_jpg_mov_u32_v1707(w, s->fps_den);
-  cats_jpg_mov_u32_v1707(w, 0);
-  cats_jpg_mov_u32_v1707(w, 0x02000000);
-  cats_jpg_mov_close_v1707(w, a);
-  cats_jpg_mov_close_v1707(w, mvex);
-  cats_jpg_mov_close_v1707(w, moov);
-}
-static int cats_jpg_mov_packet_v1707(const cats_mjpeg_stream_v1707 *s, const uint8_t *p, size_t n,
-                                     uint8_t **out, size_t *bytes, size_t *init)
-{
-  cats_jpg_writer w;
-  size_t a, moof, traf;
-  uint64_t dts = s->frames * (uint64_t)s->fps_den;
-  if (n > UINT32_MAX - 108u || s->frames >= UINT32_MAX)return CATS_JPEG_NOMEM;
-  memset(&w, 0, sizeof(w));
-  if (!s->frames)cats_jpg_mov_init_v1707(&w, s);
-  *init = w.size;
-  moof = cats_jpg_mov_box_v1707(&w, 0x6d6f6f66);
-  a = cats_jpg_mov_box_v1707(&w, 0x6d666864);
-  cats_jpg_mov_u32_v1707(&w, 0);
-  cats_jpg_mov_u32_v1707(&w, (uint32_t)s->frames + 1u);
-  cats_jpg_mov_close_v1707(&w, a);
-  traf = cats_jpg_mov_box_v1707(&w, 0x74726166);
-  a = cats_jpg_mov_box_v1707(&w, 0x74666864);
-  cats_jpg_mov_u32_v1707(&w, 0x00020000);
-  cats_jpg_mov_u32_v1707(&w, 1);
-  cats_jpg_mov_close_v1707(&w, a);
-  a = cats_jpg_mov_box_v1707(&w, 0x74666474);
-  cats_jpg_mov_u32_v1707(&w, 0x01000000);
-  cats_jpg_mov_u32_v1707(&w, (uint32_t)(dts >> 32));
-  cats_jpg_mov_u32_v1707(&w, (uint32_t)dts);
-  cats_jpg_mov_close_v1707(&w, a);
-  a = cats_jpg_mov_box_v1707(&w, 0x7472756e);
-  cats_jpg_mov_u32_v1707(&w, 0x00000701);
-  cats_jpg_mov_u32_v1707(&w, 1);
-  cats_jpg_mov_u32_v1707(&w, 108);
-  cats_jpg_mov_u32_v1707(&w, s->fps_den);
-  cats_jpg_mov_u32_v1707(&w, (uint32_t)n);
-  cats_jpg_mov_u32_v1707(&w, 0x02000000);
-  cats_jpg_mov_close_v1707(&w, a);
-  cats_jpg_mov_close_v1707(&w, traf);
-  cats_jpg_mov_close_v1707(&w, moof);
-  if (w.fail || w.size - moof != 100u || w.size > SIZE_MAX - 8u-n) {
-    free(w.data);
-    return CATS_JPEG_NOMEM;
-  }
-  a = cats_jpg_mov_box_v1707(&w, 0x6d646174);
-  if (!w.fail) {
-    size_t need = w.size + n;
-    uint8_t *q = (uint8_t*)realloc(w.data, need);
-    if (!q)w.fail = 1;
-    else {
-      w.data = q;
-      w.cap = need;
-      memcpy(w.data + w.size, p, n);
-      w.size = need;
-    }
-  }
-  cats_jpg_mov_close_v1707(&w, a);
-  if (w.fail) {
-    free(w.data);
-    return CATS_JPEG_NOMEM;
-  }
-  *out = w.data;
-  *bytes = w.size;
-  return 0;
-}
-static inline int cats_mjpeg_stream_set_control_v1707(cats_mjpeg_stream_v1707 *s, const cats_mjpeg_control_v1707 *r)
-{
-  if (!s || !s->frame_bytes || s->finished || !cats_mjpeg_control_ok_v1707(r))return CATS_JPEG_INVALID;
-  if (s->control.target_bps != r->target_bps) {
-    s->phase = 0;
-    s->balance_bytes = 0;
-  }
-  s->control = *r;
-  return 0;
-}
-static inline int cats_mjpeg_stream_push_v1707(cats_mjpeg_stream_v1707 *s, const uint8_t *src, size_t src_bytes,
-    uint8_t **out, size_t *bytes, cats_mjpeg_packet_v1707 *meta)
-{
-  cats_jpeg_config_v1707 c;
-  cats_mjpeg_packet_v1707 m;
-  uint64_t phase = 0, grant = 0, budget = 0, den, amount;
-  int64_t balance = 0, limit = 0;
-  unsigned lo, hi, q, trial = 0, bestq = 0;
-  uint8_t *best = NULL;
-  size_t bestn = 0;
-  int bestfit = 0;
-  if (!s || !s->frame_bytes || s->finished || !src || src_bytes != s->frame_bytes || !out || !bytes || s->frames == UINT64_MAX || (s->fragmented && s->frames >= UINT32_MAX))return CATS_JPEG_INVALID;
-  c = s->config;
-  lo = s->control.quality_min;
-  hi = s->control.quality_max;
-  if (s->control.target_bps) {
-    den = 8u * (uint64_t)s->fps_num;
-    amount = (uint64_t)s->control.target_bps * s->fps_den + s->phase;
-    grant = amount / den;
-    phase = amount % den;
-    balance = s->balance_bytes;
-    budget = (int64_t)grant + balance > 0 ? (uint64_t)((int64_t)grant + balance) : 0;
-    limit = (int64_t)s->control.target_bps / 8;
-    if (limit < 1)limit = 1;
-  } else {
-    /* With no target, try the requested fixed quality only. */
-    q = c.quality;
-    if (q < lo)q = lo;
-    if (q > hi)q = hi;
-    lo = hi = q;
-  }
-  /* Endpoint checks followed by bounded binary search. Quality/file size is
-   * not guaranteed monotone; best measured fitting candidate is retained. */
-  {
-    unsigned seen[101] = {0}, a = lo, b = hi;
-    while (trial < 9u && a <= b) {
-      uint8_t *p = NULL;
-      size_t n = 0;
-      int rc, hard, fit;
-      q = trial == 0u ? hi : trial == 1u ? lo : a + (b - a) / 2u;
-      if (seen[q]) {
-        if (q == a) {
-          a++;
-          continue;
-        }
-        if (q == b) {
-          b--;
-          continue;
-        }
-        break;
-      }
-      seen[q] = 1;
-      c.quality = q;
-      trial++;
-      rc = cats_jpeg_encode_ex_v1707(src, src_bytes, &c, &p, &n);
-      if (rc) {
-        free(best);
-        return rc;
-      }
-      hard = !s->control.max_frame_bytes || n <= s->control.max_frame_bytes;
-      fit = hard && (!s->control.target_bps || n <= budget);
-      if (hard && (!best || (fit && !bestfit) || (fit && bestfit && q > bestq) ||
-                   (!fit && !bestfit && (n < bestn || (n == bestn && q > bestq))))) {
-        free(best);
-        best = p;
-        bestn = n;
-        bestq = q;
-        bestfit = fit;
-        p = NULL;
-      }
-      free(p);
-      if (trial == 1u) {
-        if (fit || lo == hi)break;
-        continue;
-      }
-      if (fit) {
-        if (q >= b)break;
-        a = q + 1u;
-      } else {
-        if (q == 0u)break;
-        b = q - 1u;
-      }
-    }
-  }
-  if (!best)return -4;
-  if (bestn > UINT64_MAX - s->total_bytes) {
-    free(best);
-    return CATS_JPEG_NOMEM;
-  }
-  if (s->control.target_bps) {
-    int64_t avail = (int64_t)grant + balance;
-    if (bestn > (uint64_t)INT64_MAX || avail < INT64_MIN + (int64_t)bestn)balance = -limit;
-    else balance = avail - (int64_t)bestn;
-    if (balance > limit)balance = limit;
-    if (balance < -limit)balance = -limit;
-  }
-  memset(&m, 0, sizeof(m));
-  m.frame_index = s->frames;
-  m.total_bytes = s->total_bytes + bestn;
-  m.grant_bytes = grant;
-  m.budget_bytes = budget;
-  m.balance_bytes = balance;
-  m.bytes = m.payload_bytes = bestn;
-  m.quality = bestq;
-  m.trials = trial;
-  m.over_budget = s->control.target_bps && !bestfit;
-  if (s->fragmented) {
-    uint8_t *p = NULL;
-    int rc = cats_jpg_mov_packet_v1707(s, best, bestn, &p, &m.bytes, &m.init_bytes);
-    free(best);
-    if (rc)return rc;
-    best = p;
-  }
-  if (m.bytes > UINT64_MAX - s->total_wire_bytes) {
-    free(best);
-    return CATS_JPEG_NOMEM;
-  }
-  s->frames++;
-  s->total_bytes = m.total_bytes;
-  s->total_wire_bytes += m.bytes;
-  s->phase = phase;
-  s->balance_bytes = balance;
-  s->last_quality = bestq;
-  *out = best;
-  *bytes = m.bytes;
-  if (meta) * meta = m;
-  return 0;
-}
-static inline int cats_mjpeg_stream_finish_v1707(cats_mjpeg_stream_v1707 *s)
-{
-  if (!s || !s->frames || s->finished)return CATS_JPEG_INVALID;
-  s->finished = 1;
-  return 0;
-}
-/* Extended sequential DCT JPEG (SOF1), 12-bit grayscale. The 12-bit
- * coefficient path is independent of the baseline 8-bit output buffer.
- * Shared entropy, DCT basis, and canonical Huffman helpers remain canonical.
- * No libjpeg, libjpeg-turbo or other native runtime dependency. */
-static void cats_jpg12_fdct(const uint16_t in[64], const uint8_t q[64], int coef[64])
-{
-  double tmp[8][8];
-  unsigned x, y, u, v;
-  for (v = 0; v < 8; v++)for (x = 0; x < 8; x++) {
-      double a = 0;
-      for (y = 0; y < 8; y++)a += cats_jpg_basis[y][v] * ((double)in[y * 8 + x] - 2048.0);
-      tmp[v][x] = a;
-    }
-  for (v = 0; v < 8; v++)for (u = 0; u < 8; u++) {
-      double a = 0;
-      for (x = 0; x < 8; x++)a += cats_jpg_basis[x][u] * tmp[v][x];
-      coef[v * 8 + u] = cats_jpg_round_int(a / (4.0 * q[v * 8 + u]));
-    }
-}
-static void cats_jpg12_idct(const int coef[64], const uint16_t q[64], uint16_t out[64])
-{
-  double tmp[8][8];
-  unsigned x, y, u, v;
-  for (y = 0; y < 8; y++)for (u = 0; u < 8; u++) {
-      double a = 0;
-      for (v = 0; v < 8; v++)a += cats_jpg_basis[y][v] * ((double)coef[v * 8 + u] * (double)q[v * 8 + u]);
-      tmp[y][u] = a;
-    }
-  for (y = 0; y < 8; y++)for (x = 0; x < 8; x++) {
-      double a = 0;
-      int val;
-      for (u = 0; u < 8; u++)a += cats_jpg_basis[x][u] * tmp[y][u];
-      val = cats_jpg_round_int(a * .25 + 2048.0);
-      out[y * 8 + x] = (uint16_t)(val < 0 ? 0 : val > 4095 ? 4095 : val);
-    }
-}
-static int cats_jpg12_dqt(cats_jpg_decoder *d, const uint8_t *p, size_t n)
-{
-  size_t pos = 0;
-  unsigned i, t, prec, q;
-  while (pos < n) {
-    uint8_t b = p[pos++];
-    t = b & 15u;
-    prec = b >> 4;
-    if (t > 3u || prec > 1u || n - pos < 64u * (size_t)(prec + 1u))return 0;
-    for (i = 0; i < 64u; i++) {
-      if (prec) {
-        q = (unsigned)p[pos] << 8 | p[pos + 1];
-        pos += 2;
-      } else q = p[pos++];
-      if (!q)return 0;
-      d->quant[t][cats_jpg_zig[i]] = (uint16_t)q;
-    }
-    d->qpresent[t] = 1;
-  }
-  return pos == n;
-}
-static int cats_jpg12_block(cats_jpg_bits *bs, cats_jpg_decoder *d, cats_jpg_comp *c, uint16_t out[64])
-{
-  int coef[64] = {0}, s, v, k = 1, run, sz;
-  s = cats_jpg_symbol(bs, &d->huff[0][c->dc]);
-  if (s < 0 || s > 15 || !cats_jpg_receive(bs, s, &v))return 0;
-  if ((v > 0 && c->pred > INT_MAX - v) || (v < 0 && c->pred < INT_MIN - v))return 0;
-  c->pred += v;
-  coef[0] = c->pred;
-  while (k < 64) {
-    s = cats_jpg_symbol(bs, &d->huff[1][c->ac]);
-    if (s < 0)return 0;
-    if (!s)break;
-    run = s >> 4;
-    sz = s & 15;
-    if (!sz) {
-      if (run != 15)return 0;
-      k += 16;
-      if (k > 64)return 0;
-      continue;
-    }
-    k += run;
-    if (k >= 64 || !cats_jpg_receive(bs, sz, &v))return 0;
-    coef[cats_jpg_zig[k++]] = v;
-  }
-  cats_jpg12_idct(coef, d->quant[c->tq], out);
-  return !bs->error;
-}
-static int cats_jpg12_huff_tables(cats_jpg_huff *dc, cats_jpg_huff *ac)
-{
-  unsigned i, r, s, k = 0;
-  /* Fixed canonical tables cover JPEG 12-bit's complete category range.
-   * DC: 16 codes of length 5; AC: 242 codes of length 8. Both leave
-   * unused tail codes so that the all-ones marker pad is unambiguous. */
-  memset(dc, 0, sizeof *dc);
-  memset(ac, 0, sizeof *ac);
-  dc->counts[4] = 16u;
-  ac->counts[7] = 242u;
-  for (i = 0; i < 16u; i++)dc->vals[i] = (uint8_t)i;
-  ac->vals[k++] = 0;
-  ac->vals[k++] = 0xf0;
-  for (r = 0; r < 16u; r++)for (s = 1u; s <= 15u; s++)ac->vals[k++] = (uint8_t)((r << 4) | s);
-  return k == 242u && cats_jpg_huff_init(dc) && cats_jpg_huff_init(ac);
-}
-static uint16_t cats_jpg12_clamp(double v)
-{
-  int x = cats_jpg_round_int(v);
-  return (uint16_t)(x < 0 ? 0 : x > 4095 ? 4095 : x);
-}
-static uint16_t cats_jpg12_component(const uint16_t *p, unsigned channels, unsigned plane)
-{
-  if (channels == 1)return p[0];
-  if (plane == 0)return cats_jpg12_clamp(.299 * p[0] + .587 * p[1] + .114 * p[2]);
-  if (plane == 1)return cats_jpg12_clamp(2048.0 - .168736 * p[0] - .331264 * p[1] + .5 * p[2]);
-  return cats_jpg12_clamp(2048.0 + .5 * p[0] - .418688 * p[1] - .081312 * p[2]);
-}
-static inline int cats_jpeg12_encode_subsampled(const uint16_t *pixels, unsigned width, unsigned height,
-    unsigned channels, int quality, unsigned sampling, unsigned char **encoded, size_t *encoded_size)
-{
-  cats_jpg_writer w;
-  cats_jpg_huff *h = NULL;
-  uint8_t q[64];
-  uint16_t block[64];
-  int coef[64], pred[3] = {0, 0, 0}, scale, status = CATS_JPEG_INVALID;
-  unsigned x, y, i, j, plane, hs = (sampling ? 2u : 1u), vs = (sampling == 2u ? 2u : 1u);
-  if (!encoded || !encoded_size)return CATS_JPEG_INVALID;
-  *encoded = NULL;
-  *encoded_size = 0;
-  if (!pixels || !width || !height || (channels != 1u && channels != 3u) ||
-      width > 16384u || height > 16384u || sampling > 2u || (channels == 1u && sampling != 0u) ||
-      width > SIZE_MAX / height / channels / sizeof(uint16_t) ||
-      (size_t)width * height > 64000000u || quality < 1 || quality > 100)
-    return CATS_JPEG_INVALID;
-  for (i = 0; i < (size_t)width * height * channels; i++)if (pixels[i] > 4095u)return CATS_JPEG_INVALID;
-  memset(&w, 0, sizeof w);
-  h = (cats_jpg_huff*)calloc(2, sizeof *h);
-  if (!h)return CATS_JPEG_NOMEM;
-  if (!cats_jpg12_huff_tables(h, h + 1))goto finish;
-  scale = quality < 50 ? 5000 / quality : 200 - 2 * quality;
-  for (i = 0; i < 64; i++) {
-    j = (unsigned)((cats_jpg_qy[i] * scale + 50) / 100);
-    q[i] = (uint8_t)(j < 4u ? 4u : j > 255u ? 255u : j);
-  }
-  cats_jpg_marker(&w, 0xd8);
-  cats_jpg_write_dqt(&w, 0, q);
-  cats_jpg_marker(&w, 0xc1);
-  cats_jpg_w16(&w, 8u+3u * channels);
-  cats_jpg_put(&w, 12);
-  cats_jpg_w16(&w, height);
-  cats_jpg_w16(&w, width);
-  cats_jpg_put(&w, (uint8_t)channels);
-  for (i = 0; i < channels; i++) {
-    cats_jpg_put(&w, (uint8_t)(i + 1u));
-    cats_jpg_put(&w, (uint8_t)(!i ? ((hs << 4u) | vs) : 0x11u));
-    cats_jpg_put(&w, 0);
-  }
-  cats_jpg_write_dht(&w, 0, 0, h);
-  cats_jpg_write_dht(&w, 1, 0, h + 1);
-  cats_jpg_marker(&w, 0xda);
-  cats_jpg_w16(&w, 6u+2u * channels);
-  cats_jpg_put(&w, (uint8_t)channels);
-  for (i = 0; i < channels; i++) {
-    cats_jpg_put(&w, (uint8_t)(i + 1u));
-    cats_jpg_put(&w, 0);
-  }
-  cats_jpg_put(&w, 0);
-  cats_jpg_put(&w, 63);
-  cats_jpg_put(&w, 0);
-  /* Each interleaved MCU holds hs*vs Y blocks and one block per Cb/Cr. */
-  for (y = 0; y < height; y += 8u * vs)for (x = 0; x < width; x += 8u * hs)
-      for (plane = 0; plane < channels; plane++) {
-        unsigned bx, by, nx = plane ? 1u : hs, ny = plane ? 1u : vs;
-        for (by = 0; by < ny; by++)for (bx = 0; bx < nx; bx++) {
-            unsigned xx, yy, k = 0, stepx = plane ? hs : 1u, stepy = plane ? vs : 1u;
-            int delta, cat, run = 0, v;
-            for (yy = 0; yy < 8u; yy++)for (xx = 0; xx < 8u; xx++) {
-                unsigned px = x + (bx * 8u+xx) * stepx, py = y + (by * 8u+yy) * stepy;
-                unsigned ax, ay, sum = 0, number = stepx * stepy;
-                for (ay = 0; ay < stepy; ay++)for (ax = 0; ax < stepx; ax++) {
-                    unsigned ix = px + ax < width ? px + ax : width - 1u;
-                    unsigned iy = py + ay < height ? py + ay : height - 1u;
-                    sum += cats_jpg12_component(pixels + ((size_t)iy * width + ix) * channels, channels, plane);
-                  }
-                block[k++] = (uint16_t)((sum + number / 2u) / number);
-              }
-            cats_jpg12_fdct(block, q, coef);
-            delta = coef[0] - pred[plane];
-            pred[plane] = coef[0];
-            cat = cats_jpg_category(delta);
-            if (cat > 15) {
-              status = CATS_JPEG_UNSUPPORTED;
-              goto finish;
-            }
-            cats_jpg_write_symbol(&w, h, cat);
-            cats_jpg_write_value(&w, delta, cat);
-            for (k = 1; k < 64; k++) {
-              v = coef[cats_jpg_zig[k]];
-              if (!v) {
-                run++;
-                continue;
-              }
-              while (run >= 16) {
-                cats_jpg_write_symbol(&w, h + 1, 0xf0);
-                run -= 16;
-              }
-              cat = cats_jpg_category(v);
-              if (cat > 15) {
-                status = CATS_JPEG_UNSUPPORTED;
-                goto finish;
-              }
-              cats_jpg_write_symbol(&w, h + 1, (run << 4) | cat);
-              cats_jpg_write_value(&w, v, cat);
-              run = 0;
-            }
-            if (run)cats_jpg_write_symbol(&w, h + 1, 0);
-          }
-      }
-  cats_jpg_flush_bits(&w);
-  cats_jpg_marker(&w, 0xd9);
-  if (w.fail) {
-    status = CATS_JPEG_NOMEM;
-    goto finish;
-  }
-  *encoded = w.data;
-  *encoded_size = w.size;
-  w.data = NULL;
-  status = CATS_JPEG_OK;
-finish:
-  free(w.data);
-  free(h);
-  return status;
-}
-static inline int cats_jpeg12_encode(const uint16_t *pixels, unsigned width, unsigned height,
-                                     unsigned channels, int quality, unsigned char **encoded, size_t *encoded_size)
-{
-  return cats_jpeg12_encode_subsampled(pixels, width, height, channels, quality, 0u, encoded, encoded_size);
-}
-static inline int cats_jpeg12_encode_gray(const uint16_t *pixels, unsigned width, unsigned height,
-    int quality, unsigned char **encoded, size_t *encoded_size)
-{
-  return cats_jpeg12_encode(pixels, width, height, 1u, quality, encoded, encoded_size);
-}
-static int cats_jpeg12__decode_impl(const void *source, size_t bytes, cats_jpeg12_image *result, unsigned ycbcr)
-{
-  const uint8_t *src = (const uint8_t*)source,*p,*end;
-  cats_jpg_decoder *d = NULL;
-  cats_jpg_bits bs;
-  uint16_t *pixels = NULL;
-  int status = CATS_JPEG_INVALID, seen_sof = 0, seen_scan = 0, marker;
-  if (!result)return CATS_JPEG_INVALID;
-  memset(result, 0, sizeof *result);
-  if (!src || bytes < 4u || src[0] != 255 || src[1] != 0xd8)return status;
-  d = (cats_jpg_decoder*)calloc(1, sizeof *d);
-  if (!d)return CATS_JPEG_NOMEM;
-  p = src + 2;
-  end = src + bytes;
-  while (p < end) {
-    size_t seglen;
-    const uint8_t *s;
-    size_t n;
-    if (*p++ != 255u)goto done;
-    do {
-      if (p == end)goto done;
-      marker = *p++;
-    } while (marker == 255);
-    if (marker == 0xd9)break;
-    if (marker == 0xd8 || marker == 0 || (marker >= 0xd0 && marker <= 0xd7) || marker == 1)goto done;
-    if ((size_t)(end - p) < 2u)goto done;
-    seglen = cats_jpg_u16(p);
-    p += 2;
-    if (seglen < 2u || seglen - 2u > (size_t)(end - p))goto done;
-    s = p;
-    n = seglen - 2u;
-    p += n;
-    if (marker == 0xdb) {
-      if (!cats_jpg12_dqt(d, s, n))goto done;
-    } else if (marker == 0xc4) {
-      if (!cats_jpg_parse_dht(d, s, n))goto done;
-    } else if (marker == 0xc1) {
-      uint8_t sof[15];
-      unsigned j;
-      if (seen_sof++ || (n != 9u && n != 15u) || s[0] != 12u ||
-          (s[5] != 1u && s[5] != 3u) || n != 6u+3u * s[5])goto done;
-      for (j = 0; j < s[5]; j++) {
-        unsigned hv = s[7u+3u * j];
-        if (s[6u+3u * j] != j + 1u || s[8u+3u * j] > 3u ||
-            (j ? hv != 0x11u : (hv != 0x11u && hv != 0x21u && hv != 0x22u)))goto done;
-      }
-      memcpy(sof, s, n);
-      sof[0] = 8; /* same dimensions/component parser */
-      if (!cats_jpg_parse_sof(d, sof, n))goto done;
-    } else if (marker == 0xdd) {
-      if (n != 2u)goto done;
-      d->ri = (unsigned)cats_jpg_u16(s);
-    } else if (marker == 0xda) {
-      unsigned x, y, idx = 0, rst = 0, bx, by, plane, hs, vs;
-      uint16_t blocks[3][4][64];
-      if (!seen_sof || seen_scan++ || !cats_jpg_parse_sos(d, s, n))goto done;
-      if (d->w > SIZE_MAX / d->h / d->nc / sizeof(uint16_t) ||
-          d->w > 16384u || d->h > 16384u || (size_t)d->w * d->h > 64000000u)goto done;
-      pixels = (uint16_t*)malloc((size_t)d->w * d->h * d->nc * sizeof(uint16_t));
-      if (!pixels) {
-        status = CATS_JPEG_NOMEM;
-        goto done;
-      }
-      memset(&bs, 0, sizeof bs);
-      bs.p = p;
-      bs.end = end;
-      hs = d->mh;
-      vs = d->mv;
-      if ((hs != 1u && hs != 2u) || (vs != 1u && vs != 2u) ||
-          (hs == 1u && vs != 1u) || (d->nc == 1u && (hs != 1u || vs != 1u)))goto done;
-      bx = (d->w + 8u * hs - 1u) / (8u * hs);
-      by = (d->h + 8u * vs - 1u) / (8u * vs);
-      for (y = 0; y < by; y++)for (x = 0; x < bx; x++) {
-          unsigned ix, iy;
-          if (d->ri && idx && idx % d->ri == 0u) {
-            if (!cats_jpg_restart(&bs, (int)(rst & 7u)))goto done;
-            rst++;
-            for (plane = 0; plane < d->nc; plane++)d->comp[plane].pred = 0;
-          }
-          for (plane = 0; plane < d->nc; plane++) {
-            unsigned ci = (unsigned)d->scan_idx[plane], b, blocks_n = ci ? 1u : hs * vs;
-            for (b = 0; b < blocks_n; b++)
-              if (!cats_jpg12_block(&bs, d, &d->comp[ci], blocks[ci][b]))goto done;
-          }
-          for (iy = 0; iy < 8u * vs && y * 8u * vs + iy < d->h; iy++)
-            for (ix = 0; ix < 8u * hs && x * 8u * hs + ix < d->w; ix++) {
-              size_t pidx = ((size_t)(y * 8u * vs + iy) * d->w + x * 8u * hs + ix) * d->nc;
-              unsigned yc = (iy / 8u) * hs + (ix / 8u), yi = (iy % 8u) * 8u+(ix % 8u);
-              if (d->nc == 1)pixels[pidx] = blocks[0][0][yi];
-              else {
-                unsigned ci = (iy / vs) * 8u+(ix / hs);
-                double yv = blocks[0][yc][yi], cb = (double)blocks[1][0][ci] - 2048.0;
-                double cr = (double)blocks[2][0][ci] - 2048.0;
-                if (ycbcr) {
-                  pixels[pidx] = (uint16_t)yv;
-                  pixels[pidx + 1] = (uint16_t)(cb + 2048.0);
-                  pixels[pidx + 2] = (uint16_t)(cr + 2048.0);
-                } else {
-                  pixels[pidx] = cats_jpg12_clamp(yv + 1.402 * cr);
-                  pixels[pidx + 1] = cats_jpg12_clamp(yv - .344136 * cb - .714136 * cr);
-                  pixels[pidx + 2] = cats_jpg12_clamp(yv + 1.772 * cb);
-                }
-              }
-            }
-          idx++;
-        }
-      if (bs.nbits >= 8)goto done;
-      p = bs.p; /* entropy bits may end with a pad in the current byte */
-      if ((size_t)(end - p) < 2u || p[0] != 255u || p[1] != 0xd9 || p + 2 != end)goto done;
-      result->width = d->w;
-      result->height = d->h;
-      result->channels = d->nc;
-      result->pixels = pixels;
-      pixels = NULL;
-      status = CATS_JPEG_OK;
-      goto done;
-    } else if (marker == 0xc0 || marker == 0xc2 || marker == 0xc3 ||
-               (marker >= 0xc0 && marker <= 0xcf && marker != 0xc4))goto done;
-  }
-done:
-  free(pixels);
-  free(d);
-  return status;
-}
+#endif /* CATS_JPEG_IMPLEMENTED_P10 */
 
-static inline int cats_jpeg12_decode(const void *source, size_t bytes, cats_jpeg12_image *result)
-{
-  return cats_jpeg12__decode_impl(source, bytes, result, 0u);
-}
-static inline int cats_jpeg12_decode_ycbcr(const void *source, size_t bytes, cats_jpeg12_image *result)
-{
-  return cats_jpeg12__decode_impl(source, bytes, result, 1u);
-}
-static inline int cats_jpeg12_decode_gray(const void *source, size_t bytes, cats_jpeg12_image *result)
-{
-  cats_jpeg12_image image;
-  int rc;
-  if (!result)return CATS_JPEG_INVALID;
-  memset(result, 0, sizeof *result);
-  rc = cats_jpeg12_decode(source, bytes, &image);
-  if (rc)return rc;
-  if (image.channels != 1u) {
-    cats_jpeg_free(image.pixels);
-    return CATS_JPEG_UNSUPPORTED;
-  }
-  *result = image;
-  return CATS_JPEG_OK;
-}
+#ifndef CATS_JPEG_IMPLEMENTED_P11
+#define CATS_JPEG_IMPLEMENTED_P11
 
-#endif /* CATS_JPEG_IMPLEMENTED */
+#endif /* CATS_JPEG_IMPLEMENTED_P11 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P12
+#define CATS_JPEG_IMPLEMENTED_P12
+
+
+#endif /* CATS_JPEG_IMPLEMENTED_P12 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P14
+#define CATS_JPEG_IMPLEMENTED_P14
+
+
+#endif /* CATS_JPEG_IMPLEMENTED_P14 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P16
+#define CATS_JPEG_IMPLEMENTED_P16
+
+
+#endif /* CATS_JPEG_IMPLEMENTED_P16 */
+
+#ifndef CATS_JPEG_IMPLEMENTED_P17
+#define CATS_JPEG_IMPLEMENTED_P17
+
+
+#endif /* CATS_JPEG_IMPLEMENTED_P17 */
 #endif /* CATS_JPEG_IMPLEMENTATION */
-
 
 /* v1396: JPEG-LS (ITU-T T.87 / ISO/IEC 14495-1), independent LOCO-I
  * encoder. Original code, MPL-2.0. Does not require CATS_JPEG_IMPLEMENTATION.
@@ -4770,5 +3419,63 @@ static inline int cats_jpeg_image_encode(const cats_image *in, const cats_option
   return CATS_OK;
 }
 #endif /* CATS_JPEG_API_V1 */
+/* ---- JPEG-LS (.jls): lossless; one-component input when every pixel is grey. Alpha is not kept. ---- */
+#ifndef CATS_JPEGLS_API_V1
+#define CATS_JPEGLS_API_V1
+static inline int cats_jpegls_image_decode(const uint8_t *src, size_t n, cats_image *out)
+{
+  cats_jpegls_config c;
+  uint16_t *pix = NULL;
+  size_t samples = 0, at = 2;
+  if (!src || !out) return CATS_ERR_ARG;
+  memset(out, 0, sizeof *out);
+  if (n < 4 || src[0] != 255 || src[1] != 0xd8) return CATS_ERR_FORMAT;
+  while (n - at >= 4 && src[at] == 255 && src[at + 1] != 0xf7) { /* SOF55 tells it from ordinary JPEG */
+    size_t len = (size_t)src[at + 2] << 8 | src[at + 3];
+    if (src[at + 1] == 0xda || (src[at + 1] >= 0xc0 && src[at + 1] <= 0xc3) || len < 2 || len > n - at - 2) return CATS_ERR_FORMAT;
+    at += len + 2;
+  }
+  if (n - at < 4 || src[at] != 255) return CATS_ERR_FORMAT;
+  if (cats_jpegls_decode(src, n, (size_t)1 << 29, &pix, &samples, &c)) return CATS_ERR_DECODE;
+  int rc = cats__image_alloc(out, c.width, c.height);
+  if (!rc) {
+    size_t px = (size_t)c.width * c.height;
+    unsigned top = (1u << c.bits) - 1;
+    for (size_t i = 0; i < px; i++) {
+      for (unsigned k = 0; k < 3; k++) {
+        unsigned v = pix[c.channels == 3 ? i * 3 + k : i];
+        out->rgba[i * 4 + k] = (uint8_t)(c.bits == 8 ? v : (v * 255u + top / 2) / top);
+      }
+      out->rgba[i * 4 + 3] = 255;
+    }
+  }
+  free(pix);
+  return rc;
+}
+static inline int cats_jpegls_image_encode(const cats_image *in, const cats_options *opt, uint8_t **out, size_t *out_n)
+{
+  cats_jpegls_config c;
+  cats_jpegls_stats st;
+  (void)opt;
+  if (!in || !in->rgba || !in->width || !in->height || !out || !out_n) return CATS_ERR_ARG;
+  if (in->width > 65535 || in->height > 65535) return CATS_ERR_UNSUPPORTED;
+  size_t px = (size_t)in->width * in->height;
+  memset(&c, 0, sizeof c);
+  c.width = in->width;
+  c.height = in->height;
+  c.bits = 8;
+  c.channels = 1;
+  for (size_t i = 0; i < px && c.channels == 1; i++) {
+    const uint8_t *p = in->rgba + i * 4;
+    if (p[0] != p[1] || p[0] != p[2]) c.channels = 3;
+  }
+  uint16_t *pix = (uint16_t *)malloc(px * c.channels * sizeof *pix);
+  if (!pix) return CATS_ERR_NOMEM;
+  for (size_t i = 0; i < px; i++) for (unsigned k = 0; k < c.channels; k++) pix[i * c.channels + k] = in->rgba[i * 4 + k];
+  int rc = cats_jpegls_encode(pix, px * c.channels, &c, out, out_n, &st);
+  free(pix);
+  return rc ? CATS_ERR_ENCODE : CATS_OK;
+}
+#endif /* CATS_JPEGLS_API_V1 */
 
 /* ==== cats common API (end) ==== */
