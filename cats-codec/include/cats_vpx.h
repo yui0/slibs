@@ -8281,6 +8281,7 @@ static inline void cats_vp9d_row8(const cats_vp9d_frame *f, int plane, size_t y,
   else for (size_t x = 0; x < w; x++) dst[x] = (uint8_t)(((const uint16_t *)(const void *)s)[x] >> (f->bd - 8));
 }
 
+typedef struct { uint16_t pos, nb[2], band; } cats_vp9d_scan;   /* a position of a scan order, the two neighbours that give its context, 6 * band */
 typedef struct {
   const uint8_t *buf, *end;
   uint64_t value;
@@ -8288,6 +8289,10 @@ typedef struct {
   uint32_t range;
 } cats_vp9d_bool;
 
+#ifdef CATS_THREADS
+#include "cats_thread.h"
+typedef struct cats_vp9d_mt cats_vp9d_mt;
+#endif
 typedef struct cats_vp9d {
   /* persistent state */
   cats_vp9d_frame *ref[8];
@@ -8338,11 +8343,32 @@ typedef struct cats_vp9d {
   uint8_t lvl_lookup[8][4][2];
   int32_t coefs[1024];
   uint8_t token_cache[1024];
-  struct { uint16_t pos, nb[2]; } scan[2032]; /* scan orders with the two neighbours that give the context */
+  cats_vp9d_scan scan[2032];
   int err;
   int out_valid;
   cats_vp9d_frame *out;
+#ifdef CATS_THREADS
+  cats_vp9d_mt *mt; /* or NULL */
+#endif
 } cats_vp9d;
+
+#ifdef CATS_THREADS
+/* The threads share a frame: first they take its tile columns, then rows of superblocks to filter. */
+typedef struct {
+  cats_vp9d *d, own;        /* the decoder; block state, contexts and symbol counts of this thread */
+  uint8_t *left;
+  size_t left_cap;
+  int used;                 /* own is set up for the current frame */
+} cats_vp9d_worker;
+struct cats_vp9d_mt {
+  cats_threads t;
+  cats_vp9d_worker *w;      /* t.n + 1: the last one is the caller */
+  const cats_vp9d_bool *bd;
+  int next_tile, next_row;  /* work that nobody has taken yet */
+  int decoded[64];          /* rows of superblocks decoded, by tile column */
+  int *filtered, rows_cap;  /* superblocks filtered, by row */
+};
+#endif
 
 /* ---------------- bool decoder ---------------- */
 static inline void cats_vp9d_bd_fill(cats_vp9d_bool *b)
@@ -8392,7 +8418,43 @@ CV9_AI int cats_vp9d_bin(cats_vp9d_bool *b, int prob)
   if ((b->count -= shift) < 0) cats_vp9d_bd_fill(b);
   return bit;
 }
-static inline int cats_vp9d_bd_read(cats_vp9d_bool *b, int prob) { return cats_vp9d_bin(b, prob); }
+/* The same for a caller that branches on the bit: with a branch in here too, a predicted bit does not wait for the comparison. */
+CV9_AI int cats_vp9d_bin_br(cats_vp9d_bool *b, unsigned prob)
+{
+  uint32_t range = 1 + ((b->range - 1) * prob >> 8);
+  const uint64_t big = (uint64_t)range << 56;
+  int bit = 0, shift = 0;
+  if (b->value >= big) {
+    range = b->range - range;
+    b->value -= big;
+    bit = 1;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+r"(range));                       /* keeps the compiler from turning this into conditional moves */
+#endif
+  }
+#if defined(__GNUC__) || defined(__clang__)
+  shift = (__builtin_clz(range) ^ 31) ^ 7;
+#else
+  while ((range << shift) < 128) shift++;
+#endif
+  b->range = range << shift;
+  b->value <<= shift;
+  if ((b->count -= shift) < 0) cats_vp9d_bd_fill(b);
+  return bit;
+}
+/* one bit of probability 1/2: all ones when it is set */
+CV9_AI int64_t cats_vp9d_sign(cats_vp9d_bool *b)
+{
+  const uint32_t half = (b->range + 1) >> 1;
+  const uint64_t big = (uint64_t)half << 56, mask = 0 - (uint64_t)(b->value >= big);
+  const uint32_t range = half + ((uint32_t)mask & (b->range - 2 * half));
+  const int shift = range < 128;
+  b->value = (b->value - (big & mask)) << shift;
+  b->range = range << shift;
+  if ((b->count -= shift) < 0) cats_vp9d_bd_fill(b);
+  return (int64_t)mask;
+}
+static inline int cats_vp9d_bd_read(cats_vp9d_bool *b, int prob) { return cats_vp9d_bin_br(b, (unsigned)prob); }
 
 static inline int cats_vp9d_bd_init(cats_vp9d_bool *b, const uint8_t *buf, size_t n)
 {
@@ -9432,41 +9494,45 @@ static inline void cats_vp9d_if_diff_ref(cats_vp9d *d, int r, int c, int ref, in
   }
 }
 
-static inline void cats_vp9d_find_mv_refs(cats_vp9d *d, int ref, int block)
+/* context of the inter mode: the modes of the first two candidate blocks */
+static inline void cats_vp9d_find_mode_ctx(cats_vp9d *d)
 {
   const int8_t(*search)[2] = cats_vp9d_mv_ref_blocks[d->mi_size];
-  int different = 0, counter = 0;
-  d->ref_mv_count = 0;
-  memset(d->ref_list, 0, sizeof d->ref_list);
+  int counter = 0;
   for (int i = 0; i < 2; i++) {
-    int cr = d->mi_row + search[i][0], cc = d->mi_col + search[i][1];
-    if (cr >= 0 && cr < d->mi_rows && cc >= d->mi_col_start && cc < d->mi_col_end) {
-      cats_vp9d_mi *m = cats_vp9d_mi_at(d, cr, cc);
-      different = 1;
-      counter += cats_vp9d_mode_2_counter[m->ymode];
+    const int cr = d->mi_row + search[i][0], cc = d->mi_col + search[i][1];
+    if (cr >= 0 && cr < d->mi_rows && cc >= d->mi_col_start && cc < d->mi_col_end) counter += cats_vp9d_mode_2_counter[cats_vp9d_mi_at(d, cr, cc)->ymode];
+  }
+  d->mode_ctx[d->ref_frame[0]] = cats_vp9d_counter_to_context[counter];
+}
+/* fills ref_list with the first two different candidates */
+static inline void cats_vp9d_mv_candidates(cats_vp9d *d, int ref, int block)
+{
+  const int8_t(*search)[2] = cats_vp9d_mv_ref_blocks[d->mi_size];
+  int at[8][2], n = 0;
+  for (int i = 0; i < 8; i++) {
+    const int cr = d->mi_row + search[i][0], cc = d->mi_col + search[i][1];
+    if (cr < 0 || cr >= d->mi_rows || cc < d->mi_col_start || cc >= d->mi_col_end) continue;
+    at[n][0] = cr; at[n++][1] = cc;
+    if (i < 2) {
+      const cats_vp9d_mi *m = cats_vp9d_mi_at(d, cr, cc);
       for (int j = 0; j < 2; j++)
         if (m->ref[j] == ref) {
-          int idx = block >= 0 ? cats_vp9d_idx_n_column_to_subblock[block][search[i][1] == 0] : 3;
-          cats_vp9d_add_mv_ref(d, m->mv[j][idx]);
+          cats_vp9d_add_mv_ref(d, m->mv[j][block >= 0 ? cats_vp9d_idx_n_column_to_subblock[block][search[i][1] == 0] : 3]);
           break;
         }
-    }
-  }
-  for (int i = 2; i < 8; i++) {
-    int cr = d->mi_row + search[i][0], cc = d->mi_col + search[i][1];
-    if (cr >= 0 && cr < d->mi_rows && cc >= d->mi_col_start && cc < d->mi_col_end) {
-      different = 1;
-      cats_vp9d_if_same_ref(d, cr, cc, ref, 0);
-    }
+    } else cats_vp9d_if_same_ref(d, cr, cc, ref, 0);
+    if (d->ref_mv_count == 2) return;
   }
   if (d->use_prev_mvs) cats_vp9d_if_same_ref(d, d->mi_row, d->mi_col, ref, 1);
-  if (different)
-    for (int i = 0; i < 8; i++) {
-      int cr = d->mi_row + search[i][0], cc = d->mi_col + search[i][1];
-      if (cr >= 0 && cr < d->mi_rows && cc >= d->mi_col_start && cc < d->mi_col_end) cats_vp9d_if_diff_ref(d, cr, cc, ref, 0);
-    }
-  if (d->use_prev_mvs) cats_vp9d_if_diff_ref(d, d->mi_row, d->mi_col, ref, 1);
-  d->mode_ctx[ref] = cats_vp9d_counter_to_context[counter];
+  for (int i = 0; i < n && d->ref_mv_count < 2; i++) cats_vp9d_if_diff_ref(d, at[i][0], at[i][1], ref, 0);
+  if (d->use_prev_mvs && d->ref_mv_count < 2) cats_vp9d_if_diff_ref(d, d->mi_row, d->mi_col, ref, 1);
+}
+static inline void cats_vp9d_find_mv_refs(cats_vp9d *d, int ref, int block)
+{
+  d->ref_mv_count = 0;
+  memset(d->ref_list, 0, sizeof d->ref_list);
+  cats_vp9d_mv_candidates(d, ref, block);
   for (int i = 0; i < 2; i++) {
     d->ref_list[i].r = (int16_t)cats_vp9d_clamp_mv_row(d, d->ref_list[i].r, 128);
     d->ref_list[i].c = (int16_t)cats_vp9d_clamp_mv_col(d, d->ref_list[i].c, 128);
@@ -9586,14 +9652,15 @@ static inline void cats_vp9d_inter_block_mode_info(cats_vp9d *d)
   int compound;
   cats_vp9d_read_ref_frames(d);
   memset(d->block_mvs, 0, sizeof d->block_mvs);
-  for (int j = 0; j < 2; j++)
-    if (d->ref_frame[j] > CV9_INTRA_FRAME) {
-      cats_vp9d_find_mv_refs(d, d->ref_frame[j], -1);
-      cats_vp9d_find_best_ref_mvs(d, j);
-    }
+  cats_vp9d_find_mode_ctx(d);
   compound = d->ref_frame[1] > CV9_INTRA_FRAME;
   if (cats_vp9d_seg_active(d, 3)) d->ymode = CV9_ZEROMV;
   else if (d->mi_size >= CV9_BLOCK_8X8) d->ymode = CV9_NEARESTMV + cats_vp9d_read_inter_mode(d);
+  if (d->mi_size < CV9_BLOCK_8X8 || d->ymode != CV9_ZEROMV)
+    for (int j = 0; j < 1 + compound; j++) {
+      cats_vp9d_find_mv_refs(d, d->ref_frame[j], -1);
+      cats_vp9d_find_best_ref_mvs(d, j);
+    }
   if (d->interp_filter == CV9_SWITCHABLE) {
     int li = (d->avail_l && d->left_ref[0] > CV9_INTRA_FRAME) ? cats_vp9d_mi_at(d, d->mi_row, d->mi_col - 1)->interp : 3;
     int ai = (d->avail_u && d->above_ref[0] > CV9_INTRA_FRAME) ? cats_vp9d_mi_at(d, d->mi_row - 1, d->mi_col)->interp : 3;
@@ -9850,9 +9917,9 @@ static inline void cats_vp9d_vtrans(__m128i a[8])
 /* inverse DCT of eight columns at once */
 static inline void cats_vp9d_idct_v(__m128i *T, int n)
 {
-  __m128i c[32];
-  for (int i = 0; i < (1 << n); i++) c[i] = T[cats_vp9d_brev(n, i)];
-  memcpy(T, c, sizeof(__m128i) << n);
+  static const uint8_t count[4] = {2, 4, 12, 24}, swap[4][24] = {{1, 2}, {1, 4, 3, 6}, {1, 8, 2, 4, 3, 12, 5, 10, 7, 14, 11, 13},   /* the pairs that reversing the bits of the index exchanges */
+                                      {1, 16, 2, 8, 3, 24, 5, 20, 6, 12, 7, 28, 9, 18, 11, 26, 13, 22, 15, 30, 19, 25, 23, 29}};
+  for (const uint8_t *s = swap[n - 2], *e = s + count[n - 2]; s < e; s += 2) { const __m128i t = T[s[0]]; T[s[0]] = T[s[1]]; T[s[1]] = t; }
   switch (n) {
   case 2: cats_vp9d_idct_core2(T, 2); break;
   case 3: cats_vp9d_idct_core3(T, 2); break;
@@ -9861,18 +9928,19 @@ static inline void cats_vp9d_idct_v(__m128i *T, int n)
   }
 }
 /* 8-bit DCT_DCT blocks, added to dst; only the first `rows` rows hold coefficients (conformant streams stay within 16 bits) */
-static inline void cats_vp9d_idct_add(const int32_t *blk, int n, int rows, uint8_t *dst, ptrdiff_t stride)
+/* rows, cols: the part of blk that may hold coefficients */
+static inline void cats_vp9d_idct_add(const int32_t *blk, int n, int rows, int cols, uint8_t *dst, ptrdiff_t stride)
 {
   int n0 = 1 << n, sh = n + 2 < 6 ? n + 2 : 6;
   __m128i t[4][32], u[32];
   const __m128i rnd = _mm_set1_epi16((short)(1 << (sh - 1))), zero = _mm_setzero_si128();
   if (n == 2) {
-    for (int i = 0; i < 4; i++) { u[i] = _mm_packs_epi32(_mm_loadu_si128((const __m128i *)(blk + 4 * i)), zero); u[4 + i] = zero; }
-    cats_vp9d_vtrans(u);
-    cats_vp9d_idct_v(u, 2);
-    for (int i = 4; i < 8; i++) u[i] = zero;
-    cats_vp9d_vtrans(u);
-    cats_vp9d_idct_v(u, 2);
+    for (int i = 0; i < 4; i++) u[i] = _mm_packs_epi32(_mm_loadu_si128((const __m128i *)(blk + 4 * i)), zero);
+    for (int pass = 0; pass < 2; pass++) {
+      const __m128i a = _mm_unpacklo_epi16(u[0], u[1]), b = _mm_unpacklo_epi16(u[2], u[3]), lo = _mm_unpacklo_epi32(a, b), hi = _mm_unpackhi_epi32(a, b);
+      u[0] = lo; u[1] = _mm_unpackhi_epi64(lo, lo); u[2] = hi; u[3] = _mm_unpackhi_epi64(hi, hi);
+      cats_vp9d_idct_v(u, 2);
+    }
     for (int i = 0; i < 4; i++, dst += stride) {
       int px;
       memcpy(&px, dst, 4);
@@ -9888,6 +9956,10 @@ static inline void cats_vp9d_idct_add(const int32_t *blk, int n, int rows, uint8
       continue;
     }
     for (int g = 0; g < n0; g += 8) {
+      if (g >= cols) {
+        for (int i = 0; i < 8; i++) u[g + i] = zero;
+        continue;
+      }
       for (int i = 0; i < 8; i++) {
         const int32_t *s = blk + (r + i) * n0 + g;
         u[g + i] = _mm_packs_epi32(_mm_loadu_si128((const __m128i *)s), _mm_loadu_si128((const __m128i *)(s + 4)));
@@ -10247,7 +10319,7 @@ static inline void cats_vp9d_fir8(const uint8_t *s, ptrdiff_t ts, ptrdiff_t ss, 
 }
 #ifdef CATS_SSSE3_FN
 /* the same with pairs of taps; cf[2] and cf[5] are never positive next to a centre tap above 127 - cf */
-CATS_SSSE3_FN static void cats_vp9d_fir8s(const uint8_t *s, ptrdiff_t ts, ptrdiff_t ss, uint8_t *d, ptrdiff_t ds, int w, int h, const int16_t *cf, int avg)
+CATS_SSSE3_FN CV9_AI void cats_vp9d_fir8w(const uint8_t *s, ptrdiff_t ts, ptrdiff_t ss, uint8_t *d, ptrdiff_t ds, int w, int h, const int16_t *cf, int avg)
 {
   const __m128i bias = _mm_set1_epi16(64 - 128 * 128), flip = _mm_set1_epi8((char)0x80);
   __m128i k[4];
@@ -10265,6 +10337,13 @@ CATS_SSSE3_FN static void cats_vp9d_fir8s(const uint8_t *s, ptrdiff_t ts, ptrdif
       }
       cats_vp9d_st(d + x, _mm_xor_si128(_mm_packs_epi16(_mm_srai_epi16(lo, 7), _mm_srai_epi16(hi, 7)), flip), w, avg);
     }
+}
+CATS_SSSE3_FN static void cats_vp9d_fir8s(const uint8_t *s, ptrdiff_t ts, ptrdiff_t ss, uint8_t *d, ptrdiff_t ds, int w, int h, const int16_t *cf, int avg)
+{
+  if (w == 4) cats_vp9d_fir8w(s, ts, ss, d, ds, 4, h, cf, avg);
+  else if (w == 8) cats_vp9d_fir8w(s, ts, ss, d, ds, 8, h, cf, avg);
+  else if (w == 16) cats_vp9d_fir8w(s, ts, ss, d, ds, 16, h, cf, avg);
+  else cats_vp9d_fir8w(s, ts, ss, d, ds, w, h, cf, avg);
 }
 #endif
 #endif
@@ -10301,40 +10380,52 @@ static inline void cats_vp9d_copy(const uint8_t *s, ptrdiff_t ss, uint8_t *d, pt
   }
 }
 /* block inter prediction into dst (stride in samples), averaged with it when avg is set */
-static inline void cats_vp9d_block_inter(cats_vp9d *d, const cats_vp9d_frame *ref, int plane, int sx, int sy, int xstep, int ystep, int w, int h, uint8_t *dst, int ds, int avg)
+/* Prediction from a reference of the same size, one fractional phase per axis: plane 0, or 1 for both chroma planes. */
+static inline void cats_vp9d_block_same(cats_vp9d *d, const cats_vp9d_frame *ref, int plane, int sx, int sy, int w, int h, int x, int y, int avg)
 {
   const int subx = plane ? d->ssx : 0, suby = plane ? d->ssy : 0, hbd = ref->hbd;
   const int last_x = ((ref->w + subx) >> subx) - 1, last_y = ((ref->h + suby) >> suby) - 1;
   const int16_t(*filt)[8] = cats_vp9d_subpel_filters[d->cur_interp];
-  const int x0 = (sx >> 4) - 3, y0 = (sy >> 4) - 3;
-  if (xstep == 16 && ystep == 16) {
-    /* unscaled: one fractional phase per axis */
-    const int fx = sx & 15, fy = sy & 15;
+  const int x0 = (sx >> 4) - 3, y0 = (sy >> 4) - 3, fx = sx & 15, fy = sy & 15;
+  const int inside = x0 >= 0 && x0 + w + 7 <= last_x + 1 && y0 >= 0 && y0 + h + 7 <= last_y + 1;
+  for (int p = plane, end = plane ? 2 : 0; p <= end; p++) {
+    const ptrdiff_t ds = d->cur->stride[p];
+    uint8_t *dst = (uint8_t *)cats_vp9d_row(d->cur, p, (size_t)y) + ((size_t)x << hbd);
     const uint8_t *s;
-    ptrdiff_t ss = ref->stride[plane];
-    if (x0 >= 0 && x0 + w + 7 <= last_x + 1 && y0 >= 0 && y0 + h + 7 <= last_y + 1) s = cats_vp9d_row(ref, plane, (size_t)y0) + ((ptrdiff_t)x0 << hbd);
+    ptrdiff_t ss = ref->stride[p];
+    if (inside) s = cats_vp9d_row(ref, p, (size_t)y0) + ((ptrdiff_t)x0 << hbd);
     else {
       uint8_t *e = (uint8_t *)d->edge;
       const int cw = w + 7, a = x0 < 0 ? (-x0 < cw ? -x0 : cw) : 0, over = x0 + cw - 1 - last_x, b = over > 0 ? (over < cw ? cw - over : 0) : cw;   /* columns a..b-1 are inside */
+      int done = -1;
       ss = 80;
       for (int r = 0; r < h + 7; r++, e += (size_t)80 << hbd) {
-        const int y = cats_vp9d_clamp(y0 + r, 0, last_y);
-        const uint8_t *row = cats_vp9d_row(ref, plane, (size_t)y);
+        const int yy = cats_vp9d_clamp(y0 + r, 0, last_y);
+        const uint8_t *row = cats_vp9d_row(ref, p, (size_t)yy);
+        if (yy == done) { memcpy(e, e - ((size_t)80 << hbd), (size_t)cw << hbd); continue; }      /* above or below the picture */
+        done = yy;
         if (a < b) memcpy(e + ((size_t)a << hbd), row + ((ptrdiff_t)(x0 + a) << hbd), (size_t)(b - a) << hbd);
         for (int c = 0; c < a; c++) cats_vp9d_put(e, c, hbd, cats_vp9d_px(row, 0, hbd));
         for (int c = b > a ? b : a; c < cw; c++) cats_vp9d_put(e, c, hbd, cats_vp9d_px(row, last_x, hbd));
       }
       s = (const uint8_t *)d->edge;
     }
-    if (!fx && !fy) cats_vp9d_copy(s + ((3 * ss + 3) << hbd), ss, dst, ds, w, h, hbd, avg);
+    if (!(fx | fy)) cats_vp9d_copy(s + ((3 * ss + 3) << hbd), ss, dst, ds, w, h, hbd, avg);
     else if (!fy) cats_vp9d_fir(d, s + ((3 * ss) << hbd), 1, ss, dst, ds, w, h, filt[fx], avg);
     else if (!fx) cats_vp9d_fir(d, s + (3 << hbd), ss, ss, dst, ds, w, h, filt[fy], avg);
     else {
       cats_vp9d_fir(d, s, 1, ss, (uint8_t *)d->inter_buf, 64, w, h + 7, filt[fx], 0);
       cats_vp9d_fir(d, (const uint8_t *)d->inter_buf, 64, 64, dst, ds, w, h, filt[fy], avg);
     }
-    return;
   }
+}
+/* the same from a scaled reference */
+static inline void cats_vp9d_block_inter(cats_vp9d *d, const cats_vp9d_frame *ref, int plane, int sx, int sy, int xstep, int ystep, int w, int h, uint8_t *dst, int ds, int avg)
+{
+  const int subx = plane ? d->ssx : 0, suby = plane ? d->ssy : 0, hbd = ref->hbd;
+  const int last_x = ((ref->w + subx) >> subx) - 1, last_y = ((ref->h + suby) >> suby) - 1;
+  const int16_t(*filt)[8] = cats_vp9d_subpel_filters[d->cur_interp];
+  const int x0 = (sx >> 4) - 3, y0 = (sy >> 4) - 3;
   {
     const int maxv = (1 << d->bd) - 1;
     int ih = (((h - 1) * ystep + 15) >> 4) + 8;
@@ -10362,11 +10453,11 @@ static inline void cats_vp9d_block_inter(cats_vp9d *d, const cats_vp9d_frame *re
   }
 }
 
+/* plane 0, or 1 for both chroma planes */
 static inline void cats_vp9d_predict_inter(cats_vp9d *d, int plane, int x, int y, int w, int h, int block_idx)
 {
   int compound = d->ref_frame[1] > CV9_INTRA_FRAME;
   int ssx = plane ? d->ssx : 0, ssy = plane ? d->ssy : 0;
-  uint8_t *dst = (uint8_t *)cats_vp9d_row(d->cur, plane, (size_t)y) + ((size_t)x << d->cur->hbd);
   for (int rl = 0; rl < 1 + compound; rl++) {
     cats_vp9d_mv mv, cm;
     const cats_vp9d_frame *ref = d->ref[d->ref_idx[d->ref_frame[rl] - 1]];
@@ -10397,6 +10488,10 @@ static inline void cats_vp9d_predict_inter(cats_vp9d *d, int plane, int x, int y
     spel_b = spel_t - 16;
     cm.r = (int16_t)cats_vp9d_clamp((2 * mv.r) >> ssy, to_top - spel_t, to_bot + spel_b);
     cm.c = (int16_t)cats_vp9d_clamp((2 * mv.c) >> ssx, to_left - spel_l, to_right + spel_r);
+    if (ref->w == d->width && ref->h == d->height) {        /* not scaled: no divisions */
+      cats_vp9d_block_same(d, ref, plane, x * 16 + cm.c, y * 16 + cm.r, w, h, x, y, rl);
+      continue;
+    }
     xs = ((int64_t)ref->w << 14) / d->width;
     ys = ((int64_t)ref->h << 14) / d->height;
     base_x = ((int64_t)x * xs) >> 14;
@@ -10409,7 +10504,8 @@ static inline void cats_vp9d_predict_inter(cats_vp9d *d, int plane, int x, int y
     step_y = (int)((16 * ys) >> 14);
     start_x = (int)((base_x << 4) + dx);
     start_y = (int)((base_y << 4) + dy);
-    cats_vp9d_block_inter(d, ref, plane, start_x, start_y, step_x, step_y, w, h, dst, d->cur->stride[plane], rl);
+    for (int p = plane; p <= (plane ? 2 : 0); p++)
+      cats_vp9d_block_inter(d, ref, p, start_x, start_y, step_x, step_y, w, h, (uint8_t *)cats_vp9d_row(d->cur, p, (size_t)y) + ((size_t)x << d->cur->hbd), d->cur->stride[p], rl);
   }
 }
 
@@ -10443,6 +10539,7 @@ static inline void cats_vp9d_scan_init(cats_vp9d *d)
         if (up && left && type == CV9_ADST_DCT) a = b;
         d->scan[at].pos = (uint16_t)pos;
         d->scan[at].nb[0] = (uint16_t)(pos ? a : 0);
+        d->scan[at].band = (uint16_t)(6 * (size ? cats_vp9d_coefband_8x8plus[c] : cats_vp9d_coefband_4x4[c]));
         d->scan[at].nb[1] = (uint16_t)(pos ? b : 0);
       }
 }
@@ -10470,59 +10567,60 @@ static inline int cats_vp9d_tokens(cats_vp9d *d, int plane, int sx, int sy, int 
     ctx = above + left;
   }
   {
-    const uint8_t (*probs)[6][3] = (const uint8_t (*)[6][3])d->fc.coef[txsz][ptype][d->is_inter];
-    uint32_t (*nt)[6][3] = d->cnt.token[txsz][ptype][d->is_inter], (*nm)[6][2] = d->cnt.more_coefs[txsz][ptype][d->is_inter];
-    const uint8_t *bands = txsz ? cats_vp9d_coefband_8x8plus : cats_vp9d_coefband_4x4;
-    const int at = first[txsz] + (tx_type == CV9_ADST_ADST ? 0 : tx_type * count);
+    const uint8_t (*probs)[3] = (const uint8_t (*)[3])d->fc.coef[txsz][ptype][d->is_inter], *p = probs[ctx];
+    uint32_t (*nt)[3] = d->cnt.token[txsz][ptype][d->is_inter][0], (*nm)[2] = d->cnt.more_coefs[txsz][ptype][d->is_inter][0];
+    const cats_vp9d_scan *const s0 = d->scan + first[txsz] + (tx_type == CV9_ADST_ADST ? 0 : tx_type * count), *const end = s0 + count, *s = s0;
     uint8_t *tc = d->token_cache;
     cats_vp9d_bool b = d->bd_;                    /* a local copy stays in registers */
-    int band = 0, pos = 0, dq = d->dq_cur[0];
-    const uint8_t *p = probs[0][ctx];
-#define CV9_NEXT() (pos = d->scan[at + c].pos, band = bands[c], ctx = (1 + tc[d->scan[at + c].nb[0]] + tc[d->scan[at + c].nb[1]]) >> 1, p = probs[band][ctx])
-    while (c < count) {
+    int dq = d->dq_cur[0];
+#define CV9_NEXT() (ctx = s->band + ((1 + tc[s->nb[0]] + tc[s->nb[1]]) >> 1), p = probs[ctx])   /* ctx: band * 6 + context */
+    for (;;) {
       int val, tok;
-      if (!cats_vp9d_bin(&b, p[0])) {
-        nm[band][ctx][0]++;
+      if (!cats_vp9d_bin_br(&b, p[0])) {
+        nm[ctx][0]++;
         break;
       }
-      nm[band][ctx][1]++;
-      while (!cats_vp9d_bin(&b, p[1])) {          /* zero tokens: the end is not signalled after them */
-        nt[band][ctx][0]++;
-        tc[pos] = 0;
+      nm[ctx][1]++;
+      while (!cats_vp9d_bin_br(&b, p[1])) {       /* zero tokens: the end is not signalled after them */
+        nt[ctx][0]++;
+        tc[s->pos] = 0;
         dq = d->dq_cur[1];
-        if (++c >= count) goto done;
+        if (++s == end) goto done;
         CV9_NEXT();
       }
-      if (!cats_vp9d_bin(&b, p[2])) {
-        nt[band][ctx][1]++;
+      if (!cats_vp9d_bin_br(&b, p[2])) {
+        nt[ctx][1]++;
         val = tok = 1;
       } else {
         const uint8_t *par = d->pareto[p[2]];
-        nt[band][ctx][2]++;
-        if (!cats_vp9d_bin(&b, par[0])) val = tok = !cats_vp9d_bin(&b, par[1]) ? 2 : 3 + cats_vp9d_bin(&b, par[2]);
+        nt[ctx][2]++;
+        if (!cats_vp9d_bin_br(&b, par[0])) val = tok = !cats_vp9d_bin_br(&b, par[1]) ? 2 : 3 + cats_vp9d_bin(&b, par[2]);
         else {
-          if (!cats_vp9d_bin(&b, par[3])) tok = 5 + cats_vp9d_bin(&b, par[4]);
-          else if (!cats_vp9d_bin(&b, par[5])) tok = 7 + cats_vp9d_bin(&b, par[6]);
+          if (!cats_vp9d_bin_br(&b, par[3])) tok = 5 + cats_vp9d_bin(&b, par[4]);
+          else if (!cats_vp9d_bin_br(&b, par[5])) tok = 7 + cats_vp9d_bin(&b, par[6]);
           else tok = 9 + cats_vp9d_bin(&b, par[7]);
           const uint8_t *cat = cats_vp9d_cat_probs[cats_vp9d_extra_bits[tok][0]];
           int extra = 0;
-          if (tok == CV9_DCT_VAL_CATEGORY6) for (int e = 0; e < d->bd - 8; e++) extra = extra << 1 | cats_vp9d_bd_read(&b, 255);
+          if (tok == CV9_DCT_VAL_CATEGORY6) for (int e = 0; e < d->bd - 8; e++) extra = extra << 1 | cats_vp9d_bin(&b, 255);
           for (int e = 0; e < cats_vp9d_extra_bits[tok][1]; e++) extra = extra << 1 | cats_vp9d_bin(&b, cat[e]);
           val = cats_vp9d_extra_bits[tok][2] + extra;
         }
       }
-      tc[pos] = cats_vp9d_energy_class[tok];
+      tc[s->pos] = cats_vp9d_energy_class[tok];
       {
         int64_t q = (int64_t)val * dq;
         if (txsz == CV9_TX_32X32) q >>= 1;
-        d->coefs[pos] = (int32_t)(cats_vp9d_bin(&b, 128) ? -q : q);
+        const int64_t neg = cats_vp9d_sign(&b);
+        d->coefs[s->pos] = (int32_t)((q ^ neg) - neg);
       }
-      last |= pos;
+      last |= s->pos;
       dq = d->dq_cur[1];
-      if (++c < count) CV9_NEXT();
+      if (++s == end) break;
+      CV9_NEXT();
     }
   done:
 #undef CV9_NEXT
+    c = (int)(s - s0);
     d->bd_ = b;
   }
   *maxpos = last;
@@ -10563,7 +10661,7 @@ static inline void cats_vp9d_reconstruct(cats_vp9d *d, int plane, int x, int y, 
     const int rows = (maxpos >> n) + 1;
 #ifdef CATS_SIMD128
     if (!hbd && d->tx_type == CV9_DCT_DCT && !d->lossless) {
-      cats_vp9d_idct_add(d->coefs, n, rows, dst, (ptrdiff_t)stride);
+      cats_vp9d_idct_add(d->coefs, n, rows, (maxpos & (n0 - 1)) + 1, dst, (ptrdiff_t)stride);
       memset(d->coefs, 0, sizeof(int32_t) * (size_t)n0 * (size_t)rows);
       return;
     }
@@ -10592,7 +10690,8 @@ static inline void cats_vp9d_residual(cats_vp9d *d)
     d->dq_cur[0] = d->dq[d->seg_id][plane > 0][0];
     d->dq_cur[1] = d->dq[d->seg_id][plane > 0][1];
     if (d->is_inter) {
-      if (d->mi_size < CV9_BLOCK_8X8) {
+      if (plane == 2) ;                               /* predicted together with plane 1 */
+      else if (d->mi_size < CV9_BLOCK_8X8) {
         for (int y = 0; y < h4; y++)
           for (int x = 0; x < w4; x++) cats_vp9d_predict_inter(d, plane, base_x + 4 * x, base_y + 4 * y, 4, 4, y * w4 + x);
       } else cats_vp9d_predict_inter(d, plane, base_x, base_y, w4 * 4, h4 * 4, 0);
@@ -10628,7 +10727,7 @@ static inline void cats_vp9d_residual(cats_vp9d *d)
 
 static inline void cats_vp9d_decode_block(cats_vp9d *d, int r, int c, int subsize)
 {
-  cats_vp9d_mi m;
+  cats_vp9d_mi *const m = cats_vp9d_mi_at(d, r, c);
   int bh, bw;
   d->mi_row = r;
   d->mi_col = c;
@@ -10638,27 +10737,29 @@ static inline void cats_vp9d_decode_block(cats_vp9d *d, int r, int c, int subsiz
   d->interp = 0;
   if (d->frame_is_intra) cats_vp9d_intra_frame_mode_info(d);
   else cats_vp9d_inter_frame_mode_info(d);
+  /* before the residual: the bytes of the first cell have left the store buffer when it is copied in larger pieces */
+  memset(m, 0, sizeof *m);
+  m->size = (uint8_t)subsize;
+  m->tx = (uint8_t)d->tx_size;
+  m->ymode = (uint8_t)d->ymode;
+  m->seg = (uint8_t)d->seg_id;
+  m->is_inter = (uint8_t)d->is_inter;
+  m->ref[0] = d->ref_frame[0];
+  m->ref[1] = d->ref_frame[1];
+  if (d->is_inter) {
+    m->interp = (uint8_t)d->interp;
+    memcpy(m->mv, d->block_mvs, sizeof m->mv);
+  } else memcpy(m->sub, d->sub_modes, 4);
   d->eob_total = 0;
   cats_vp9d_residual(d);
   if (d->is_inter && subsize >= CV9_BLOCK_8X8 && d->eob_total == 0) d->skip = 1;
-  memset(&m, 0, sizeof m);
-  m.size = (uint8_t)subsize;
-  m.skip = (uint8_t)d->skip;
-  m.tx = (uint8_t)d->tx_size;
-  m.ymode = (uint8_t)d->ymode;
-  m.seg = (uint8_t)d->seg_id;
-  m.is_inter = (uint8_t)d->is_inter;
-  m.ref[0] = d->ref_frame[0];
-  m.ref[1] = d->ref_frame[1];
-  if (d->is_inter) {
-    m.interp = (uint8_t)d->interp;
-    memcpy(m.mv, d->block_mvs, sizeof m.mv);
-  } else memcpy(m.sub, d->sub_modes, 4);
   bh = cats_vp9d_num_8x8_blocks_high_lookup[subsize];
   bw = cats_vp9d_num_8x8_blocks_wide_lookup[subsize];
   for (int y = 0; y < bh && r + y < d->mi_rows; y++)
     for (int x = 0; x < bw && c + x < d->mi_cols; x++) {
-      *cats_vp9d_mi_at(d, r + y, c + x) = m;
+      cats_vp9d_mi *const o = cats_vp9d_mi_at(d, r + y, c + x);
+      if (o != m) *o = *m;
+      o->skip = (uint8_t)d->skip;
       d->seg_ids[(size_t)(r + y) * d->mi_cols + c + x] = (uint8_t)d->seg_id;
     }
 }
@@ -10672,13 +10773,9 @@ static inline void cats_vp9d_decode_partition(cats_vp9d *d, int r, int c, int bs
   has_rows = (r + half) < d->mi_rows;
   has_cols = (c + half) < d->mi_cols;
   {
-    int above = 0, left = 0, bsl = cats_vp9d_mi_width_log2_lookup[bsize], boff = 3 - bsl;
-    for (int i = 0; i < num8; i++) {
-      above |= d->above_part[c + i];
-      left |= d->left_part[r + i];
-    }
-    above = (above & (1 << boff)) > 0;
-    left = (left & (1 << boff)) > 0;
+    int above, left, bsl = cats_vp9d_mi_width_log2_lookup[bsize], boff = 3 - bsl;
+    above = d->above_part[c] >> boff & 1;          /* the first unit decides: a smaller block there set the bit */
+    left = d->left_part[r] >> boff & 1;
     ctx = bsl * 4 + left * 2 + above;
   }
   probs = d->frame_is_intra ? cats_vp9d_kf_partition_probs[ctx] : d->fc.partition[ctx];
@@ -10947,7 +11044,7 @@ static inline void cats_vp9d_lf_edge(int bd, uint16_t *q, int vert, ptrdiff_t st
 #undef CV9_V
 
 /* 8 bits: 16 samples along an edge; each lane has its limits and says whether it is filtered and may use the 7 and 15-tap filters */
-typedef struct { uint32_t lim[4], blim[4], thr[4], on[4], m8[4], m16[4]; } cats_vp9d_lanes;
+typedef struct { __m128i lim, blim, thr, on, m8, m16; } cats_vp9d_lanes;
 static inline __m128i cats_vp9d_ad8(__m128i a, __m128i b) { return _mm_or_si128(_mm_subs_epu8(a, b), _mm_subs_epu8(b, a)); }
 static inline __m128i cats_vp9d_sra3(__m128i a)
 {
@@ -10974,7 +11071,7 @@ CV9_AI void cats_vp9d_flat(const __m128i *s, __m128i *o, __m128i m, int r, int s
 static inline void cats_vp9d_lf16(uint8_t *q, int vert, ptrdiff_t stride, const cats_vp9d_lanes *l)
 {
   const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi8(1), sign = _mm_set1_epi8((char)0x80);
-#define CV9_L(x) _mm_loadu_si128((const __m128i *)l->x)
+#define CV9_L(x) (l->x)
   const __m128i m16 = CV9_L(m16);
   const int wide = _mm_movemask_epi8(m16) != 0;
   __m128i v[16], *s = v + 8, n[16], *o = n + 8, ok, hev, flat, ap, aq, m;
@@ -11044,75 +11141,79 @@ static inline void cats_vp9d_lf16(uint8_t *q, int vert, ptrdiff_t stride, const 
 
 /* One pass (0: vertical edges, 1: horizontal edges) over one plane of a 64x64 superblock. A cell is the area of one
  * 8x8 luma block (or of a 2x2 group of them in a subsampled direction); its two possible edges are 4 samples apart. */
-static inline void cats_vp9d_lf_pass(cats_vp9d *d, int row, int col, int plane, int pass)
+/* plane 0: luma, 1: both chroma planes, which share the edges */
+/* The edges of a superblock across one direction of a plane: for each, along the 8 mode-info units, the filter size + 1 or 0, and the level. */
+typedef struct {
+  uint8_t size[16][8], lvl[16][8];
+  uint32_t used;
+} cats_vp9d_lf_edges;
+
+/* Marks the edges of a block that covers the mode-info units from..to - 1 across and off..off + len - 1 along the edges. */
+static inline void cats_vp9d_lf_mark(cats_vp9d_lf_edges *t, int from, int to, int origin, int last, int sub, int off, int len, int tx, int inner, int lvl, int odd)
 {
-  uint8_t size_at[16][8], lvl_at[16][8];    /* [edge][mode-info unit along it]: filter size + 1 or 0, level */
-  uint16_t used = 0;
+  const int first = ((from - origin) >> sub) * 2, end = first + (((to - from) + (1 << sub) - 1) >> sub) * 2, base = tx < CV9_TX_16X16 ? tx : CV9_TX_16X16;
+  for (int edge = first; edge < end; edge = inner ? (edge | ((1 << tx) - 1)) + 1 : end) {
+    const int k = edge & 1, pos = from + (((edge - first) >> 1) << sub) + (k << sub >> 1);       /* pos: mode-info unit that holds the edge */
+    const int n = len - (k && odd);
+    int size = base;
+    if (pos > last) break;
+    if (!pos && !k) continue;                                             /* picture border */
+    if (tx == CV9_TX_4X4 && !(edge & 7)) size = CV9_TX_8X8;
+    if (sub && size == CV9_TX_16X16 && pos == last) size = CV9_TX_8X8;
+    if (!(t->used >> edge & 1)) { memset(t->size[edge], 0, 8); memset(t->lvl[edge], 0, 8); }
+    t->used |= 1u << edge;
+    for (int u = off; u < off + n; u++) { t->size[edge][u] = (uint8_t)(size + 1); t->lvl[edge][u] = (uint8_t)lvl; }
+  }
+}
+/* Filters the marked edges of a plane; pass 0: vertical edges, 1: horizontal ones. */
+static inline void cats_vp9d_lf_pass(cats_vp9d *d, const cats_vp9d_lf_edges *t, int row, int col, int plane, int pass)
+{
   const cats_vp9d_frame *f = d->cur;
-  const int subx = plane ? d->ssx : 0, suby = plane ? d->ssy : 0, sub = pass ? suby : subx;
+  const int subx = plane ? d->ssx : 0, suby = plane ? d->ssy : 0;
   const int stride = f->stride[plane], ulen = 8 >> (pass ? subx : suby);
-  const int rend = row + 8 < d->mi_rows ? row + 8 : d->mi_rows, cend = col + 8 < d->mi_cols ? col + 8 : d->mi_cols;
-  /* positions along the edges advance by one mode-info unit, positions across them by one cell */
-  for (int r = row; r < rend; r += pass ? 1 << suby : 1)
-    for (int c = col; c < cend; c += pass ? 1 : 1 << subx) {
-      const cats_vp9d_mi *m = cats_vp9d_mi_at(d, (r >> suby) << suby, (c >> subx) << subx);
-      const int mode = m->ymode, intra = m->ref[0] <= CV9_INTRA_FRAME, at = pass ? r : c, last = pass ? d->mi_rows - 1 : d->mi_cols - 1;
-      const int lvl = d->lvl_lookup[m->seg][m->ref[0] < 0 ? 0 : m->ref[0]][mode == CV9_NEARESTMV || mode == CV9_NEARMV || mode == CV9_NEWMV];
-      const int sbsize = !sub || m->size > CV9_BLOCK_16X16 ? m->size : CV9_BLOCK_16X16;
-      const int n = pass ? cats_vp9d_num_8x8_blocks_high_lookup[sbsize] : cats_vp9d_num_8x8_blocks_wide_lookup[sbsize];
-      const int block_edge = (at & (n - 1)) == 0, inner = intra || !m->skip, cell = (at - (pass ? row : col)) >> sub;
-      int tx = m->tx;
-      if (!lvl || !(block_edge || inner)) continue;
-      if (plane) {
-        if (m->size < CV9_BLOCK_8X8) tx = CV9_TX_4X4;
-        else {
-          int t = cats_vp9d_max_txsize_lookup[cats_vp9d_ss_size_lookup[m->size][d->ssx][d->ssy]];
-          tx = tx < t ? tx : t;
-        }
-      }
-      for (int k = 0; k < 2; k++) {
-        const int edge = cell * 2 + k, pos = at + (k << sub >> 1);        /* pos: mode-info unit that holds the edge */
-        int tx_edge = (edge & ((1 << tx) - 1)) == 0, size = tx < CV9_TX_16X16 ? tx : CV9_TX_16X16;
-        if (pos > last) break;
-        if (!pos && !k) continue;                                         /* picture border */
-        if (pass && subx && k && (d->mi_cols & 1) && c + 1 >= d->mi_cols) tx_edge = 0;
-        if (!((block_edge && !k) || (tx_edge && inner))) continue;
-        if (tx == CV9_TX_4X4 && !(edge & 7)) size = CV9_TX_8X8;
-        if (sub && size == CV9_TX_16X16 && pos == last) size = CV9_TX_8X8;
-        if (!(used >> edge & 1)) memset(size_at[edge], 0, 8);
-        used |= (uint16_t)(1u << edge);
-        size_at[edge][pass ? c - col : r - row] = (uint8_t)(size + 1);
-        lvl_at[edge][pass ? c - col : r - row] = (uint8_t)lvl;
-      }
-    }
-  for (int edge = 0; edge < 16; edge++) {
-    const ptrdiff_t along = pass ? 1 : stride, across = pass ? stride : 1;
-    uint8_t *base = (uint8_t *)cats_vp9d_row(f, plane, (size_t)((row * 8) >> suby)) + (((ptrdiff_t)((col * 8) >> subx) + edge * 4 * across) * (1 << f->hbd));
-    if (!(used >> edge & 1)) continue;
+  const ptrdiff_t along = pass ? 1 : stride, across = pass ? stride : 1;
+  uint8_t *corner = (uint8_t *)cats_vp9d_row(f, plane, (size_t)((row * 8) >> suby)) + ((ptrdiff_t)((col * 8) >> subx) * (1 << f->hbd));
+#ifdef CATS_SIMD128
+  const __m128i lim_max = _mm_set1_epi8((char)(d->lf_sharp > 0 ? 9 - d->lf_sharp : 63));
+  const int shift = d->lf_sharp > 4 ? 2 : d->lf_sharp > 0 ? 1 : 0;
+  const __m128i one = _mm_set1_epi8(1), two = _mm_set1_epi8(2), three = _mm_set1_epi8(3), low4 = _mm_set1_epi8(15), low6 = _mm_set1_epi8(63);
+#endif
+  for (int edge = 0; t->used >> edge; edge++) {
+    const uint8_t *size = t->size[edge], *lvl = t->lvl[edge];
+    uint8_t *base = corner + edge * 4 * across * (1 << f->hbd);
+    if (!(t->used >> edge & 1)) continue;
 #ifdef CATS_SIMD128
     if (!f->hbd) {
       const int units = 16 / ulen;
-      for (int u = 0; u < 8; u += units) {
+      for (int u = 0; u < 8; u += units) {      /* 16 samples at a time, the limits computed from their levels as in cats_vp9d_lf_frame_init */
         cats_vp9d_lanes l;
-        int any = 0;
-        for (int i = 0; i < units; i++) any |= size_at[edge][u + i];
-        if (!any) continue;
-        for (int i = 0; i < 4; i++) {                                     /* groups of 4 samples */
-          const int at = u + (i * units >> 2), s = size_at[edge][at], v = s ? lvl_at[edge][at] : 0;
-          l.lim[i] = d->lf_limit[v] * 0x01010101u;
-          l.blim[i] = d->lf_blimit[v] * 0x01010101u;
-          l.thr[i] = d->lf_thresh[v] * 0x01010101u;
-          l.on[i] = 0u - (uint32_t)(s != 0);
-          l.m8[i] = 0u - (uint32_t)(s > CV9_TX_8X8);
-          l.m16[i] = 0u - (uint32_t)(s > CV9_TX_16X16);
+        __m128i s, v;
+        int s4, v4;
+        memcpy(&s4, size + (units == 4 ? u : u & 4), 4);
+        memcpy(&v4, lvl + (units == 4 ? u : u & 4), 4);
+        if (!s4) continue;
+        s = _mm_cvtsi32_si128(s4); v = _mm_cvtsi32_si128(v4);
+        s = _mm_unpacklo_epi8(s, s); v = _mm_unpacklo_epi8(v, v);
+        s = _mm_unpacklo_epi16(s, s); v = _mm_unpacklo_epi16(v, v);
+        if (units == 2) {
+          s = u & 2 ? _mm_unpackhi_epi32(s, s) : _mm_unpacklo_epi32(s, s);
+          v = u & 2 ? _mm_unpackhi_epi32(v, v) : _mm_unpacklo_epi32(v, v);
+          if (!(size[u] | size[u + 1])) continue;
         }
+        l.on = _mm_cmpeq_epi8(_mm_max_epu8(s, one), s);
+        l.m8 = _mm_cmpeq_epi8(_mm_max_epu8(s, two), s);
+        l.m16 = _mm_cmpeq_epi8(_mm_max_epu8(s, three), s);
+        l.thr = _mm_and_si128(_mm_srli_epi16(v, 4), low4);
+        l.lim = _mm_max_epu8(_mm_min_epu8(_mm_and_si128(_mm_srli_epi16(v, shift), low6), lim_max), one);
+        v = _mm_add_epi8(v, two);
+        l.blim = _mm_add_epi8(_mm_add_epi8(v, v), l.lim);
         cats_vp9d_lf16(base + u * ulen * along, !pass, stride, &l);
       }
       continue;
     }
 #endif
     for (int u = 0; u < 8; u++) {
-      const int s = size_at[edge][u], v = s ? lvl_at[edge][u] : 0;
+      const int s = size[u], v = s ? lvl[u] : 0;
       uint8_t *q = base + (u * ulen * along) * (1 << f->hbd);
       if (!s) continue;
 #ifdef CATS_SIMD128
@@ -11123,12 +11224,161 @@ static inline void cats_vp9d_lf_pass(cats_vp9d *d, int row, int col, int plane, 
     }
   }
 }
+static inline void cats_vp9d_lf_sb(cats_vp9d *d, int row, int col)
+{
+  cats_vp9d_lf_edges t[2][2];                    /* [luma, both chroma planes][pass] */
+  const int rend = row + 8 < d->mi_rows ? row + 8 : d->mi_rows, cend = col + 8 < d->mi_cols ? col + 8 : d->mi_cols;
+  t[0][0].used = t[0][1].used = t[1][0].used = t[1][1].used = 0;
+  /* block by block: each has one level, and one size per plane */
+  for (int r = row; r < rend; r++)
+    for (int c = col, next; c < cend; c = next) {
+      const cats_vp9d_mi *m = cats_vp9d_mi_at(d, r, c);
+      const int bw0 = cats_vp9d_num_8x8_blocks_wide_lookup[m->size], bh0 = cats_vp9d_num_8x8_blocks_high_lookup[m->size];
+      next = (c | (bw0 - 1)) + 1;
+      if (r & (bh0 - 1)) continue;
+      const int mode = m->ymode, lvl = d->lvl_lookup[m->seg][m->ref[0] < 0 ? 0 : m->ref[0]][mode == CV9_NEARESTMV || mode == CV9_NEARMV || mode == CV9_NEWMV];
+      const int inner = m->ref[0] <= CV9_INTRA_FRAME || !m->skip;
+      if (!lvl) continue;
+      for (int p = 0; p < 2; p++) {
+        const int subx = p ? d->ssx : 0, suby = p ? d->ssy : 0;
+        const int bw = bw0 < 1 << subx ? 1 << subx : bw0, bh = bh0 < 1 << suby ? 1 << suby : bh0;
+        const int rn = r + bh < rend ? r + bh : rend, cn = c + bw < cend ? c + bw : cend;
+        int tx = m->tx;
+        if (p) {
+          if ((r & suby) || (c & subx)) continue;              /* the chroma samples belong to the block above or to the left */
+          if (m->size < CV9_BLOCK_8X8) tx = CV9_TX_4X4;
+          else {
+            const int most = cats_vp9d_max_txsize_lookup[cats_vp9d_ss_size_lookup[m->size][d->ssx][d->ssy]];
+            tx = tx < most ? tx : most;
+          }
+        }
+        cats_vp9d_lf_mark(&t[p][0], c, cn, col, d->mi_cols - 1, subx, r - row, rn - r, tx, inner, lvl, 0);
+        cats_vp9d_lf_mark(&t[p][1], r, rn, row, d->mi_rows - 1, suby, c - col, cn - c, tx, inner, lvl, subx && (d->mi_cols & 1) && cn >= d->mi_cols);
+      }
+    }
+  for (int plane = 0; plane < 3; plane++)
+    for (int pass = 0; pass < 2; pass++) cats_vp9d_lf_pass(d, &t[plane > 0][pass], row, col, plane, pass);
+}
 static inline void cats_vp9d_lf_row(cats_vp9d *d, int row)
 {
-  for (int col = 0; col < d->mi_cols; col += 8)
-    for (int plane = 0; plane < 3; plane++)
-      for (int pass = 0; pass < 2; pass++) cats_vp9d_lf_pass(d, row, col, plane, pass);
+  for (int col = 0; col < d->mi_cols; col += 8) cats_vp9d_lf_sb(d, row, col);
 }
+
+/* Decodes one row of superblocks of tile column tc. */
+static inline void cats_vp9d_tile_row(cats_vp9d *d, cats_vp9d_bool *bd, int tc, int r)
+{
+  d->mi_col_start = cats_vp9d_tile_offset(tc, d->mi_cols, d->tile_cols_log2);
+  d->mi_col_end = cats_vp9d_tile_offset(tc + 1, d->mi_cols, d->tile_cols_log2);
+  d->bd_ = *bd;
+  for (int i = 0; i < 3; i++) memset(d->left_nz[i], 0, (size_t)d->ctx_rows_alloc);
+  memset(d->left_part, 0, (size_t)d->ctx_rows_alloc);
+  memset(d->left_segpred, 0, (size_t)d->ctx_rows_alloc);
+  for (int c = d->mi_col_start; c < d->mi_col_end; c += 8) cats_vp9d_decode_partition(d, r, c, CV9_BLOCK_64X64);
+  *bd = d->bd_;
+}
+
+#ifdef CATS_THREADS
+/* Sets up the block state of a thread for the current frame. */
+static inline void cats_vp9d_worker_begin(cats_vp9d_worker *w)
+{
+  cats_vp9d *o = &w->own;
+  const size_t n = (size_t)w->d->ctx_rows_alloc;
+  *o = *w->d;
+  for (int i = 0; i < 3; i++) o->left_nz[i] = w->left + n * (size_t)i;
+  o->left_part = w->left + n * 3;
+  o->left_segpred = w->left + n * 4;
+  memset(&o->cnt, 0, sizeof o->cnt);
+  w->used = 1;
+}
+static inline void cats_vp9d_work(void *arg)
+{
+  cats_vp9d_worker *w = (cats_vp9d_worker *)arg;
+  cats_vp9d *d = w->d;
+  cats_vp9d_mt *m = d->mt;
+  const int tcols = 1 << d->tile_cols_log2, trows = 1 << d->tile_rows_log2;
+  for (;;) {
+    int tc = -1, row = -1;
+    cats_lock(&m->t.m);
+    if (m->next_tile < tcols) tc = m->next_tile++;
+    else if (d->lf_level && m->next_row < d->sb_rows) row = m->next_row++;
+    cats_unlock(&m->t.m);
+    if (tc >= 0) {
+      if (!w->used) cats_vp9d_worker_begin(w);
+      for (int tr = 0; tr < trows; tr++) {
+        cats_vp9d_bool bd = m->bd[tr * tcols + tc];
+        w->own.mi_row_start = cats_vp9d_tile_offset(tr, d->mi_rows, d->tile_rows_log2);
+        w->own.mi_row_end = cats_vp9d_tile_offset(tr + 1, d->mi_rows, d->tile_rows_log2);
+        for (int r = w->own.mi_row_start; r < w->own.mi_row_end; r += 8) {
+          cats_vp9d_tile_row(&w->own, &bd, tc, r);
+          cats_progress_set(&m->t, &m->decoded[tc], (r >> 3) + 1);
+        }
+      }
+      cats_progress_set(&m->t, &m->decoded[tc], INT_MAX);
+    } else if (row >= 0) {
+      /* the next row must not need the unfiltered samples any more, and the filter of the row above must be one superblock ahead */
+      for (int i = 0; i < tcols; i++) cats_progress_wait(&m->t, &m->decoded[i], row + 2 < d->sb_rows ? row + 2 : INT_MAX);
+      for (int c = 0; c < d->sb_cols; c++) {
+        if (row) cats_progress_wait(&m->t, &m->filtered[row - 1], c + 2 < d->sb_cols ? c + 2 : d->sb_cols);
+        cats_vp9d_lf_sb(d, row * 8, c * 8);
+        cats_progress_set(&m->t, &m->filtered[row], c + 1);
+      }
+    } else break;
+  }
+}
+static inline int cats_vp9d_tiles_mt(cats_vp9d *d, const cats_vp9d_bool *bd)
+{
+  cats_vp9d_mt *m = d->mt;
+  const size_t left = (size_t)d->ctx_rows_alloc * 5;
+  if (m->rows_cap < d->sb_rows) {
+    free(m->filtered);
+    m->rows_cap = 0;
+    m->filtered = (int *)malloc((size_t)d->sb_rows * sizeof(int));
+    if (!m->filtered) return -1;
+    m->rows_cap = d->sb_rows;
+  }
+  for (int i = 0; i <= m->t.n; i++) {
+    cats_vp9d_worker *w = &m->w[i];
+    w->used = 0;
+    if (w->left_cap >= left) continue;
+    free(w->left);
+    w->left_cap = 0;
+    w->left = (uint8_t *)malloc(left);
+    if (!w->left) return -1;
+    w->left_cap = left;
+  }
+  memset(m->filtered, 0, (size_t)d->sb_rows * sizeof(int));
+  memset(m->decoded, 0, sizeof m->decoded);
+  m->bd = bd;
+  m->next_tile = m->next_row = 0;
+  for (int i = 0; i < m->t.n; i++) cats_threads_run(&m->t, i, cats_vp9d_work, &m->w[i]);
+  cats_vp9d_work(&m->w[m->t.n]);
+  cats_threads_wait_all(&m->t);
+  for (int i = 0; i <= m->t.n; i++) {
+    const uint32_t *from = (const uint32_t *)(const void *)&m->w[i].own.cnt;
+    uint32_t *to = (uint32_t *)(void *)&d->cnt;
+    if (!m->w[i].used) continue;
+    for (size_t k = 0; k < sizeof d->cnt / sizeof *to; k++) to[k] += from[k];
+    d->err |= m->w[i].own.err;
+  }
+  return 0;
+}
+/* Decodes with n threads, the caller being one of them. Call it before the first frame. */
+static inline int cats_vp9d_set_threads(cats_vp9d *d, int n)
+{
+  cats_vp9d_mt *m;
+  if (d->mt || n < 2) return 0;
+  m = (cats_vp9d_mt *)calloc(1, sizeof *m);
+  if (!m) return -5;
+  if (!cats_threads_start(&m->t, n - 1) || !(m->w = (cats_vp9d_worker *)calloc((size_t)m->t.n + 1, sizeof *m->w))) {
+    cats_threads_stop(&m->t);
+    free(m);
+    return 0;
+  }
+  for (int i = 0; i <= m->t.n; i++) m->w[i].d = d;
+  d->mt = m;
+  return 0;
+}
+#endif
 
 /* Decodes the tiles of a tile row side by side, one row of superblocks at a time. The loop filter follows one row behind, with its
  * samples still in the cache: intra prediction of the next row needs the unfiltered samples of the last one only. */
@@ -11136,39 +11386,33 @@ static inline int cats_vp9d_decode_tiles(cats_vp9d *d, const uint8_t *data, size
 {
   const int tcols = 1 << d->tile_cols_log2, trows = 1 << d->tile_rows_log2;
   int lf_row = 0;
-  cats_vp9d_bool bd[64];
-  if (tcols > 64) return -1;
+  cats_vp9d_bool bd[4 * 64];
+  if (tcols > 64 || trows > 4) return -1;
+  for (int i = 0; i < tcols * trows; i++) {
+    size_t tsz = sz;
+    if (i < tcols * trows - 1) {
+      if (sz < 4) return -1;
+      tsz = ((size_t)data[0] << 24) | ((size_t)data[1] << 16) | ((size_t)data[2] << 8) | data[3];
+      data += 4;
+      sz -= 4;
+      if (tsz > sz) return -1;
+    }
+    if (cats_vp9d_bd_init(&bd[i], data, tsz)) return -1;
+    data += tsz;
+    sz -= tsz;
+  }
   for (int i = 0; i < 3; i++) memset(d->above_nz[i], 0, (size_t)d->ctx_cols_alloc);
   memset(d->above_part, 0, (size_t)d->ctx_cols_alloc);
   memset(d->above_segpred, 0, (size_t)d->ctx_cols_alloc);
   if (d->lf_level) cats_vp9d_lf_frame_init(d);
+#ifdef CATS_THREADS
+  if (d->mt) return cats_vp9d_tiles_mt(d, bd);
+#endif
   for (int tr = 0; tr < trows; tr++) {
-    for (int tc = 0; tc < tcols; tc++) {
-      size_t tsz = sz;
-      if (tr < trows - 1 || tc < tcols - 1) {
-        if (sz < 4) return -1;
-        tsz = ((size_t)data[0] << 24) | ((size_t)data[1] << 16) | ((size_t)data[2] << 8) | data[3];
-        data += 4;
-        sz -= 4;
-        if (tsz > sz) return -1;
-      }
-      if (cats_vp9d_bd_init(&bd[tc], data, tsz)) return -1;
-      data += tsz;
-      sz -= tsz;
-    }
     d->mi_row_start = cats_vp9d_tile_offset(tr, d->mi_rows, d->tile_rows_log2);
     d->mi_row_end = cats_vp9d_tile_offset(tr + 1, d->mi_rows, d->tile_rows_log2);
     for (int r = d->mi_row_start; r < d->mi_row_end; r += 8) {
-      for (int tc = 0; tc < tcols; tc++) {
-        d->mi_col_start = cats_vp9d_tile_offset(tc, d->mi_cols, d->tile_cols_log2);
-        d->mi_col_end = cats_vp9d_tile_offset(tc + 1, d->mi_cols, d->tile_cols_log2);
-        d->bd_ = bd[tc];
-        for (int i = 0; i < 3; i++) memset(d->left_nz[i], 0, (size_t)d->ctx_rows_alloc);
-        memset(d->left_part, 0, (size_t)d->ctx_rows_alloc);
-        memset(d->left_segpred, 0, (size_t)d->ctx_rows_alloc);
-        for (int c = d->mi_col_start; c < d->mi_col_end; c += 8) cats_vp9d_decode_partition(d, r, c, CV9_BLOCK_64X64);
-        bd[tc] = d->bd_;
-      }
+      for (int tc = 0; tc < tcols; tc++) cats_vp9d_tile_row(d, &bd[tr * tcols + tc], tc, r);
       if (d->lf_level) for (; lf_row < r; lf_row += 8) cats_vp9d_lf_row(d, lf_row);
     }
   }
@@ -11197,6 +11441,16 @@ static inline cats_vp9d *cats_vp9d_create(void)
 static inline void cats_vp9d_free(cats_vp9d *d)
 {
   if (!d) return;
+#ifdef CATS_THREADS
+  if (d->mt) {
+    const int n = d->mt->t.n;
+    cats_threads_stop(&d->mt->t);
+    for (int i = 0; i <= n; i++) free(d->mt->w[i].left);
+    free(d->mt->w);
+    free(d->mt->filtered);
+    free(d->mt);
+  }
+#endif
   for (int i = 0; i < 8; i++) cats_vp9d_frame_unref(&d->ref[i]);
   cats_vp9d_frame_unref(&d->cur);
   while (d->spare) {

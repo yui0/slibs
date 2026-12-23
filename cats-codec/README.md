@@ -90,6 +90,8 @@ DSD files (DSF, uncompressed DSDIFF) are converted to 24-bit PCM, or sent untouc
 ## 🎥 video
 The top comment of each header describes the native API. Y4M, HuffYUV, Ut Video, H.264 and QuickTime Animation expose the common video API.
 
+The H.264 (`cats_avc.h`), HEVC and VP9 decoders can use several threads ([cats_thread.h](include/cats_thread.h), POSIX threads or Win32): define `CATS_THREADS` before including them, link with `-pthread` and call `cats_avc_set_threads()`, `chd_set_threads()` or `cats_vp9d_set_threads()` before the first picture. H.264 and HEVC decode pictures in parallel, so with n threads a picture may come out up to n - 1 calls later; VP9 works inside each frame and adds no delay. Without `CATS_THREADS` nothing changes.
+
 | library | license | LoC | description |
 | --- |:---:|:---:| --- |
 | **[cats_h264.h](include/cats_h264.h)** | MPL-2.0 | 10546 | H.264/AVC Annex B encode/decode |

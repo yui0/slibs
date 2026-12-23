@@ -24,7 +24,8 @@
 typedef struct {
   int ready;
   double *tw;                /* exp(-i pi (k + 1/8) / n), k < n/2 */
-  double *fr;                /* exp(-2 pi i j / (n/2)), j < n/4 */
+  double *fr;                /* per FFT pass of length len (8..n/2): exp(-2 pi i j / len), j < len/2,
+                              * one pass after another, so a pass reads its factors in order */
 } cats_mdct__plan;
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -40,7 +41,7 @@ typedef struct {
 static inline const cats_mdct__plan *cats_mdct__get(unsigned n)
 {
   static cats_mdct__plan plans[16];
-  static double pool[3 * CATS_MDCT_MAX];     /* size n takes 3n/2 doubles at offset 3n/2 */
+  static double pool[4 * CATS_MDCT_MAX];     /* size n takes 2n doubles at offset 2n (2n - 8 used) */
   unsigned bits = 0, k;
   cats_mdct__plan *p;
   while ((1u << bits) < n) {
@@ -49,16 +50,21 @@ static inline const cats_mdct__plan *cats_mdct__get(unsigned n)
   p = &plans[bits];
   if (!CATS_MDCT__LOAD(&p->ready)) {
     const double pi = 3.14159265358979323846264338327950288;
-    double *tw = pool + n / 2 * 3, *fr = tw + n;
+    double *tw = pool + 2 * n, *fr = tw + n;
     for (k = 0; k < n / 2; k++) {
       double a = -pi * (k + 0.125) / n;
       tw[2 * k] = cos(a);
       tw[2 * k + 1] = sin(a);
     }
-    for (k = 0; k < n / 4; k++) {
-      double a = -4.0 * pi * k / n;
-      fr[2 * k] = cos(a);
-      fr[2 * k + 1] = sin(a);
+    {
+      double *f = fr;
+      unsigned len;
+      for (len = 8; len <= n / 2; len <<= 1)
+        for (k = 0; k < len / 2; k++) {
+          double a = -2.0 * pi * k / len;
+          *f++ = cos(a);
+          *f++ = sin(a);
+        }
     }
     p->tw = tw;
     p->fr = fr;
@@ -94,15 +100,14 @@ static inline void cats_mdct_dct4(const double *x, unsigned n, double *y)
     z[2] = br + di; z[3] = bi - dr;
     z[6] = br - di; z[7] = bi + dr;
   }
-  for (len = 8; len <= h; len <<= 1) {
-    unsigned half = len >> 1, step = h / len;
-    for (i = 0; i < h; i += len) {
-      double *a = y + 2 * i, *b = a + 2 * half;
-      const double *w = fr;
-      for (j = 0; j < half; j++, a += 2, b += 2, w += 2 * step) {
-        double tr = b[0] * w[0] - b[1] * w[1], ti = b[0] * w[1] + b[1] * w[0];
-        b[0] = a[0] - tr; b[1] = a[1] - ti;
-        a[0] += tr; a[1] += ti;
+  for (len = 8; len <= h; fr += len, len <<= 1) {
+    for (i = 0; i < 2 * h; i += 2 * len) {
+      double *a = y + i, *b = a + len;
+      for (j = 0; j < len; j += 2) {
+        double tr = b[j] * fr[j] - b[j + 1] * fr[j + 1], ti = b[j] * fr[j + 1] + b[j + 1] * fr[j];
+        double ar = a[j], ai = a[j + 1];
+        a[j] = ar + tr; a[j + 1] = ai + ti;
+        b[j] = ar - tr; b[j + 1] = ai - ti;
       }
     }
   }

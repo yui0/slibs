@@ -83,6 +83,11 @@ static inline cats_v128 cats_v_adds16(cats_v128 a, cats_v128 b)
   cats_vu16 x = CV_U16(a), y = CV_U16(b), r = x + y, over = (cats_vu16)(CV_S16(~(x ^ y) & (x ^ r)) < 0), top = (x >> 15) + 32767;
   return CV_V((r & ~over) | (top & over));
 }
+static inline cats_v128 cats_v_subs16(cats_v128 a, cats_v128 b)
+{
+  cats_vu16 x = CV_U16(a), y = CV_U16(b), r = x - y, over = (cats_vu16)(CV_S16((x ^ y) & (x ^ r)) < 0), top = (x >> 15) + 32767;
+  return CV_V((r & ~over) | (top & over));
+}
 static inline cats_v128 cats_v_sub16(cats_v128 a, cats_v128 b) { return CV_V(CV_U16(a) - CV_U16(b)); }
 static inline cats_v128 cats_v_mullo16(cats_v128 a, cats_v128 b) { return CV_V(CV_U16(a) * CV_U16(b)); }
 static inline cats_v128 cats_v_add32(cats_v128 a, cats_v128 b) { return CV_V(CV_U32(a) + CV_U32(b)); }
@@ -99,6 +104,7 @@ static inline cats_v128 cats_v_cmpeq16(cats_v128 a, cats_v128 b) { return (cats_
 static inline cats_v128 cats_v_cmpgt16(cats_v128 a, cats_v128 b) { return (cats_v128)((cats_vs16)a > (cats_vs16)b); }
 static inline cats_v128 cats_v_subs_u8(cats_v128 a, cats_v128 b) { cats_vu8 x = CV_U8(a), y = CV_U8(b); return CV_V((x - y) & (cats_vu8)(x > y)); }
 static inline cats_v128 cats_v_adds_u8(cats_v128 a, cats_v128 b) { cats_vu8 x = CV_U8(a), y = x + CV_U8(b); return CV_V(y | (cats_vu8)(y < x)); }
+static inline cats_v128 cats_v_min_u8(cats_v128 a, cats_v128 b) { cats_vu8 x = CV_U8(a), y = CV_U8(b), m = (cats_vu8)(x < y); return CV_V((x & m) | (y & ~m)); }
 static inline cats_v128 cats_v_max_u8(cats_v128 a, cats_v128 b) { cats_vu8 x = CV_U8(a), y = CV_U8(b), m = (cats_vu8)(x > y); return CV_V((x & m) | (y & ~m)); }
 /* signed saturation: on overflow (the operands' signs decide) the result is 127 or -128 by the sign of a */
 static inline cats_v128 cats_v_adds_s8(cats_v128 a, cats_v128 b)
@@ -130,7 +136,15 @@ static inline cats_v128 cats_v_unpack32_hi(cats_v128 a, cats_v128 b) { return CV
 static inline cats_v128 cats_v_unpack64_lo(cats_v128 a, cats_v128 b) { return __builtin_shufflevector(a, b, 0, 2); }
 static inline cats_v128 cats_v_unpack64_hi(cats_v128 a, cats_v128 b) { return __builtin_shufflevector(a, b, 1, 3); }
 
-static inline cats_v128 cats_v_srli_si128_8(cats_v128 a) { cats_v128 z = {0, 0}; return CV_V(__builtin_shufflevector(a, z, 1, 2)); }
+/* shift right by n = 1..15 bytes */
+static inline cats_v128 cats_v_srli_si128(cats_v128 a, int n)
+{
+  uint8_t t[32] = {0};
+  cats_v128 r;
+  __builtin_memcpy(t, &a, 16);
+  __builtin_memcpy(&r, t + n, 16);
+  return r;
+}
 
 /* saturating narrowing: signed 16 -> unsigned 8, signed 32 -> signed 16 */
 static inline cats_v128 cats_v_packus16(cats_v128 a, cats_v128 b)
@@ -184,6 +198,8 @@ static inline cats_v128 cats_v_packs32(cats_v128 a, cats_v128 b)
 #define _mm_add_epi8 cats_v_add8
 #define _mm_sub_epi8 cats_v_sub8
 #define _mm_adds_epi16 cats_v_adds16
+#define _mm_subs_epi16 cats_v_subs16
+#define _mm_min_epu8 cats_v_min_u8
 #define _mm_mullo_epi16 cats_v_mullo16
 #define _mm_add_epi32 cats_v_add32
 #define _mm_sub_epi32 cats_v_sub32
@@ -214,7 +230,7 @@ static inline cats_v128 cats_v_packs32(cats_v128 a, cats_v128 b)
 #define _mm_unpackhi_epi64 cats_v_unpack64_hi
 #define _mm_packus_epi16 cats_v_packus16
 #define _mm_packs_epi32 cats_v_packs32
-#define _mm_srli_si128(a, n) (cats_v_srli_si128_8(a))   /* only the 8-byte shift is used */
+#define _mm_srli_si128 cats_v_srli_si128
 #endif
 
 #ifdef CATS_SIMD128
