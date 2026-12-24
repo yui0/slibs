@@ -1193,37 +1193,123 @@ static const float cats_native_opus_celt_e_means[21] = {
 #ifndef CATS_NATIVE_OPUS_CELT_H_P10
 #define CATS_NATIVE_OPUS_CELT_H_P10
 
-/* Reference O(N^2) middle-half inverse MDCT. This is the actual standard
+/* Middle-half inverse MDCT. This is the actual standard
  * unwindowed IMDCT equation. Full CELT synthesis still needs its 120-sample
  * low-overlap window, TDAC state, optional comb postfilter and deemphasis.
  * Input N/2 frequency coefficients; output middle N/2 time samples, where
  * N=240,480,960,1920. Not a finished Opus playback function.
  */
-/* v143: cosine-oscillator inverse MDCT. O(N^2) operations like the
- * independent reference, but 2 trig calls per output sample rather than
- * 1 per (output, coefficient) pair. Double-precision recurrence keeps
- * accumulated phase error below the float32 rounding error for N<=1920.
- * The orientation/scaling is intentionally identical to v142. */
-static inline int cats_native_opus_celt_imdct_reference(const float *freq, unsigned bins,
-    float *middle)
+/* The same equation through a DCT-IV and one complex FFT of bins / 2 points
+ * (60, 120, 240 or 480: radix 4, 2, 3 and 5), O(N log N). Double precision.
+ * The first use of a size fills its tables; threads that race on it write
+ * identical values, and `ready` is only published when they are complete. */
+typedef struct {
+  int ready;
+  double tw[960];               /* exp(-i pi (k + 1/8) / bins), k < bins / 2 */
+  double root[960];             /* exp(-2 pi i k / h), k < h = bins / 2 */
+} cats_native_opus_celt_fft_plan;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CATS_NATIVE_OPUS_FFT_LOAD(p) __atomic_load_n(p, __ATOMIC_ACQUIRE)
+#define CATS_NATIVE_OPUS_FFT_STORE(p, v) __atomic_store_n(p, v, __ATOMIC_RELEASE)
+#else
+#define CATS_NATIVE_OPUS_FFT_LOAD(p) (*(volatile int *)(p))
+#define CATS_NATIVE_OPUS_FFT_STORE(p, v) (*(volatile int *)(p) = (v))
+#endif
+
+static inline const cats_native_opus_celt_fft_plan *cats_native_opus_celt_fft_get(unsigned bins)
 {
-  unsigned t, k;
-  double unit, n;
-  if (!freq || !middle || (bins != 120 && bins != 240 && bins != 480 && bins != 960))return -1;
-  n = (double)bins * 2.0;
-  unit = 6.2831853071795864769 / n;
-  for (t = 0; t < bins; t++) {
-    double d = unit * ((double)t + 0.5 + n * 0.5);
-    double c = cos(0.5 * d), s = sin(0.5 * d);
-    const double cd = cos(d), sd = sin(d);
-    double acc = 0.0;
-    for (k = 0; k < bins; k++) {
-      const double next_c = c * cd - s * sd;
-      acc += (double)freq[k] * c;
-      s = s * cd + c * sd;
-      c = next_c;
+  static cats_native_opus_celt_fft_plan plans[4];
+  cats_native_opus_celt_fft_plan *p = &plans[bins == 120 ? 0 : bins == 240 ? 1 : bins == 480 ? 2 : 3];
+  if (!CATS_NATIVE_OPUS_FFT_LOAD(&p->ready)) {
+    const double pi = 3.14159265358979323846264338327950288;
+    const unsigned h = bins / 2;
+    unsigned k;
+    for (k = 0; k < h; k++) {
+      p->tw[2 * k] = cos(-pi * (k + 0.125) / bins);
+      p->tw[2 * k + 1] = sin(-pi * (k + 0.125) / bins);
+      p->root[2 * k] = cos(-2.0 * pi * k / h);
+      p->root[2 * k + 1] = sin(-2.0 * pi * k / h);
     }
-    middle[t] = (float)acc;
+    CATS_NATIVE_OPUS_FFT_STORE(&p->ready, 1);
+  }
+  return p;
+}
+
+/* out[0..n) = DFT of in[0], in[step], ...; root holds the powers for n * step points. */
+static inline void cats_native_opus_celt_fft(const double *in, unsigned step, unsigned n, const double *root, double *out)
+{
+  const unsigned r = n % 4 == 0 ? 4 : n % 2 == 0 ? 2 : n % 3 == 0 ? 3 : 5, m = n / r;
+  unsigned i, j;
+  if (n == 1) {
+    out[0] = in[0];
+    out[1] = in[1];
+    return;
+  }
+  for (i = 0; i < r; i++) cats_native_opus_celt_fft(in + 2 * i * step, step * r, m, root, out + 2 * i * m);
+  for (j = 0; j < m; j++) {
+    double x[10], *o = out + 2 * j;
+    x[0] = o[0];
+    x[1] = o[1];
+    for (i = 1; i < r; i++) {
+      const double *w = root + 2 * i * j * step, a = o[2 * i * m], b = o[2 * i * m + 1];
+      x[2 * i] = a * w[0] - b * w[1];
+      x[2 * i + 1] = a * w[1] + b * w[0];
+    }
+    if (r == 4) {
+      const double ar = x[0] + x[4], ai = x[1] + x[5], br = x[0] - x[4], bi = x[1] - x[5];
+      const double cr = x[2] + x[6], ci = x[3] + x[7], dr = x[2] - x[6], di = x[3] - x[7];
+      o[0] = ar + cr; o[1] = ai + ci;
+      o[2 * m] = br + di; o[2 * m + 1] = bi - dr;
+      o[4 * m] = ar - cr; o[4 * m + 1] = ai - ci;
+      o[6 * m] = br - di; o[6 * m + 1] = bi + dr;
+    } else if (r == 2) {
+      o[0] = x[0] + x[2]; o[1] = x[1] + x[3];
+      o[2 * m] = x[0] - x[2]; o[2 * m + 1] = x[1] - x[3];
+    } else if (r == 3) {
+      const double q = 0.86602540378443864676;
+      const double sr = x[2] + x[4], si = x[3] + x[5], tr = x[0] - 0.5 * sr, ti = x[1] - 0.5 * si;
+      const double ur = q * (x[3] - x[5]), ui = q * (x[2] - x[4]);
+      o[0] = x[0] + sr; o[1] = x[1] + si;
+      o[2 * m] = tr + ur; o[2 * m + 1] = ti - ui;
+      o[4 * m] = tr - ur; o[4 * m + 1] = ti + ui;
+    } else {
+      const double c1 = 0.30901699437494742410, c2 = -0.80901699437494742410;
+      const double s1 = 0.95105651629515357212, s2 = 0.58778525229247312917;
+      const double ar = x[2] + x[8], ai = x[3] + x[9], br = x[4] + x[6], bi = x[5] + x[7];
+      const double cr = x[2] - x[8], ci = x[3] - x[9], dr = x[4] - x[6], di = x[5] - x[7];
+      const double pr = x[0] + c1 * ar + c2 * br, pi = x[1] + c1 * ai + c2 * bi;
+      const double qr = x[0] + c2 * ar + c1 * br, qi = x[1] + c2 * ai + c1 * bi;
+      const double er = s1 * ci + s2 * di, ei = s1 * cr + s2 * dr;
+      const double fr = s2 * ci - s1 * di, fi = s2 * cr - s1 * dr;
+      o[0] = x[0] + ar + br; o[1] = x[1] + ai + bi;
+      o[2 * m] = pr + er; o[2 * m + 1] = pi - ei;
+      o[8 * m] = pr - er; o[8 * m + 1] = pi + ei;
+      o[4 * m] = qr + fr; o[4 * m + 1] = qi - fi;
+      o[6 * m] = qr - fr; o[6 * m + 1] = qi + fi;
+    }
+  }
+}
+
+static inline int cats_native_opus_celt_imdct(const float *freq, unsigned bins, float *middle)
+{
+  const cats_native_opus_celt_fft_plan *p;
+  double in[960], out[960];
+  const unsigned h = bins / 2;
+  unsigned k;
+  if (!freq || !middle || (bins != 120 && bins != 240 && bins != 480 && bins != 960))return -1;
+  p = cats_native_opus_celt_fft_get(bins);
+  for (k = 0; k < h; k++) {
+    const double re = freq[2 * k], im = freq[bins - 1 - 2 * k];
+    in[2 * k] = re * p->tw[2 * k] - im * p->tw[2 * k + 1];
+    in[2 * k + 1] = re * p->tw[2 * k + 1] + im * p->tw[2 * k];
+  }
+  cats_native_opus_celt_fft(in, 1, h, p->root, out);
+  /* the DCT-IV y; middle[t] = -y[bins - 1 - t] */
+  for (k = 0; k < h; k++) {
+    const double re = out[2 * k], im = out[2 * k + 1];
+    middle[bins - 1 - 2 * k] = (float)(im * p->tw[2 * k + 1] - re * p->tw[2 * k]);
+    middle[2 * k] = (float)(re * p->tw[2 * k + 1] + im * p->tw[2 * k]);
   }
   return 0;
 }
@@ -2275,7 +2361,7 @@ static inline int cats_native_opus_celt_mono_decode(cats_native_opus_celt_mono_s
     for (k = cats_native_opus_celt_ebands[i]; k < cats_native_opus_celt_ebands[i + 1]; k++)
       freq[k] = x[k] * gain;
   }
-  if (cats_native_opus_celt_imdct_reference(freq, 120, mid))return -1;
+  if (cats_native_opus_celt_imdct(freq, 120, mid))return -1;
   memcpy(v, working.overlap, 60 * sizeof(float));
   memcpy(v + 60, mid, 120 * sizeof(float));
   for (i = 0; i < 60; i++) {
@@ -2872,8 +2958,8 @@ static inline int cats_native_opus_celt_mono_decode_lm123(cats_native_opus_celt_
     if (probe.transient) {
       float short_freq[120];
       for (k = 0; k < 120; k++)short_freq[k] = freq[(1u << want_lm) * k + block];
-      if (cats_native_opus_celt_imdct_reference(short_freq, 120, mid))return -1;
-    } else if (cats_native_opus_celt_imdct_reference(freq, ns, mid))return -1;
+      if (cats_native_opus_celt_imdct(short_freq, 120, mid))return -1;
+    } else if (cats_native_opus_celt_imdct(freq, ns, mid))return -1;
     memcpy(v + 60 + block * 120u, mid, length * sizeof(float));
     for (i = 0; i < 60; i++) {
       const unsigned offset = block * 120u;
@@ -3403,11 +3489,11 @@ static inline int cats_native_opus_celt_stereo_decode_lm(cats_native_opus_celt_s
       for (blk = 0; blk < (1u << lm); blk++) {
         float shortfreq[120];
         for (k = 0; k < 120u; k++)shortfreq[k] = freq[(1u << lm) * k + blk];
-        if (cats_native_opus_celt_imdct_reference(shortfreq, 120u, mid))return -1;
+        if (cats_native_opus_celt_imdct(shortfreq, 120u, mid))return -1;
         memcpy(v + 60u+blk * 120u, mid, 120u * sizeof(float));
       }
     } else {
-      if (cats_native_opus_celt_imdct_reference(freq, ns, mid))return -1;
+      if (cats_native_opus_celt_imdct(freq, ns, mid))return -1;
       memcpy(v + 60, mid, ns * sizeof(float));
     }
     for (unsigned blk = 0; blk < (lm && p.transient ? (1u << lm) : 1u); blk++)for (i = 0; i < 60; i++) {
